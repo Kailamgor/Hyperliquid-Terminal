@@ -760,6 +760,34 @@ pub fn rate_cooldown_secs(streak: u32) -> u64 {
     }
 }
 
+/// Pick the first label candidate that fits `max_w` (2.9.18):
+/// sidebar mini toggle text must never run under its pill, so
+/// long labels fall back to shorter forms instead of truncating
+/// mid-word behind the toggle.
+pub fn fit_label<'a>(
+    candidates: &[&'a str],
+    max_w: f32,
+    measure: impl Fn(&str) -> f32,
+) -> &'a str {
+    for c in candidates {
+        if measure(c) <= max_w {
+            return c;
+        }
+    }
+    candidates.last().copied().unwrap_or("")
+}
+
+/// Auto-scroll (P) button wheel (2.9.18): wheel up = on,
+/// wheel down = off, same direction as settings toggles.
+/// Zone steps: up is negative, down is positive.
+pub fn auto_scroll_wheel_on(steps: i32) -> Option<bool> {
+    match steps.cmp(&0) {
+        std::cmp::Ordering::Less => Some(true),
+        std::cmp::Ordering::Greater => Some(false),
+        std::cmp::Ordering::Equal => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,6 +804,22 @@ mod tests {
         assert_eq!(mini_top_right_pos(work2, 380.0, 240.0), (2168.0, 12.0));
         // Narrow work area clamps to its left edge, never off-screen.
         assert_eq!(mini_top_right_pos((0.0, 0.0, 300.0, 400.0), 380.0, 240.0), (0.0, 12.0));
+    }
+
+    #[test]
+    fn mini_label_fit_and_auto_scroll_wheel() {
+        // "Mini mode . Space" too wide for the sidebar row:
+        // fall back instead of hiding text under the pill.
+        let cands = ["Mini mode Space", "Mini Space", "Mini"];
+        let measure = |s: &str| s.len() as f32 * 7.0;
+        assert_eq!(fit_label(&cands, 200.0, measure), "Mini mode Space");
+        assert_eq!(fit_label(&cands, 90.0, measure), "Mini Space");
+        assert_eq!(fit_label(&cands, 40.0, measure), "Mini");
+        assert_eq!(fit_label(&cands, 10.0, measure), "Mini");
+        // P button wheel: up on, down off, no step no change.
+        assert_eq!(auto_scroll_wheel_on(-1), Some(true));
+        assert_eq!(auto_scroll_wheel_on(1), Some(false));
+        assert_eq!(auto_scroll_wheel_on(0), None);
     }
 
     #[test]

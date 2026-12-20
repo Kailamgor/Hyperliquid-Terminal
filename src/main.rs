@@ -14,6 +14,7 @@ mod wall;
 
 use egui::{Pos2, Rect, RichText, Vec2, ViewportCommand, WindowLevel};
 use hyperliquid_terminal::api;
+use hyperliquid_terminal::update::{self, Release};
 use hyperliquid_terminal::db::{default_db_path, Db};
 use hyperliquid_terminal::model::{
     clamp_window, cycle_tf, mini_top_right_pos, primary_restore_pos, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
@@ -23,7 +24,7 @@ use hyperliquid_terminal::model::{
     LetterKeyOutcome, PendingLetterOutcome,
     sidebar_focus_allows, tab_cycle_page, tab_step_page, TabPage, classify_esc,
     EscGesture, SidebarItem, TabGesture,
-    toggle_watchlist, window_change_pct, candle_priority, rate_cooldown_secs, Candle, GridMode, Market, Scope,
+    toggle_watchlist, window_change_pct, candle_priority, rate_cooldown_secs, fit_label, auto_scroll_wheel_on, Candle, GridMode, Market, Scope,
     SortMode, TickerItem, TIMEFRAMES,
 };
 use hyperliquid_terminal::settings::{
@@ -99,6 +100,25 @@ enum Msg {
         result: Result<Vec<Candle>, String>,
     },
     Daily { coin: String, high: f64, low: f64 },
+    /// Self-update (2.9.19): GitHub Releases check result.
+    UpdateCheck(Result<Release, String>),
+    UpdateProgress(u64, u64),
+    /// (is_exe, version, result path)
+    UpdateDownloaded(bool, String, Result<std::path::PathBuf, String>),
+}
+
+/// Self-update state (2.9.19), driven from the sidebar version
+/// button: press to check, press again to download, press to
+/// restart into the new exe.
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(Release),
+    Downloading(Release, u64, u64),
+    ReadyToRestart(String, std::path::PathBuf),
+    ZipDownloaded(std::path::PathBuf),
+    Failed(String),
 }
 
 /// Fixed wall size: Top 24 by rolling 24h volume.
@@ -299,6 +319,7 @@ struct App {
     /// 2.9.15 mini carousel: last auto/manual coin switch.
     mini_cycle_at: Instant,
     mini_wheel_accum: f32,
+    update_state: UpdateState,
 }
 
 impl App {
@@ -369,6 +390,15 @@ impl App {
         let coins: Vec<String> = markets.iter().map(|m| m.coin.clone()).collect();
         let candles = db.load_candles_batch(&coins, &tf, settings.points);
         let (tx, rx) = channel();
+        // Self-update (2.9.19): one quiet check at startup so the
+        // version button can badge a new release, Tailscale-style.
+        if env_override("UPDATE").as_deref() != Some("off")
+            && env_override("UPDATE").as_deref() != Some("available") {
+            let txu = tx.clone();
+            std::thread::spawn(move || {
+                let _ = txu.send(Msg::UpdateCheck(update::check_latest()));
+            });
+        }
         let (db_writer, db_writer_rx) = channel::<(String, String, Vec<Candle>)>();
         {
             let path = db.path.clone();
@@ -522,6 +552,13 @@ impl App {
             mini_snapshot: None,
             mini_cycle_at: Instant::now(),
             mini_wheel_accum: 0.0,
+            update_state: if env_override("UPDATE").as_deref() == Some("available") {
+                // Preview override: fake a newer release for screenshots.
+                UpdateState::Available(Release {
+                    version: "2.9.20".into(), tag: "v2.9.20".into(),
+                    html_url: String::new(), exe: None, zip: None,
+                })
+            } else { UpdateState::Idle },
         }
     }
 
@@ -1376,6 +1413,43 @@ impl App {
         self.request_meta();
     }
 
+    fn start_update_check(&mut self) {
+        self.update_state = UpdateState::Checking;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::UpdateCheck(update::check_latest()));
+        });
+    }
+
+    fn start_update_download(&mut self, rel: Release) {
+        let (asset, is_exe, dest) = if let Some(exe) = rel.exe.clone() {
+            match update::staged_exe_path() {
+                Ok(p) => (exe, true, p),
+                Err(e) => { self.update_state = UpdateState::Failed(e); return; }
+            }
+        } else if let Some(zip) = rel.zip.clone() {
+            let dir = update::current_exe().ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                .unwrap_or_else(std::env::temp_dir);
+            let dest = dir.join(&zip.name);
+            (zip, false, dest)
+        } else {
+            self.update_state = UpdateState::Failed(
+                "release has no exe/zip asset".into());
+            return;
+        };
+        let version = rel.version.clone();
+        self.update_state = UpdateState::Downloading(rel, 0, asset.size);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let txp = tx.clone();
+            let result = update::download(&asset, &dest, move |done, total| {
+                let _ = txp.send(Msg::UpdateProgress(done, total));
+            }).map(|_| dest);
+            let _ = tx.send(Msg::UpdateDownloaded(is_exe, version, result));
+        });
+    }
+
     fn poll_messages(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -1503,6 +1577,28 @@ impl App {
                 }
                 Msg::Daily { coin, high, low } => {
                     self.daily_hl.insert(coin, (high, low));
+                }
+                Msg::UpdateCheck(result) => {
+                    self.update_state = match result {
+                        Ok(rel) if update::is_newer(&rel.version, env!("CARGO_PKG_VERSION")) => {
+                            UpdateState::Available(rel)
+                        }
+                        Ok(_) => UpdateState::UpToDate,
+                        Err(e) => UpdateState::Failed(e),
+                    };
+                }
+                Msg::UpdateProgress(done, total) => {
+                    if let UpdateState::Downloading(_, d, t) = &mut self.update_state {
+                        *d = done;
+                        *t = total;
+                    }
+                }
+                Msg::UpdateDownloaded(is_exe, version, result) => {
+                    self.update_state = match result {
+                        Ok(path) if is_exe => UpdateState::ReadyToRestart(version, path),
+                        Ok(path) => UpdateState::ZipDownloaded(path),
+                        Err(e) => UpdateState::Failed(e),
+                    };
                 }
             }
         }
@@ -3147,7 +3243,7 @@ impl eframe::App for App {
                 // Bottom: language + theme quick toggles, version
                 // Settings pinned to the bottom (2.9.1): the last
                 // function button, above language/theme, fixed.
-                let bottom_h = 238.0;
+                let bottom_h = 268.0; // +version/update button (2.9.19)
                 ui.add_space((ui.available_height() - bottom_h).max(8.0));
                 ui.separator();
                 ui.add_space(6.0);
@@ -3196,7 +3292,7 @@ impl eframe::App for App {
                 if c {
                     self.switch_view(View::Settings);
                 }
-                let bottom_h = 158.0;
+                let bottom_h = 188.0; // +version/update button (2.9.19)
                 ui.add_space((ui.available_height() - bottom_h).max(8.0));
                 ui.separator();
                     // Button widths derived from available width with slim
@@ -3221,21 +3317,48 @@ impl eframe::App for App {
                         let fg = if self.mini {
                             if pal.dark { egui::Color32::from_rgb(6, 24, 22) } else { egui::Color32::WHITE }
                         } else { pal.text };
+                        // Label must fit left of the pill (2.9.18):
+                        // "Mini mode · Space" ran under the pill and
+                        // read "Spac". Measure real glyph widths and
+                        // fall back to a shorter form; full text
+                        // stays on the tooltip.
+                        let font = egui::FontId::proportional(13.0);
+                        let full = format!("▣ {} · Space", texts.mini_mode);
+                        let short = if self.settings.lang == Lang::Zh {
+                            format!("▣ {}", texts.mini_mode)
+                        } else {
+                            "▣ Mini · Space".to_string()
+                        };
+                        let tiny = if self.settings.lang == Lang::Zh {
+                            "▣ 迷你".to_string()
+                        } else {
+                            "▣ Mini".to_string()
+                        };
+                        let cands: Vec<&str> =
+                            vec![full.as_str(), short.as_str(), tiny.as_str()];
+                        let label = fit_label(&cands, rect.width() - 66.0, |s| {
+                            painter
+                                .layout_no_wrap(s.to_string(), font.clone(), fg)
+                                .size()
+                                .x
+                        })
+                        .to_string();
                         painter.text(
                             egui::Pos2::new(rect.left() + 10.0, rect.center().y),
                             egui::Align2::LEFT_CENTER,
-                            format!("▣ {} · Space", texts.mini_mode),
-                            egui::FontId::proportional(13.0), fg);
+                            label,
+                            font, fg);
                         // Toggle pill at the right end.
                         let pill = egui::Rect::from_center_size(
-                            egui::Pos2::new(rect.right() - 30.0, rect.center().y),
-                            Vec2::new(40.0, 20.0));
+                            egui::Pos2::new(rect.right() - 26.0, rect.center().y),
+                            Vec2::new(36.0, 20.0));
                         painter.rect_filled(pill, 10.0,
                             if self.mini { pal.cell_bg } else { pal.active_bg });
                         let knob_x = if self.mini { pill.right() - 10.0 } else { pill.left() + 10.0 };
                         painter.circle_filled(
                             egui::Pos2::new(knob_x, pill.center().y), 7.0,
                             egui::Color32::WHITE);
+                        let resp = resp.on_hover_text(full);
                         if resp.clicked() {
                             self.toggle_mini(ctx);
                         }
@@ -3287,11 +3410,80 @@ impl eframe::App for App {
                             }
                         }
                     });
-                ui.label(
-                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                        .color(pal.muted)
-                        .size(11.0),
-                );
+                // Version button (2.9.19): press to check for an
+                // update, press again to download, press to
+                // restart into it — Tailscale-style.
+                {
+                    let zh = self.settings.lang == Lang::Zh;
+                    let cur = env!("CARGO_PKG_VERSION");
+                    enum Act { None, Check, Download, Restart }
+                    let (label, act, hot) = match &self.update_state {
+                        UpdateState::Idle => (format!("v{cur}"), Act::Check, false),
+                        UpdateState::Checking => (
+                            if zh { format!("v{cur} · 檢查更新中…") }
+                            else { format!("v{cur} · checking…") }, Act::None, false),
+                        UpdateState::UpToDate => (
+                            if zh { format!("v{cur} · 已是最新") }
+                            else { format!("v{cur} · up to date") }, Act::Check, false),
+                        UpdateState::Available(rel) => (
+                            if zh { format!("⬆ 更新至 v{}", rel.version) }
+                            else { format!("⬆ Update to v{}", rel.version) },
+                            Act::Download, true),
+                        UpdateState::Downloading(rel, done, total) => {
+                            let pct = if *total > 0 {
+                                *done as f64 / *total as f64 * 100.0
+                            } else { 0.0 };
+                            (if zh { format!("下載 v{} {pct:.0}%", rel.version) }
+                             else { format!("Downloading v{} {pct:.0}%", rel.version) },
+                             Act::None, true)
+                        }
+                        UpdateState::ReadyToRestart(v, _) => (
+                            if zh { format!("↻ 重啟更新至 v{v}") }
+                            else { format!("↻ Restart to update v{v}") },
+                            Act::Restart, true),
+                        UpdateState::ZipDownloaded(_) => (
+                            if zh { "已下載 zip，手動解壓更新".to_string() }
+                            else { "Zip downloaded, unzip to update".to_string() },
+                            Act::Check, false),
+                        UpdateState::Failed(_) => (
+                            if zh { format!("v{cur} · 更新檢查失敗，撳重試") }
+                            else { format!("v{cur} · update check failed, retry") },
+                            Act::Check, false),
+                    };
+                    let btn = egui::Button::new(
+                        RichText::new(label).size(11.0)
+                            .color(if hot { pal.accent } else { pal.muted }))
+                        .min_size(Vec2::new(avail_w, 22.0));
+                    let resp = ui.add(btn);
+                    if let UpdateState::Failed(e) = &self.update_state {
+                        resp.clone().on_hover_text(e.clone());
+                    }
+                    if resp.clicked() {
+                        match act {
+                            Act::Check => self.start_update_check(),
+                            Act::Download => {
+                                if let UpdateState::Available(rel) =
+                                    std::mem::replace(&mut self.update_state,
+                                                      UpdateState::Idle) {
+                                    self.start_update_download(rel);
+                                }
+                            }
+                            Act::Restart => {
+                                if let UpdateState::ReadyToRestart(_, path) =
+                                    &self.update_state {
+                                    match update::install_and_restart(path) {
+                                        Ok(()) => std::process::exit(0),
+                                        Err(e) => {
+                                            self.update_state =
+                                                UpdateState::Failed(e);
+                                        }
+                                    }
+                                }
+                            }
+                            Act::None => {}
+                        }
+                    }
+                }
             });
 
         // ---- Exchange-style header (2.6): all market info back on
@@ -3482,16 +3674,20 @@ impl App {
     ) -> i32 {
         // Remember the zone rect for the RPG focus frame:
         // 1 Market, 2 TF, 3/4 Points/Grid (union of both).
-        let zi = match zone {
-            1 | 5 | 11..=14 => 1,
-            2 => 2,
-            21..=25 => 4,
-            _ => 3,
-        };
-        self.zone_rects[zi] = Some(match self.zone_rects[zi] {
-            Some(prev) if zone == 4 => prev.union(rect),
-            _ => rect,
-        });
+        // Zone 6 (auto-scroll P button, 2.9.18) is wheel-only and
+        // must not overwrite the points/grid focus rect.
+        if zone != 6 {
+            let zi = match zone {
+                1 | 5 | 11..=14 => 1,
+                2 => 2,
+                21..=25 => 4,
+                _ => 3,
+            };
+            self.zone_rects[zi] = Some(match self.zone_rects[zi] {
+                Some(prev) if zone == 4 => prev.union(rect),
+                _ => rect,
+            });
+        }
         let hovered = ui
             .ctx()
             .input(|i| i.pointer.hover_pos())
@@ -3574,7 +3770,8 @@ impl App {
     }
 
     /// Apply side-wheel steps for a header zone:
-    /// 1 market, 2 TF, 3 points/shown, 4 grid, 5 coin.
+    /// 1 market, 2 TF, 3 points/shown, 4 grid, 5 coin,
+    /// 6 auto-scroll (P) on/off.
     fn apply_zone_steps(&mut self, zone: u8, steps: i32) {
         if steps == 0 {
             return;
@@ -3639,6 +3836,16 @@ impl App {
                     }
                     self.chart_view.offset = 0;
                     self.last_switch = Instant::now();
+                }
+            }
+            6 => {
+                // P button wheel (2.9.18): up = on, down = off.
+                if let Some(on) = auto_scroll_wheel_on(steps) {
+                    if self.settings.wall_auto_scroll_on(self.effective_grid()) != on {
+                        self.settings.wall_auto_scroll = Some(on);
+                        self.settings.save(&self.db);
+                        self.page_started = Instant::now();
+                    }
                 }
             }
             _ => {}
@@ -3810,12 +4017,16 @@ impl App {
                                 self.cycle_grid_mode();
                             }
                             let on = self.settings.wall_auto_scroll_on(self.effective_grid());
-                            if quiet_button(ui, if on { "⏸" } else { "▶" }, on,
+                            let resp = quiet_button(ui, if on { "⏸" } else { "▶" }, on,
                                     Vec2::new(40.0, 38.0), pal)
                                 .on_hover_text(if self.settings.lang == Lang::Zh {
-                                    "自動滾動 (P)" } else { "Auto scroll (P)" })
-                                .clicked()
-                            {
+                                    "自動滾動 (P)／滾輪上開下關" } else { "Auto scroll (P) / wheel up on, down off" });
+                            // P button wheel (2.9.18): hover + wheel
+                            // switches auto-scroll on/off.
+                            let steps = self.zone_side_wheel(ui, resp.rect, 6, pal);
+                            if steps != 0 {
+                                self.apply_zone_steps(6, steps);
+                            } else if resp.clicked() {
                                 self.settings.wall_auto_scroll = Some(!on);
                                 self.settings.save(&self.db);
                                 self.page_started = Instant::now();
@@ -4179,11 +4390,15 @@ impl App {
                     let on = self.settings.wall_auto_scroll_on(self.effective_grid());
                     let label = format!("{} {}", if on { "⏸" } else { "▶" },
                         if zh { "自動滾動" } else { "Auto scroll" });
-                    if ui.add(egui::Button::new(RichText::new(label).strong().size(13.5))
+                    let resp = ui.add(egui::Button::new(RichText::new(label).strong().size(13.5))
                             .selected(on).min_size(Vec2::new(104.0, 28.0)))
-                        .on_hover_text(if zh { "隨時間自動滾動分頁 (P)" } else { "Auto-scroll pages over time (P)" })
-                        .clicked()
-                    {
+                        .on_hover_text(if zh { "隨時間自動滾動分頁 (P)／滾輪上開下關" } else { "Auto-scroll pages over time (P) / wheel up on, down off" });
+                    // P button wheel (2.9.18): hover + wheel
+                    // switches auto-scroll on/off.
+                    let steps = self.zone_side_wheel(ui, resp.rect, 6, pal);
+                    if steps != 0 {
+                        self.apply_zone_steps(6, steps);
+                    } else if resp.clicked() {
                         self.settings.wall_auto_scroll = Some(!on);
                         self.settings.save(&self.db);
                         self.page_started = Instant::now();
@@ -4399,24 +4614,75 @@ impl App {
             .or_else(|| self.markets.get(self.focus_idx).map(|m| m.coin.clone()))
             .unwrap_or_else(|| "BTC".into());
         let item = self.all_markets.iter().find(|t| t.market.coin == coin).cloned();
-        // Drag anywhere to move the window (no buttons to avoid).
+        // Drag anywhere to move the window, except the mini
+        // toggle on the right (2.9.19): "Mini mode:" label +
+        // toggle, mouse-clickable to leave mini without Space.
         let full = ui.max_rect();
+        let toggle_rect = Rect::from_min_size(
+            egui::Pos2::new(full.right() - 42.0, full.top() + 5.0),
+            Vec2::new(40.0, 20.0),
+        );
+        let label_rect = Rect::from_min_size(
+            egui::Pos2::new(toggle_rect.left() - 74.0, full.top() + 5.0),
+            Vec2::new(70.0, 20.0),
+        );
         let drag = ui.interact(full, ui.id().with("mini_drag"), egui::Sense::drag());
         if drag.drag_started() {
-            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+            let on_toggle = ui
+                .ctx()
+                .input(|i| i.pointer.press_origin())
+                .map(|pos| toggle_rect.contains(pos) || label_rect.contains(pos))
+                .unwrap_or(false);
+            if !on_toggle {
+                ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+            }
         }
-        // Coin name centred, full width; carousel countdown bar
-        // under it shows time to the next auto switch.
-        ui.allocate_ui_with_layout(
-            Vec2::new(ui.available_width(), 30.0),
-            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-            |ui| {
-                ui.add(
-                    egui::Label::new(RichText::new(&coin).strong().size(18.0).color(pal.text))
-                        .truncate(),
-                );
-            },
-        );
+        let toggle_resp = ui
+            .interact(toggle_rect, ui.id().with("mini_toggle"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("{} · Space", texts.mini_mode));
+        {
+            ui.painter_at(label_rect).text(
+                egui::Pos2::new(label_rect.right(), label_rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                if self.settings.lang == Lang::Zh { "迷你模式:" } else { "Mini mode:" },
+                egui::FontId::proportional(12.0), pal.muted);
+            let painter = ui.painter_at(toggle_rect);
+            painter.rect_filled(toggle_rect, 10.0, pal.accent);
+            painter.rect_stroke(
+                toggle_rect,
+                10.0,
+                egui::Stroke::new(1.0_f32, pal.border),
+                egui::StrokeKind::Inside,
+            );
+            // Knob right = mini on, same as the sidebar toggle.
+            painter.circle_filled(
+                egui::Pos2::new(toggle_rect.right() - 10.0, toggle_rect.center().y),
+                7.0,
+                egui::Color32::WHITE,
+            );
+        }
+        if toggle_resp.clicked() {
+            let ctx = ui.ctx().clone();
+            self.toggle_mini(&ctx);
+            return;
+        }
+        // Coin name centred; carousel countdown bar under it
+        // shows time to the next auto switch. Right side inset
+        // by label+toggle width so a long coin name truncates
+        // clear of "Mini mode:" + toggle (2.9.19).
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new((ui.available_width() - 118.0).max(40.0), 30.0),
+                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&coin).strong().size(18.0).color(pal.text))
+                            .truncate(),
+                    );
+                },
+            );
+        });
         let frac = (self.mini_cycle_at.elapsed().as_secs_f32() / 10.0).clamp(0.0, 1.0);
         let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 3.0), egui::Sense::hover());
         ui.painter().rect_filled(bar_rect, 1.5, pal.border);
@@ -4484,7 +4750,7 @@ impl App {
             egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
             |ui| {
                 ui.label(RichText::new(
-                    if self.settings.lang == Lang::Zh { "空格返回最大化" } else { "Space: back to maximized" },
+                    if self.settings.lang == Lang::Zh { "空格切換" } else { "Space to toggle" },
                 ).color(pal.muted).size(11.0));
             },
         );
@@ -5566,6 +5832,7 @@ fn open_hl_page(coin: &str) {
 fn main() -> eframe::Result<()> {
     install_panic_hook();
     startup_log(&format!("start v{} pid={}", env!("CARGO_PKG_VERSION"), std::process::id()));
+    update::cleanup_old(); // leftover .old exe from a self-update
     // Layout memory (2.8): restore last window rect from DB,
     // clamped into a visible range; env SIZE still wins.
     let (mut win_pos, mut win_size) = (None, [1440.0f32, 900.0f32]);

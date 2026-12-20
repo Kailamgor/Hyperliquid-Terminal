@@ -237,13 +237,20 @@ pub fn wall_wheel_points(current: usize, accum_px: f32) -> (usize, f32) {
 /// Retention migration (2.4): SQL is now a long-term cache, so the old
 /// dashboard default (3 days, or no stored value) becomes 180 days,
 /// once. A deliberate non-default value is kept (clamped to 1..=180).
+/// Retention days; 0 = unlimited (2.9.19), never pruned.
+pub const RETENTION_UNLIMITED: i64 = 0;
+
 pub fn migrate_retention(stored: Option<i64>, already_migrated: bool) -> i64 {
     if already_migrated {
-        return stored.unwrap_or(180).clamp(1, 180);
+        return match stored {
+            Some(0) => RETENTION_UNLIMITED,
+            other => other.unwrap_or(180).clamp(1, 180),
+        };
     }
     match stored {
         None => 180,
         Some(3) => 180, // pre-2.4 default
+        Some(0) => RETENTION_UNLIMITED,
         Some(v) => v.clamp(1, 180),
     }
 }
@@ -618,6 +625,8 @@ mod tests {
         assert_eq!(migrate_retention(Some(3), true), 3); // already migrated
         assert_eq!(migrate_retention(Some(999), true), 180); // clamped
         assert_eq!(migrate_retention(None, true), 180);
+        assert_eq!(migrate_retention(Some(0), true), 0); // unlimited kept
+        assert_eq!(migrate_retention(Some(0), false), 0);
     }
 
     #[test]

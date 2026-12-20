@@ -261,7 +261,10 @@ impl Db {
     /// the newest 300 per (coin, interval) so the Single Chart long
     /// window survives even at large TFs (300×1d is 300 days).
     pub fn prune(&self, retention_days: i64, now_ms: i64) {
-        let cutoff = now_ms - retention_days.max(1) * 86_400_000;
+        if retention_days <= 0 {
+            return; // unlimited retention (2.9.19): keep everything
+        }
+        let cutoff = now_ms - retention_days * 86_400_000;
         // Cheap early exit: nothing older than the cutoff (the common
         // case) skips the full-table window-function scan entirely.
         let oldest: Option<i64> = self

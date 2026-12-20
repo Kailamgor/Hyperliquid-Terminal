@@ -731,14 +731,15 @@ pub fn draw(
                 }
             });
             row(ui, texts.retention_days, texts.desc_retention, |ui, w| {
-                let (l30, l90, l180) = if applied.lang == Lang::Zh {
-                    ("30 日", "90 日", "180 日")
+                let (l30, l90, l180, linf) = if applied.lang == Lang::Zh {
+                    ("30 日", "90 日", "180 日", "無限")
                 } else {
-                    ("30d", "90d", "180d")
+                    ("30d", "90d", "180d", "Unlimited")
                 };
-                let opts: Vec<(i64, &str)> = vec![(30, l30), (90, l90), (180, l180)];
+                let opts: Vec<(i64, &str)> =
+                    vec![(30, l30), (90, l90), (180, l180), (0, linf)];
                 // snap a legacy/custom value to the nearest choice for display
-                if ![30, 90, 180].contains(&s.retention_days) {
+                if ![30, 90, 180, 0].contains(&s.retention_days) {
                     s.retention_days = if s.retention_days < 60 {
                         30
                     } else if s.retention_days < 135 {
@@ -759,12 +760,25 @@ pub fn draw(
                     .truncate(),
             )
             .on_hover_text(db_path);
-            ui.label(format!("{}: {}", texts.db_rows, db_rows));
-            ui.label(format!(
-                "{}: {:.1} MB",
-                texts.db_size,
-                db_size as f64 / 1_048_576.0
-            ));
+            // DB usage (2.9.19): rows + on-disk size (incl. WAL).
+            let rows_fmt = {
+                let raw = db_rows.to_string();
+                let mut out = String::new();
+                for (i, c) in raw.chars().enumerate() {
+                    if i > 0 && (raw.len() - i) % 3 == 0 { out.push(','); }
+                    out.push(c);
+                }
+                out
+            };
+            let size_fmt = if db_size >= 1_073_741_824 {
+                format!("{:.2} GB", db_size as f64 / 1_073_741_824.0)
+            } else if db_size >= 1_048_576 {
+                format!("{:.1} MB", db_size as f64 / 1_048_576.0)
+            } else {
+                format!("{:.0} KB", db_size as f64 / 1024.0)
+            };
+            ui.label(format!("{}: {}", texts.db_rows, rows_fmt));
+            ui.label(format!("{}: {}", texts.db_size, size_fmt));
             ui.add_space(10.0);
             row(ui, texts.clear_data, texts.desc_clear, |ui, w| {
                 // two-step confirmation for the destructive action

@@ -5,5 +5,6 @@ pub mod api;
 pub mod db;
 pub mod model;
 pub mod settings;
+pub mod update;
 
 pub use model::{Candle, Market, Scope};
