@@ -78,11 +78,13 @@ pub fn cycle_tf_wrap(current: &str, dir: i32) -> &'static str {
     TIMEFRAMES[(idx + dir).rem_euclid(TIMEFRAMES.len() as i32) as usize]
 }
 
-/// Coin-button wheel (2.9.20): loop inside the volume Top 48,
-/// wrapping at both ends (the one wheel exception the owner
-/// asked for). Rank label is focus_idx + 1.
-pub fn top48_loop_idx(current: usize, steps: i32, market_len: usize) -> usize {
-    let n = market_len.min(48) as i32;
+/// Coin-button wheel (2.9.22): loop through the FULL volume
+/// ranking of the current 1/2/3 filter (not just Top 48),
+/// wrapping at both ends. Wall cells stay Top 24; a focus coin
+/// beyond 24 is pinned after the wall pool. Rank label is the
+/// position in the full filtered ranking + 1.
+pub fn full_rank_loop_idx(current: usize, steps: i32, market_len: usize) -> usize {
+    let n = market_len as i32;
     if n <= 0 { return 0; }
     (current as i32 + steps).rem_euclid(n) as usize
 }
@@ -585,23 +587,58 @@ pub fn prefetch_frac(done: usize, total: usize, pending: usize) -> f32 {
     if pending > 0 { frac.min(0.99) } else { frac }
 }
 
-/// Mini window placement (2.9.14): fixed at the top-right of the
-/// PRIMARY monitor work area (taskbar excluded), 12pt margin.
-/// `work` is (left, top, right, bottom) in egui points. The old
-/// remembered mini_pos is ignored — every entry into mini lands
-/// in the same corner regardless of which monitor it was on.
-pub fn mini_top_right_pos(work: (f32, f32, f32, f32), w: f32, _h: f32) -> (f32, f32) {
-    let (left, top, right, _bottom) = work;
-    ((right - w - 12.0).max(left), top + 12.0)
+/// Mini window placement (2.9.23): bottom-left of the CURRENT
+/// monitor work area (taskbar excluded), 12pt margin — the same
+/// corner as the sidebar Mini/Max toggle, so the toggle reads as
+/// one component. `work` is (left, top, right, bottom) in egui
+/// points. Supersedes the 2.9.14 primary-monitor top-right rule:
+/// mini/max now stay on whichever monitor they were pressed on.
+pub fn mini_bottom_left_pos(work: (f32, f32, f32, f32), _w: f32, h: f32) -> (f32, f32) {
+    let (left, top, _right, bottom) = work;
+    (left + 12.0, (bottom - h - 12.0).max(top))
 }
 
-/// Restore-from-mini placement (2.9.14): Space always returns to
-/// the PRIMARY monitor maximized, never the monitor mini was
-/// dragged to. The window is first moved inside the primary work
-/// area (so Windows maximizes it on that monitor), then the
-/// Maximized command is sent.
-pub fn primary_restore_pos(work: (f32, f32, f32, f32)) -> (f32, f32) {
-    (work.0 + 8.0, work.1 + 8.0)
+/// Mini placement aligned to the sidebar toggle (2.9.23): the
+/// mini window is positioned so its own bottom-left toggle row
+/// lands exactly where the sidebar toggle row was on screen
+/// (`toggle` = that row's global top-left, `offset` = the mini
+/// toggle row's top-left inside the mini window), clamped inside
+/// the current monitor work area.
+pub fn mini_aligned_pos(
+    work: (f32, f32, f32, f32),
+    w: f32,
+    h: f32,
+    toggle: (f32, f32),
+    offset: (f32, f32),
+) -> (f32, f32) {
+    let (left, top, right, bottom) = work;
+    (
+        (toggle.0 - offset.0).clamp(left, (right - w).max(left)),
+        (toggle.1 - offset.1).clamp(top, (bottom - h).max(top)),
+    )
+}
+
+/// Ease-out cubic for the mini/max window shrink-grow animation
+/// (2.9.23): fast start, soft landing on the toggle.
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// Interpolate a window rect (x, y, w, h) for the shrink-grow
+/// animation (2.9.23).
+pub fn lerp_rect(
+    from: (f32, f32, f32, f32),
+    to: (f32, f32, f32, f32),
+    t: f32,
+) -> (f32, f32, f32, f32) {
+    let t = ease_out_cubic(t);
+    (
+        from.0 + (to.0 - from.0) * t,
+        from.1 + (to.1 - from.1) * t,
+        from.2 + (to.2 - from.2) * t,
+        from.3 + (to.3 - from.3) * t,
+    )
 }
 
 pub fn clamp_window(x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
@@ -808,25 +845,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn top48_wheel_loops() {
-        assert_eq!(top48_loop_idx(47, 1, 393), 0);
-        assert_eq!(top48_loop_idx(0, -1, 393), 47);
-        assert_eq!(top48_loop_idx(5, 1, 393), 6);
-        assert_eq!(top48_loop_idx(2, 1, 3), 0);
+    fn full_rank_wheel_loops() {
+        // Full ranking (~393), not Top 48: #48 -> #49, tail wraps.
+        assert_eq!(full_rank_loop_idx(47, 1, 393), 48);
+        assert_eq!(full_rank_loop_idx(392, 1, 393), 0);
+        assert_eq!(full_rank_loop_idx(0, -1, 393), 392);
+        assert_eq!(full_rank_loop_idx(5, 1, 393), 6);
+        assert_eq!(full_rank_loop_idx(2, 1, 3), 0);
+        assert_eq!(full_rank_loop_idx(0, 1, 0), 0);
     }
 
     #[test]
-    fn mini_fixed_primary_top_right_and_restore() {
-        // Primary 1920x1080, taskbar 40px at bottom: work bottom 1040.
+    fn mini_bottom_left_aligned_and_anim() {
+        // Current monitor 1920x1080, taskbar 40px: work bottom 1040.
         let work = (0.0, 0.0, 1920.0, 1040.0);
-        assert_eq!(mini_top_right_pos(work, 380.0, 240.0), (1528.0, 12.0));
-        assert_eq!(primary_restore_pos(work), (8.0, 8.0));
-        // Secondary monitor to the LEFT does not move primary origin:
-        // primary work area still starts at 0 in virtual coords.
-        let work2 = (0.0, 0.0, 2560.0, 1400.0);
-        assert_eq!(mini_top_right_pos(work2, 380.0, 240.0), (2168.0, 12.0));
-        // Narrow work area clamps to its left edge, never off-screen.
-        assert_eq!(mini_top_right_pos((0.0, 0.0, 300.0, 400.0), 380.0, 240.0), (0.0, 12.0));
+        assert_eq!(mini_bottom_left_pos(work, 380.0, 240.0), (12.0, 788.0));
+        // Secondary monitor to the right: its own work area origin.
+        let work2 = (1920.0, 0.0, 4480.0, 1400.0);
+        assert_eq!(mini_bottom_left_pos(work2, 380.0, 240.0), (1932.0, 1148.0));
+        // Toggle-aligned: sidebar toggle row global (10, 852),
+        // mini toggle offset (10, 196) -> mini top-left (0, 656),
+        // so the mini toggle row lands on the sidebar row.
+        assert_eq!(
+            mini_aligned_pos(work, 380.0, 240.0, (10.0, 852.0), (10.0, 196.0)),
+            (0.0, 656.0)
+        );
+        // Clamped inside the work area, never off-screen.
+        assert_eq!(
+            mini_aligned_pos(work, 380.0, 240.0, (-50.0, 2000.0), (10.0, 196.0)),
+            (0.0, 800.0)
+        );
+        // Animation easing + rect lerp endpoints and midpoint.
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert!(ease_out_cubic(0.5) > 0.5);
+        let from = (0.0, 0.0, 1920.0, 1040.0);
+        let to = (0.0, 656.0, 380.0, 240.0);
+        assert_eq!(lerp_rect(from, to, 0.0), from);
+        assert_eq!(lerp_rect(from, to, 1.0), to);
+        let mid = lerp_rect(from, to, 0.5);
+        assert!(mid.2 < 1000.0 && mid.1 > 400.0);
     }
 
     #[test]

@@ -79,7 +79,8 @@ fn row<R>(
 
 /// Hover wheel for a settings cell (2.9.16): every settings
 /// control adjusts on hover + wheel. Returns signed steps
-/// (wheel up = +, down = -, one notch = one step) and eats the
+/// (2.9.22 reversed per owner: wheel up = -, down = +, one
+/// notch = one step, every settings cell consistent) and eats the
 /// scroll delta so the settings page does not scroll while
 /// hovering a cell; off the cells the page scrolls as usual.
 /// Each cell rect is registered (2.9.17) so `draw` can disable
@@ -111,7 +112,7 @@ fn wheel_steps(ui: &Ui, rect: Rect, salt: &str) -> i32 {
     });
     let acc_id = ui.id().with(("cell-wheel", salt));
     let mut acc = ui.data(|d| d.get_temp::<f32>(acc_id).unwrap_or(0.0));
-    acc += raw_y;
+    acc -= raw_y; // 2.9.22: settings wheel direction reversed
     let steps = (acc / 40.0).trunc() as i32;
     if steps != 0 {
         acc -= steps as f32 * 40.0;
@@ -351,7 +352,7 @@ fn switch_inner(ui: &mut Ui, pal: &theme::Palette, salt: &str, on: &mut bool, wi
         knob_r,
         egui::Stroke::new(1.0_f32, pal.border),
     );
-    // Hover wheel: up = on, down = off (2.9.16).
+    // Hover wheel: up = off, down = on (2.9.22 reversed).
     let steps = wheel_steps(ui, rect, salt);
     if steps != 0 {
         let want = steps > 0;
@@ -367,7 +368,7 @@ fn switch_inner(ui: &mut Ui, pal: &theme::Palette, salt: &str, on: &mut bool, wi
 /// a final custom segment share the whole control width; the
 /// custom segment shows the current value when it is not a
 /// preset. Hovering anywhere on the control and wheeling
-/// adjusts the value by `step` (wheel up = +, down = -),
+/// adjusts the value by `step` (wheel up = -, down = +),
 /// clamped to min..=max. Clicking a preset sets it exactly.
 #[allow(clippy::too_many_arguments)]
 fn preset_wheel(

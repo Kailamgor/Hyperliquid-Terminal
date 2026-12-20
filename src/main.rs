@@ -17,7 +17,7 @@ use hyperliquid_terminal::api;
 use hyperliquid_terminal::update::{self, Release};
 use hyperliquid_terminal::db::{default_db_path, Db};
 use hyperliquid_terminal::model::{
-    clamp_window, cycle_tf, cycle_tf_wrap, mini_top_right_pos, primary_restore_pos, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
+    clamp_window, cycle_tf, cycle_tf_wrap, mini_aligned_pos, mini_bottom_left_pos, lerp_rect, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
     MIN_WINDOW_H, MIN_WINDOW_W,
     classify_first_letter, classify_tab, move_sidebar_item, move_wall_cursor, move_watchlist, wall_cell_at,
     resolve_pending_letter, search_markets, secs_to_next_funding, sort_items, tf_millis,
@@ -165,6 +165,18 @@ struct MiniSnapshot {
     chart_visible: usize,
     chart_offset: usize,
     points: usize,
+}
+
+/// Mini/max window shrink-grow animation (2.9.23): the window
+/// rect lerps between the full rect and the mini rect (whose
+/// toggle row aligns with the sidebar toggle), so the mode
+/// toggle reads as one component the window shrinks into and
+/// grows back out of. Rects are (x, y, w, h) in egui points.
+struct WinAnim {
+    started: Instant,
+    from: (f32, f32, f32, f32),
+    to: (f32, f32, f32, f32),
+    to_mini: bool,
 }
 
 struct App {
@@ -319,6 +331,17 @@ struct App {
     /// 2.9.15 mini carousel: last auto/manual coin switch.
     mini_cycle_at: Instant,
     mini_wheel_accum: f32,
+    /// 2.9.23 mini/max shrink-grow window animation in flight.
+    win_anim: Option<WinAnim>,
+    /// Sidebar Mini/Max toggle row rect (window coords, last
+    /// frame): the mini window aligns its own toggle row here.
+    sidebar_toggle_rect: Option<Rect>,
+    /// 2.9.23 hold-to-toggle: when the current hold started,
+    /// source (1 = Space key, 2 = mouse on toggle), and whether
+    /// it already fired (one toggle per hold).
+    hold_toggle_at: Option<Instant>,
+    hold_toggle_source: u8,
+    hold_toggle_fired: bool,
     update_state: UpdateState,
 }
 
@@ -552,10 +575,15 @@ impl App {
             mini_snapshot: None,
             mini_cycle_at: Instant::now(),
             mini_wheel_accum: 0.0,
+            win_anim: None,
+            sidebar_toggle_rect: None,
+            hold_toggle_at: None,
+            hold_toggle_source: 0,
+            hold_toggle_fired: false,
             update_state: if env_override("UPDATE").as_deref() == Some("available") {
                 // Preview override: fake a newer release for screenshots.
                 UpdateState::Available(Release {
-                    version: "2.9.21".into(), tag: "v2.9.21".into(),
+                    version: "2.9.23".into(), tag: "v2.9.23".into(),
                     html_url: String::new(), exe: None, zip: None,
                 })
             } else { UpdateState::Idle },
@@ -1239,6 +1267,79 @@ impl App {
             self.on_scope_or_tf_changed();
         }
         self.open_coin_candle(coin);
+    }
+
+    /// Full volume ranking for the current 1/2/3 filter (2.9.22):
+    /// 1 HL = Crypto+xyz combined, 2 Crypto, 3 xyz — the digits
+    /// are only Wall/List filters. Wall cells stay Top 24; the
+    /// coin button, Single arrows and picker use this full list.
+    fn full_ranked_coins(&self) -> Vec<String> {
+        if self.wall_watch {
+            return self.settings.watchlist.clone();
+        }
+        let mut coins: Vec<String> = self.all_markets.iter()
+            .filter(|t| self.scope == Scope::Hl || t.source == self.scope)
+            .map(|t| t.market.coin.clone())
+            .collect();
+        if coins.is_empty() {
+            coins = self.markets.iter().take(WALL_COUNT)
+                .map(|m| m.coin.clone()).collect();
+        }
+        coins
+    }
+
+    /// Rank label for the header coin button: position in the
+    /// full filtered ranking (a pinned coin beyond the wall
+    /// Top 24 shows its real rank, e.g. #137, not #25).
+    fn focus_rank_label(&self) -> usize {
+        if let Some(m) = self.markets.get(self.focus_idx) {
+            let coins = self.full_ranked_coins();
+            if let Some(i) = coins.iter().position(|c| c == &m.coin) {
+                return i + 1;
+            }
+        }
+        self.focus_idx + 1
+    }
+
+    /// Step the focus coin through the FULL ranking (2.9.22),
+    /// wrapping at both ends. Inside Top 24 the wall cursor and
+    /// page follow; beyond 24 the coin is pinned after the wall
+    /// pool so Wall cells remain Top 24 untouched.
+    fn step_focus_full_rank(&mut self, steps: i32) {
+        let coins = self.full_ranked_coins();
+        if coins.is_empty() || steps == 0 { return; }
+        let cur_coin = self.markets.get(self.focus_idx)
+            .map(|m| m.coin.clone());
+        let cur = cur_coin.as_ref()
+            .and_then(|c| coins.iter().position(|x| x == c))
+            .unwrap_or(0);
+        let next = hyperliquid_terminal::model::full_rank_loop_idx(
+            cur, steps, coins.len());
+        let coin = coins[next].clone();
+        if let Some(i) = self.markets.iter().take(WALL_COUNT)
+            .position(|m| m.coin == coin)
+        {
+            self.pinned_focus_coin = None;
+            // Drop any previously pinned coin beyond the wall.
+            self.markets.truncate(WALL_COUNT);
+            self.focus_idx = i;
+            self.wall_cursor = i;
+            if self.view == View::Wall {
+                let mode = self.effective_grid();
+                self.grid_page = i / mode.cells().max(1);
+                self.page_started = Instant::now();
+            }
+        } else {
+            self.pinned_focus_coin = Some(coin.clone());
+            self.apply_pinned_focus();
+            // Header window % needs this coin's candles too.
+            if !self.candles.contains_key(&coin) {
+                let pts = self.settings.points;
+                self.queue_candles(&coin, pts, false);
+            }
+        }
+        self.chart_view.offset = 0;
+        self.last_switch = Instant::now();
     }
 
     /// Point focus_idx at the pinned coin, appending its market
@@ -2302,6 +2403,7 @@ impl eframe::App for App {
                 });
             });
         }
+        self.step_win_anim(ctx);
         self.poll_messages();
         // periodic meta refresh
         let due = self
@@ -2363,7 +2465,8 @@ impl eframe::App for App {
                 self.chart_view.offset = 0; // keep user candle count (2.9.3)
             }
         }
-        if self.settings.always_on_top != self.applied_on_top {
+        if !self.mini && self.win_anim.is_none()
+            && self.settings.always_on_top != self.applied_on_top {
             self.applied_on_top = self.settings.always_on_top;
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
                 if self.applied_on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal },
@@ -2635,7 +2738,11 @@ impl eframe::App for App {
                                     View::Settings => TabPage::Settings,
                                 };
                                 let dir = if self.tab_shift { -1 } else { 1 };
-                                let next = tab_step_page(
+                                // Tab LOOP wraps (2.9.23 fix: the
+                                // 2.9.17 wheel ends-stop step was
+                                // reused here and killed the loop
+                                // at Settings / Shift+Tab at Wall).
+                                let next = tab_cycle_page(
                                     &self.settings.sidebar_order, cur, dir);
                                 self.focus_zone = None;
                                 self.sidebar_sel = match next {
@@ -2809,13 +2916,9 @@ impl eframe::App for App {
                             }
                             View::Focus => {
                                 if left || right {
-                                    let n = self.markets.len().max(1);
-                                    let dir = if right { 1i32 } else { -1 };
-                                    self.focus_idx = (self.focus_idx as i32 + dir)
-                                        .rem_euclid(n as i32) as usize;
-                                    self.pinned_focus_coin = None;
-                                    self.chart_view.offset = 0; // keep user candle count (2.9.3)
-                                    self.last_switch = Instant::now();
+                                    // Full ranking (2.9.22), not Top 24.
+                                    self.step_focus_full_rank(
+                                        if right { 1 } else { -1 });
                                 } else if up || down {
                                     self.chart_view.visible = cycle_points(
                                         clamp_points(self.chart_view.visible),
@@ -2986,13 +3089,7 @@ impl eframe::App for App {
                     i.pointer.button_clicked(egui::PointerButton::Extra2),
                 ));
                 if back || fwd {
-                    let n = self.markets.len().max(1);
-                    let dir = if fwd { 1i32 } else { -1 };
-                    self.focus_idx = (self.focus_idx as i32 + dir)
-                        .rem_euclid(n as i32) as usize;
-                    self.pinned_focus_coin = None;
-                    self.chart_view.offset = 0;
-                    self.last_switch = Instant::now();
+                    self.step_focus_full_rank(if fwd { 1 } else { -1 });
                 }
             }
             // Points +/- shortcut (2.9.21): same 10-point step
@@ -3012,17 +3109,38 @@ impl eframe::App for App {
                     self.wheel_set_points(pts);
                 }
             }
-            // Space toggles mini/full; M is the letter backup
+            // Hold Space to toggle mini/full (2.9.23): hold
+            // 400ms, progress fills the toggle row; a tap does
+            // nothing. M is the instant letter backup
             // (function-first, handled above). No ? panel (2.9.2).
-            if !sidebar_focus && pressed(egui::Key::Space) {
-                self.pending_letter = None;
-                self.toggle_mini(ctx);
+            let space_down = ctx.input(|i| i.key_down(egui::Key::Space));
+            if !sidebar_focus && space_down {
+                if self.hold_toggle_source == 0 {
+                    self.hold_toggle_at = Some(Instant::now());
+                    self.hold_toggle_source = 1;
+                    self.hold_toggle_fired = false;
+                }
+                if self.hold_toggle_source == 1 {
+                    ctx.request_repaint();
+                    if !self.hold_toggle_fired
+                        && self.hold_toggle_progress() >= 1.0
+                    {
+                        self.hold_toggle_fired = true;
+                        self.pending_letter = None;
+                        self.toggle_mini(ctx);
+                    }
+                }
+            } else if self.hold_toggle_source == 1 {
+                self.hold_toggle_at = None;
+                self.hold_toggle_source = 0;
+                self.hold_toggle_fired = false;
             }
         }
 
         // Layout memory (2.8): persist window rect + view/scope/TF/
         // tab every 2s when changed (not in mini mode).
-        if !self.mini && self.layout_saved_at.elapsed() >= Duration::from_secs(2) {
+        if !self.mini && self.win_anim.is_none()
+            && self.layout_saved_at.elapsed() >= Duration::from_secs(2) {
             self.layout_saved_at = Instant::now();
             if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
                 let view_key = match self.view {
@@ -3325,9 +3443,17 @@ impl eframe::App for App {
                         let (rect, resp) = ui.allocate_exact_size(
                             Vec2::new(avail_w, 34.0), egui::Sense::click());
                         self.sidebar_item_rects.push(rect);
+                        self.sidebar_toggle_rect = Some(rect);
                         let painter = ui.painter_at(rect);
                         painter.rect_filled(rect, 8.0,
                             if self.mini { pal.accent } else { pal.hover_bg });
+                        // Hold-to-toggle progress fill (2.9.23).
+                        let hold_frac = self.hold_toggle_progress();
+                        if hold_frac > 0.0 {
+                            let mut fill = rect;
+                            fill.set_width(rect.width() * hold_frac);
+                            painter.rect_filled(fill, 8.0, pal.accent);
+                        }
                         painter.rect_stroke(rect, 8.0,
                             egui::Stroke::new(1.0_f32, pal.border),
                             egui::StrokeKind::Inside);
@@ -3365,9 +3491,29 @@ impl eframe::App for App {
                         painter.circle_filled(
                             egui::Pos2::new(knob_x, pill.center().y), 7.0,
                             egui::Color32::WHITE);
-                        let resp = resp.on_hover_text(if self.settings.lang == Lang::Zh { "空格切換" } else { "Space to toggle" });
-                        if resp.clicked() {
-                            self.toggle_mini(ctx);
+                        let resp = resp.on_hover_text(if self.settings.lang == Lang::Zh { "長按空格切換" } else { "Hold Space to toggle" });
+                        // Mouse hold-to-toggle (2.9.23): press
+                        // and hold the row 400ms; a click alone
+                        // does nothing.
+                        if resp.is_pointer_button_down_on() {
+                            if self.hold_toggle_source == 0 {
+                                self.hold_toggle_at = Some(Instant::now());
+                                self.hold_toggle_source = 2;
+                                self.hold_toggle_fired = false;
+                            }
+                            if self.hold_toggle_source == 2 {
+                                ctx.request_repaint();
+                                if !self.hold_toggle_fired
+                                    && self.hold_toggle_progress() >= 1.0
+                                {
+                                    self.hold_toggle_fired = true;
+                                    self.toggle_mini(ctx);
+                                }
+                            }
+                        } else if self.hold_toggle_source == 2 {
+                            self.hold_toggle_at = None;
+                            self.hold_toggle_source = 0;
+                            self.hold_toggle_fired = false;
                         }
                     }
                     ui.add_space(8.0);
@@ -3826,24 +3972,10 @@ impl App {
                 self.page_started = Instant::now();
             }
             5 => {
-                // Coin button wheel (2.9.16): next/prev coin by
-                // rank, header data refreshes with focus_idx;
-                // Wall cursor + page follow the coin.
-                if !self.markets.is_empty() {
-                    // 2.9.20: loop inside vol Top48, wrap ends.
-                    self.focus_idx = hyperliquid_terminal::model::top48_loop_idx(
-                        self.focus_idx, steps, self.markets.len());
-                    self.pinned_focus_coin = None;
-                    self.wall_cursor = self.focus_idx.min(WALL_COUNT - 1);
-                    if self.view == View::Wall {
-                        let mode = self.effective_grid();
-                        self.grid_page =
-                            self.wall_cursor / mode.cells().max(1);
-                        self.page_started = Instant::now();
-                    }
-                    self.chart_view.offset = 0;
-                    self.last_switch = Instant::now();
-                }
+                // Coin button wheel (2.9.22): loop through the
+                // FULL ranking of the 1/2/3 filter; Wall cells
+                // stay Top 24, beyond-24 focus is pinned.
+                self.step_focus_full_rank(steps);
             }
             6 => {
                 // P button wheel (2.9.18): up = on, down = off.
@@ -3883,7 +4015,7 @@ impl App {
                 let label = match &current {
                     Some(m) => format!(
                         "#{} {} · {} ▼\n{} 24h {}",
-                        self.focus_idx + 1,
+                        self.focus_rank_label(),
                         m.coin,
                         self.scope.label(),
                         fmt_price(m.price),
@@ -3897,9 +4029,9 @@ impl App {
                             .min_size(Vec2::new(box_w, 38.0)),
                     )
                     .on_hover_text(if self.settings.lang == Lang::Zh {
-                        "撳開選幣列表／滾輪 Top48 循環轉幣"
+                        "撳開選幣列表／滾輪全排名循環轉幣"
                     } else {
-                        "Click: coin list / wheel: loop Top 48"
+                        "Click: coin list / wheel: loop full ranking"
                     });
                 let steps = self.zone_side_wheel(ui, resp.rect, 5, pal);
                 self.apply_zone_steps(5, steps);
@@ -4052,7 +4184,7 @@ impl App {
             let coin_label = match &current {
                 Some(m) => format!(
                     "#{} {} · {} ▼",
-                    self.focus_idx + 1,
+                    self.focus_rank_label(),
                     m.coin,
                     self.scope.label()
                 ),
@@ -4064,9 +4196,9 @@ impl App {
                         .min_size(Vec2::new(170.0, 32.0)),
                 )
                 .on_hover_text(if self.settings.lang == Lang::Zh {
-                    "撳開選幣列表／滾輪 Top48 循環轉幣"
+                    "撳開選幣列表／滾輪全排名循環轉幣"
                 } else {
-                    "Click: coin list / wheel: loop Top 48"
+                    "Click: coin list / wheel: loop full ranking"
                 });
             // Coin button wheel (2.9.16): hover + wheel turns
             // to the next/prev coin by rank, header refreshes.
@@ -4130,7 +4262,7 @@ impl App {
                 let (dh, dl) = self.daily_hl.get(&m.coin).copied().unwrap_or((0.0, 0.0));
                 let stat = |ui: &mut egui::Ui, label: &str, value: String| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(label).color(pal.muted).size(10.0));
+                        ui.label(RichText::new(label).color(pal.muted).size(11.0));
                         ui.label(RichText::new(value).color(pal.text).size(13.0));
                     });
                 };
@@ -4489,10 +4621,129 @@ impl App {
         (0.0, 0.0, size.x, size.y)
     }
 
-    /// Mini mode toggle (M key / sidebar): shrink to an
-    /// always-on-top small window; restore puts back the previous
-    /// size/position and the settings always-on-top choice.
+    /// Work area of the monitor the window is CURRENTLY on
+    /// (2.9.23): mini/max stay on the screen they were pressed
+    /// on (monitor 1, 2 or 3), replacing the fixed-primary rule.
+    /// Windows: MonitorFromPoint(window centre) + GetMonitorInfo
+    /// rcWork, physical px divided by pixels_per_point (exact on
+    /// the current monitor; mixed-DPI neighbours can be off by
+    /// the scale ratio). Fallback: primary work area.
+    fn current_work_area(ctx: &egui::Context) -> (f32, f32, f32, f32) {
+        #[cfg(windows)]
+        {
+            #[repr(C)]
+            struct WinRect { left: i32, top: i32, right: i32, bottom: i32 }
+            #[repr(C)]
+            struct WinPoint { x: i32, y: i32 }
+            #[repr(C)]
+            struct MonitorInfo {
+                cb_size: u32,
+                rc_monitor: WinRect,
+                rc_work: WinRect,
+                dw_flags: u32,
+            }
+            #[link(name = "user32")]
+            extern "system" {
+                fn MonitorFromPoint(pt: WinPoint, flags: u32) -> *mut core::ffi::c_void;
+                fn GetMonitorInfoW(mon: *mut core::ffi::c_void, info: *mut MonitorInfo) -> i32;
+            }
+            if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+                let ppp = ctx.pixels_per_point().max(0.5);
+                let centre = outer.center();
+                let pt = WinPoint {
+                    x: (centre.x * ppp) as i32,
+                    y: (centre.y * ppp) as i32,
+                };
+                const MONITOR_DEFAULTTONEAREST: u32 = 2;
+                let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+                if !mon.is_null() {
+                    let mut info = MonitorInfo {
+                        cb_size: core::mem::size_of::<MonitorInfo>() as u32,
+                        rc_monitor: WinRect { left: 0, top: 0, right: 0, bottom: 0 },
+                        rc_work: WinRect { left: 0, top: 0, right: 0, bottom: 0 },
+                        dw_flags: 0,
+                    };
+                    let ok = unsafe { GetMonitorInfoW(mon, &mut info) };
+                    let r = &info.rc_work;
+                    if ok != 0 && r.right > r.left && r.bottom > r.top {
+                        return (
+                            r.left as f32 / ppp,
+                            r.top as f32 / ppp,
+                            r.right as f32 / ppp,
+                            r.bottom as f32 / ppp,
+                        );
+                    }
+                }
+            }
+        }
+        Self::primary_work_area(ctx)
+    }
+
+    /// Hold-to-toggle progress 0..1 (2.9.23): Space held or
+    /// mouse held on the toggle row for 400ms fires the switch;
+    /// the row fills with this fraction while holding.
+    fn hold_toggle_progress(&self) -> f32 {
+        match self.hold_toggle_at {
+            Some(at) if !self.hold_toggle_fired => {
+                (at.elapsed().as_secs_f32() / 0.4).clamp(0.0, 1.0)
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Advance the mini/max shrink-grow animation (2.9.23):
+    /// each frame send the interpolated outer position + inner
+    /// size; on landing, mini gets always-on-top, max gets the
+    /// size floor back and maximizes on the CURRENT monitor
+    /// (the animation already moved it inside that work area).
+    fn step_win_anim(&mut self, ctx: &egui::Context) {
+        let Some(anim) = &self.win_anim else { return };
+        let t = anim.started.elapsed().as_secs_f32() / 0.28;
+        let (x, y, w, h) = lerp_rect(anim.from, anim.to, t);
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(x, y)));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(w, h)));
+        ctx.request_repaint();
+        if t < 1.0 {
+            return;
+        }
+        let to_mini = anim.to_mini;
+        self.win_anim = None;
+        if to_mini {
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+            self.applied_on_top = true;
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(
+                MIN_WINDOW_W,
+                MIN_WINDOW_H,
+            )));
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
+                if self.settings.always_on_top {
+                    WindowLevel::AlwaysOnTop
+                } else {
+                    WindowLevel::Normal
+                },
+            ));
+            self.applied_on_top = self.settings.always_on_top;
+        }
+    }
+
+    /// Mini mode toggle (hold Space / hold toggle row / M key):
+    /// animated shrink into the bottom-left toggle on the
+    /// CURRENT monitor, animated grow back out to maximized on
+    /// that same monitor (2.9.23). Content switches at once;
+    /// the window rect lerps over 280ms (step_win_anim).
     fn toggle_mini(&mut self, ctx: &egui::Context) {
+        if self.win_anim.is_some() {
+            return; // one shrink/grow at a time
+        }
+        let work = Self::current_work_area(ctx);
+        let outer = ctx.input(|i| i.viewport().outer_rect);
+        let inner = ctx.screen_rect().size();
+        let from = match outer {
+            Some(r) => (r.min.x, r.min.y, inner.x, inner.y),
+            None => (work.0, work.1, inner.x, inner.y),
+        };
         if self.mini {
             self.mini = false;
             // Restore the exact task left behind (2.9.4): mini
@@ -4525,33 +4776,22 @@ impl App {
                     self.apply_pinned_focus();
                 }
             }
-            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(
-                MIN_WINDOW_W,
-                MIN_WINDOW_H,
-            )));
-            // Space back to full (2.9.14): ALWAYS primary-monitor
-            // maximized, wherever mini was dragged. Move inside
-            // the primary work area first so Windows maximizes on
-            // that monitor, size it sanely, then maximize.
-            let work = Self::primary_work_area(ctx);
-            let (rx, ry) = primary_restore_pos(work);
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(rx, ry)));
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
-                (work.2 - work.0 - 80.0).clamp(MIN_WINDOW_W, 1600.0),
-                (work.3 - work.1 - 80.0).clamp(MIN_WINDOW_H, 1000.0),
-            )));
-            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
-            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
-                if self.settings.always_on_top {
-                    WindowLevel::AlwaysOnTop
-                } else {
-                    WindowLevel::Normal
-                },
-            ));
-            self.applied_on_top = self.settings.always_on_top;
+            // Grow out of the mini toggle to the current
+            // monitor's work area, then maximize there
+            // (step_win_anim finish). Floor lowered during the
+            // animation so the small start size is allowed.
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(320.0, 200.0)));
+            self.win_anim = Some(WinAnim {
+                started: Instant::now(),
+                from,
+                to: (work.0, work.1, work.2 - work.0, work.3 - work.1),
+                to_mini: false,
+            });
         } else {
-            // Leaving a maximized window: un-maximize first so the
-            // mini resize/position commands take effect.
+            // Leaving a maximized window: un-maximize first so
+            // the animation resize/position commands take
+            // effect; the first animation frame re-pins the
+            // captured rect so there is no restore jump.
             if ctx.input(|i| i.viewport().maximized).unwrap_or(false) {
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
             }
@@ -4575,16 +4815,29 @@ impl App {
             self.mini_wheel_accum = 0.0;
             // Mini is exempt from the 980x640 floor.
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(320.0, 200.0)));
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(380.0, 240.0)));
-            // Fixed primary-monitor top-right (2.9.14): every
-            // entry into mini lands in the same corner; the old
-            // remembered mini_pos is ignored.
-            let work = Self::primary_work_area(ctx);
-            let (mx, my) = mini_top_right_pos(work, 380.0, 240.0);
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(mx, my)));
+            // Land so the mini toggle row sits exactly where
+            // the sidebar toggle row is (bottom-left, current
+            // monitor); fallback: bottom-left corner.
+            let (mx, my) = match (outer, self.sidebar_toggle_rect) {
+                (Some(o), Some(t)) => mini_aligned_pos(
+                    work,
+                    380.0,
+                    240.0,
+                    (o.min.x + t.min.x, o.min.y + t.min.y),
+                    (10.0, 196.0),
+                ),
+                _ => mini_bottom_left_pos(work, 380.0, 240.0),
+            };
+            self.win_anim = Some(WinAnim {
+                started: Instant::now(),
+                from,
+                to: (mx, my, 380.0, 240.0),
+                to_mini: true,
+            });
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
             self.applied_on_top = true;
         }
+        ctx.request_repaint();
     }
 
     fn ui_mini(&mut self, ui: &mut egui::Ui, pal: &theme::Palette, texts: &i18n::T) {
@@ -4619,65 +4872,31 @@ impl App {
             .unwrap_or_else(|| "BTC".into());
         let item = self.all_markets.iter().find(|t| t.market.coin == coin).cloned();
         // Drag anywhere to move the window, except the mini
-        // toggle on the right (2.9.19): "Mini mode:" label +
-        // toggle, mouse-clickable to leave mini without Space.
+        // toggle row at the BOTTOM-LEFT (2.9.23): same row
+        // component as the sidebar Mini/Max toggle, so the
+        // shrink/grow animation reads as one toggle. Hold it
+        // (or hold Space) 400ms to leave mini.
         let full = ui.max_rect();
         let toggle_rect = Rect::from_min_size(
-            egui::Pos2::new(full.right() - 42.0, full.top() + 5.0),
-            Vec2::new(40.0, 20.0),
-        );
-        let label_rect = Rect::from_min_size(
-            egui::Pos2::new(toggle_rect.left() - 74.0, full.top() + 5.0),
-            Vec2::new(70.0, 20.0),
+            egui::Pos2::new(full.left(), full.bottom() - 34.0),
+            Vec2::new(full.width(), 34.0),
         );
         let drag = ui.interact(full, ui.id().with("mini_drag"), egui::Sense::drag());
         if drag.drag_started() {
             let on_toggle = ui
                 .ctx()
                 .input(|i| i.pointer.press_origin())
-                .map(|pos| toggle_rect.contains(pos) || label_rect.contains(pos))
+                .map(|pos| toggle_rect.contains(pos))
                 .unwrap_or(false);
             if !on_toggle {
                 ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
             }
         }
-        let toggle_resp = ui
-            .interact(toggle_rect, ui.id().with("mini_toggle"), egui::Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(format!("{} · Space", texts.mini_mode));
-        {
-            ui.painter_at(label_rect).text(
-                egui::Pos2::new(label_rect.right(), label_rect.center().y),
-                egui::Align2::RIGHT_CENTER,
-                if self.settings.lang == Lang::Zh { "迷你模式:" } else { "Mini mode:" },
-                egui::FontId::proportional(12.0), pal.muted);
-            let painter = ui.painter_at(toggle_rect);
-            painter.rect_filled(toggle_rect, 10.0, pal.accent);
-            painter.rect_stroke(
-                toggle_rect,
-                10.0,
-                egui::Stroke::new(1.0_f32, pal.border),
-                egui::StrokeKind::Inside,
-            );
-            // Knob right = mini on, same as the sidebar toggle.
-            painter.circle_filled(
-                egui::Pos2::new(toggle_rect.right() - 10.0, toggle_rect.center().y),
-                7.0,
-                egui::Color32::WHITE,
-            );
-        }
-        if toggle_resp.clicked() {
-            let ctx = ui.ctx().clone();
-            self.toggle_mini(&ctx);
-            return;
-        }
         // Coin name centred; carousel countdown bar under it
-        // shows time to the next auto switch. Right side inset
-        // by label+toggle width so a long coin name truncates
-        // clear of "Mini mode:" + toggle (2.9.19).
+        // shows time to the next auto switch.
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(
-                Vec2::new((ui.available_width() - 118.0).max(40.0), 30.0),
+                Vec2::new(ui.available_width().max(40.0), 30.0),
                 egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                 |ui| {
                     ui.add(
@@ -4728,7 +4947,7 @@ impl App {
             }
             // Chart fills whatever height is left (2.9.3): the
             // old fixed 90px left the bottom half blank.
-            let chart_h = (ui.available_height() - 18.0).max(40.0); // room for Space hint
+            let chart_h = (ui.available_height() - 62.0).max(40.0); // room for hint + bottom toggle row
             if let Some(cs) = self.candles.get(&coin).filter(|c| c.len() >= 2) {
                 let rect = Rect::from_min_size(
                     ui.cursor().min,
@@ -4748,16 +4967,67 @@ impl App {
         } else {
             ui.label(texts.loading);
         }
-        // Space hint (2.9.17): small, bottom of the mini window.
+        // Hold hint + bottom-left toggle row (2.9.23), same
+        // component as the sidebar row: label left, pill right,
+        // hold progress fill. Mouse hold or hold Space leaves.
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), 16.0),
             egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
             |ui| {
                 ui.label(RichText::new(
-                    if self.settings.lang == Lang::Zh { "空格切換" } else { "Space to toggle" },
+                    if self.settings.lang == Lang::Zh { "長按空格切換" } else { "Hold Space to toggle" },
                 ).color(pal.muted).size(11.0));
             },
         );
+        ui.add_space(4.0);
+        let (rect, resp) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), 34.0), egui::Sense::click());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 8.0, pal.accent);
+        let hold_frac = self.hold_toggle_progress();
+        if hold_frac > 0.0 {
+            let mut fill = rect;
+            fill.set_width(rect.width() * hold_frac);
+            painter.rect_filled(fill, 8.0, pal.hover_bg);
+        }
+        painter.rect_stroke(rect, 8.0,
+            egui::Stroke::new(1.0_f32, pal.border),
+            egui::StrokeKind::Inside);
+        let fg = if pal.dark { egui::Color32::from_rgb(6, 24, 22) } else { egui::Color32::WHITE };
+        painter.text(
+            egui::Pos2::new(rect.left() + 10.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            if self.settings.lang == Lang::Zh { "▣ 迷你模式" } else { "▣ Mini Mode" },
+            egui::FontId::proportional(13.0), fg);
+        let pill = egui::Rect::from_center_size(
+            egui::Pos2::new(rect.right() - 26.0, rect.center().y),
+            Vec2::new(36.0, 20.0));
+        painter.rect_filled(pill, 10.0, pal.cell_bg);
+        painter.circle_filled(
+            egui::Pos2::new(pill.right() - 10.0, pill.center().y), 7.0,
+            egui::Color32::WHITE);
+        let resp = resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if self.settings.lang == Lang::Zh { "長按空格切換" } else { "Hold Space to toggle" });
+        if resp.is_pointer_button_down_on() {
+            if self.hold_toggle_source == 0 {
+                self.hold_toggle_at = Some(Instant::now());
+                self.hold_toggle_source = 2;
+                self.hold_toggle_fired = false;
+            }
+            if self.hold_toggle_source == 2 {
+                ui.ctx().request_repaint();
+                if !self.hold_toggle_fired && self.hold_toggle_progress() >= 1.0 {
+                    self.hold_toggle_fired = true;
+                    let ctx = ui.ctx().clone();
+                    self.toggle_mini(&ctx);
+                }
+            }
+        } else if self.hold_toggle_source == 2 {
+            self.hold_toggle_at = None;
+            self.hold_toggle_source = 0;
+            self.hold_toggle_fired = false;
+        }
     }
 
     fn mini_cycle_coin(&mut self, dir: i32, wrap: bool) {
@@ -4964,7 +5234,9 @@ impl App {
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut self.picker_query)
                             .hint_text(texts.search_all)
-                            .desired_width(300.0),
+                            .font(egui::FontId::proportional(15.0))
+                            .margin(egui::Margin::symmetric(10, 9))
+                            .desired_width(320.0),
                     );
                     self.text_input_focused = true;
                     if !edit.has_focus() {
@@ -5390,16 +5662,17 @@ impl App {
                 egui::FontId::proportional(11.0),
                 pal.text,
             );
-            let frac = if self.wall_paused {
-                0.0
-            } else {
-                (self.page_started.elapsed().as_secs_f32() / 10.0).clamp(0.0, 1.0)
-            };
-            let bar = Rect::from_min_size(
-                Pos2::new(origin.x, origin.y + avail.y - 4.0),
-                Vec2::new(avail.x * frac, 3.0),
-            );
-            ui.painter().rect_filled(bar, 1.5, pal.accent);
+            // Countdown bar only while auto scroll runs
+            // (2.9.23): stopped = no bar at all.
+            if self.settings.wall_auto_scroll_on(mode) && !self.wall_paused {
+                let frac = (self.page_started.elapsed().as_secs_f32() / 10.0)
+                    .clamp(0.0, 1.0);
+                let bar = Rect::from_min_size(
+                    Pos2::new(origin.x, origin.y + avail.y - 4.0),
+                    Vec2::new(avail.x * frac, 3.0),
+                );
+                ui.painter().rect_filled(bar, 1.5, pal.accent);
+            }
         }
         // RPG cell cursor (2.9.2): always on the Wall, arrows
         // move it, Enter opens that cell's Single chart.
@@ -5525,7 +5798,9 @@ impl App {
             let list_edit = ui.add(
                 egui::TextEdit::singleline(&mut self.top48_query)
                     .hint_text(texts.search_all)
-                    .desired_width(260.0),
+                    .font(egui::FontId::proportional(15.0))
+                    .margin(egui::Margin::symmetric(10, 9))
+                    .desired_width(280.0),
             );
             if list_edit.has_focus() {
                 self.text_input_focused = true;

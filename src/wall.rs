@@ -77,7 +77,7 @@ pub fn draw_cell(
             .strong(),
     );
     if market.is_xyz() && inner.width() > 200.0 {
-        child.label(RichText::new("xyz").color(pal.accent).size(10.0 * sc));
+        child.label(RichText::new("xyz").color(pal.accent).size(11.0 * sc));
     }
     child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         // Window label: points×TF — the whole chart window, NOT one TF period.
