@@ -17,7 +17,7 @@ use hyperliquid_terminal::api;
 use hyperliquid_terminal::update::{self, Release};
 use hyperliquid_terminal::db::{default_db_path, Db};
 use hyperliquid_terminal::model::{
-    clamp_window, cycle_tf, mini_top_right_pos, primary_restore_pos, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
+    clamp_window, cycle_tf, cycle_tf_wrap, mini_top_right_pos, primary_restore_pos, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
     MIN_WINDOW_H, MIN_WINDOW_W,
     classify_first_letter, classify_tab, move_sidebar_item, move_wall_cursor, move_watchlist, wall_cell_at,
     resolve_pending_letter, search_markets, secs_to_next_funding, sort_items, tf_millis,
@@ -28,7 +28,7 @@ use hyperliquid_terminal::model::{
     SortMode, TickerItem, TIMEFRAMES,
 };
 use hyperliquid_terminal::settings::{
-    clamp_points, cycle_points, wall_wheel_points, wheel_points, AccentColor, FontSize, Lang, Settings, ThemeMode,
+    clamp_points, cycle_points, points_key_step, wall_wheel_points, wheel_points, AccentColor, FontSize, Lang, Settings, ThemeMode,
 };
 use settings_ui::SettingsAction;
 use std::collections::{HashMap, HashSet};
@@ -555,7 +555,7 @@ impl App {
             update_state: if env_override("UPDATE").as_deref() == Some("available") {
                 // Preview override: fake a newer release for screenshots.
                 UpdateState::Available(Release {
-                    version: "2.9.20".into(), tag: "v2.9.20".into(),
+                    version: "2.9.21".into(), tag: "v2.9.21".into(),
                     html_url: String::new(), exe: None, zip: None,
                 })
             } else { UpdateState::Idle },
@@ -1652,7 +1652,7 @@ impl App {
             },
             't' => {
                 if self.view != View::Settings {
-                    let tf = cycle_tf(&self.tf, if shift { -1 } else { 1 });
+                    let tf = cycle_tf_wrap(&self.tf, if shift { -1 } else { 1 });
                     self.set_tf(tf);
                 }
             }
@@ -2995,6 +2995,23 @@ impl eframe::App for App {
                     self.last_switch = Instant::now();
                 }
             }
+            // Points +/- shortcut (2.9.21): same 10-point step
+            // as one Wall wheel notch, clamped 60..=180. Wall /
+            // List only (points shown there); '+' is Shift+= on
+            // the main row or numpad +, '=' alone also counts.
+            if !sidebar_focus && !self.mini
+                && matches!(self.view, View::Wall | View::List)
+            {
+                let dir = if pressed(egui::Key::Plus) || pressed(egui::Key::Equals) {
+                    1
+                } else if pressed(egui::Key::Minus) {
+                    -1
+                } else { 0 };
+                if dir != 0 {
+                    let pts = points_key_step(self.settings.points, dir);
+                    self.wheel_set_points(pts);
+                }
+            }
             // Space toggles mini/full; M is the letter backup
             // (function-first, handled above). No ? panel (2.9.2).
             if !sidebar_focus && pressed(egui::Key::Space) {
@@ -3323,26 +3340,16 @@ impl eframe::App for App {
                         // fall back to a shorter form; full text
                         // stays on the tooltip.
                         let font = egui::FontId::proportional(13.0);
-                        let full = format!("▣ {} · Space", texts.mini_mode);
-                        let short = if self.settings.lang == Lang::Zh {
-                            format!("▣ {}", texts.mini_mode)
+                        // 2.9.20: label shows current state, no
+                        // "· Space"; hint is Space to toggle.
+                        let full = if self.settings.lang == Lang::Zh {
+                            if self.mini { "▣ 迷你模式".to_string() } else { "▣ 最大模式".to_string() }
+                        } else if self.mini {
+                            "▣ Mini Mode".to_string()
                         } else {
-                            "▣ Mini · Space".to_string()
+                            "▣ Max Mode".to_string()
                         };
-                        let tiny = if self.settings.lang == Lang::Zh {
-                            "▣ 迷你".to_string()
-                        } else {
-                            "▣ Mini".to_string()
-                        };
-                        let cands: Vec<&str> =
-                            vec![full.as_str(), short.as_str(), tiny.as_str()];
-                        let label = fit_label(&cands, rect.width() - 66.0, |s| {
-                            painter
-                                .layout_no_wrap(s.to_string(), font.clone(), fg)
-                                .size()
-                                .x
-                        })
-                        .to_string();
+                        let label = full.clone();
                         painter.text(
                             egui::Pos2::new(rect.left() + 10.0, rect.center().y),
                             egui::Align2::LEFT_CENTER,
@@ -3358,7 +3365,7 @@ impl eframe::App for App {
                         painter.circle_filled(
                             egui::Pos2::new(knob_x, pill.center().y), 7.0,
                             egui::Color32::WHITE);
-                        let resp = resp.on_hover_text(full);
+                        let resp = resp.on_hover_text(if self.settings.lang == Lang::Zh { "空格切換" } else { "Space to toggle" });
                         if resp.clicked() {
                             self.toggle_mini(ctx);
                         }
@@ -3526,9 +3533,9 @@ impl eframe::App for App {
                     } else {
                         match self.view {
                             View::Wall => if zh {
-                                "方向揀格 · Enter · T TF · G 格數 · 滾輪折點上−10下+10 · Tab 切頁"
+                                "方向揀格 · Enter · T TF · G 格數 · +/− 折點 · Tab 切頁"
                             } else {
-                                "Arrows · Enter · T TF · G grid · wheel points up-10/down+10 · Tab page"
+                                "Arrows · Enter · T TF · G grid · +/- points · Tab page"
                             },
                             View::Focus => if zh {
                                 "←→ 換幣 · 滾輪縮放 · T TF · Tab 切頁"
@@ -3536,9 +3543,9 @@ impl eframe::App for App {
                                 "Left/Right coin · wheel zoom · T TF · Tab page"
                             },
                             View::List => if zh {
-                                "↑↓ 揀行 · Enter · Tab 切頁 · L 多圖牆"
+                                "↑↓ 揀行 · Enter · +/− 折點 · Tab 切頁 · L 多圖牆"
                             } else {
-                                "Up/Down · Enter · Tab page · L Wall"
+                                "Up/Down · Enter · +/- points · Tab page · L Wall"
                             },
                             View::Settings => if zh {
                                 "Tab 切頁 · F1-F4 模式 · Esc Esc 多圖牆"
@@ -3823,9 +3830,9 @@ impl App {
                 // rank, header data refreshes with focus_idx;
                 // Wall cursor + page follow the coin.
                 if !self.markets.is_empty() {
-                    let n = self.markets.len() as i32;
-                    self.focus_idx =
-                        (self.focus_idx as i32 + steps).clamp(0, n - 1) as usize; // 2.9.17 rank ends stop
+                    // 2.9.20: loop inside vol Top48, wrap ends.
+                    self.focus_idx = hyperliquid_terminal::model::top48_loop_idx(
+                        self.focus_idx, steps, self.markets.len());
                     self.pinned_focus_coin = None;
                     self.wall_cursor = self.focus_idx.min(WALL_COUNT - 1);
                     if self.view == View::Wall {
@@ -3875,7 +3882,8 @@ impl App {
                 // Box 1: coin / market selector + price/24h%
                 let label = match &current {
                     Some(m) => format!(
-                        "{} · {} ▼\n{} 24h {}",
+                        "#{} {} · {} ▼\n{} 24h {}",
+                        self.focus_idx + 1,
                         m.coin,
                         self.scope.label(),
                         fmt_price(m.price),
@@ -3889,9 +3897,9 @@ impl App {
                             .min_size(Vec2::new(box_w, 38.0)),
                     )
                     .on_hover_text(if self.settings.lang == Lang::Zh {
-                        "撳開選幣列表／滾輪轉上一個下一個幣"
+                        "撳開選幣列表／滾輪 Top48 循環轉幣"
                     } else {
-                        "Click: coin list / wheel: prev/next coin"
+                        "Click: coin list / wheel: loop Top 48"
                     });
                 let steps = self.zone_side_wheel(ui, resp.rect, 5, pal);
                 self.apply_zone_steps(5, steps);
@@ -4043,12 +4051,8 @@ impl App {
         ui.horizontal(|ui| {
             let coin_label = match &current {
                 Some(m) => format!(
-                    "{} {} · {} ▼",
-                    if self.view == View::Focus {
-                        format!("#{} ", self.focus_idx + 1)
-                    } else {
-                        String::new()
-                    },
+                    "#{} {} · {} ▼",
+                    self.focus_idx + 1,
                     m.coin,
                     self.scope.label()
                 ),
@@ -4060,9 +4064,9 @@ impl App {
                         .min_size(Vec2::new(170.0, 32.0)),
                 )
                 .on_hover_text(if self.settings.lang == Lang::Zh {
-                    "撳開選幣列表／滾輪轉上一個下一個幣"
+                    "撳開選幣列表／滾輪 Top48 循環轉幣"
                 } else {
-                    "Click: coin list / wheel: prev/next coin"
+                    "Click: coin list / wheel: loop Top 48"
                 });
             // Coin button wheel (2.9.16): hover + wheel turns
             // to the next/prev coin by rank, header refreshes.
@@ -4855,7 +4859,7 @@ impl App {
             return;
         }
         let zh = self.settings.lang == Lang::Zh;
-        let rows: [(&str, &str, &str); 14] = [
+        let rows: [(&str, &str, &str); 15] = [
             ("↑↓←→", "多圖牆揀格", "Wall: select cell"),
             ("Enter", "入單圖", "Open Single"),
             ("T / Shift+T", "TF 轉換 / 反向（兩端停）", "TF step / back (ends stop)"),
@@ -4867,6 +4871,7 @@ impl App {
             ("Tab / Shift+Tab", "直接切側欄頁面／反向", "Cycle sidebar pages / back"),
             ("長按 Esc", "入設定頁", "Hold: Settings"),
             ("F1–F4", "多圖牆/列表/單圖/設定", "Wall/List/Single/Settings"),
+            ("+ / −", "折點 ±10（60–180）", "Points +/-10 (60-180)"),
             ("滾輪", "多圖牆折點上−10下+10 / 單圖縮放", "Wall points up-10/down+10 / zoom"),
             ("滾輪/側滾輪", "停留分區控制；單圖側鍵切幣", "Hover zone wheel; Single side-button coin"),
             ("Esc / Esc Esc", "退一層 / 返多圖牆", "Back / Wall"),

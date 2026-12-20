@@ -72,6 +72,21 @@ pub fn cycle_tf(current: &str, dir: i32) -> &'static str {
     TIMEFRAMES[(idx + dir).clamp(0, n - 1) as usize]
 }
 
+/// T key TF step (2.9.20): wraps around; wheel stays clamped.
+pub fn cycle_tf_wrap(current: &str, dir: i32) -> &'static str {
+    let idx = TIMEFRAMES.iter().position(|tf| *tf == current).unwrap_or(3) as i32;
+    TIMEFRAMES[(idx + dir).rem_euclid(TIMEFRAMES.len() as i32) as usize]
+}
+
+/// Coin-button wheel (2.9.20): loop inside the volume Top 48,
+/// wrapping at both ends (the one wheel exception the owner
+/// asked for). Rank label is focus_idx + 1.
+pub fn top48_loop_idx(current: usize, steps: i32, market_len: usize) -> usize {
+    let n = market_len.min(48) as i32;
+    if n <= 0 { return 0; }
+    (current as i32 + steps).rem_euclid(n) as usize
+}
+
 /// Wall grid modes, cycled with G / the grid button (2.9.2):
 /// 24 cells (6x4 full wall) -> 1 -> 2x2 (4) -> 2 rows x 4 cols (8) -> 24.
 /// Modes smaller than 24 page through the Top-24 pool every 10 seconds.
@@ -791,6 +806,14 @@ pub fn auto_scroll_wheel_on(steps: i32) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top48_wheel_loops() {
+        assert_eq!(top48_loop_idx(47, 1, 393), 0);
+        assert_eq!(top48_loop_idx(0, -1, 393), 47);
+        assert_eq!(top48_loop_idx(5, 1, 393), 6);
+        assert_eq!(top48_loop_idx(2, 1, 3), 0);
+    }
 
     #[test]
     fn mini_fixed_primary_top_right_and_restore() {

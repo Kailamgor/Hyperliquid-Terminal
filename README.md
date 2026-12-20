@@ -1,9 +1,17 @@
-# Hyperliquid Terminal 2.9.19 — Hyperliquid 多圖牆（Rust 版）
+# Hyperliquid Terminal 2.9.21 — Hyperliquid 多圖牆（Rust 版）
 
 正式計劃名 **Hyperliquid Terminal**（2.5 前叫 HLWall）。
 
 Windows 11 單一 exe，唔使安裝任何 runtime。雙擊 `HyperliquidTerminal.exe` 就開。
 未簽名，SmartScreen 彈「Windows 已保護您的電腦」時撳「其他資訊 → 仍要執行」。
+
+## 2.9.21
+
+- 折點快捷鍵 `+`／`-`：每次 ±10 點（同 Wall 滾輪一格同長度），clamp 60–180，底部提示同 cheatsheet 同步。
+
+## 2.9.20
+
+- 左上角幣名掣顯示排名 #1 #2，滾輪喺成交量 Top48 入面循環轉幣（到尾返頭）。
 
 ## 功能
 

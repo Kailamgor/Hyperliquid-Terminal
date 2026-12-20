@@ -220,6 +220,12 @@ pub fn wheel_points(current: usize, accum_px: f32) -> (usize, f32) {
 /// to 60..=180. Same remainder/clamp rules as wheel_points.
 pub const WALL_WHEEL_POINTS_PER_NOTCH: i32 = 10;
 
+/// Points +/- shortcut (2.9.21): same 10-point step as one Wall
+/// wheel notch; dir +1 = '+' key, -1 = '-' key, clamped 60..=180.
+pub fn points_key_step(current: usize, dir: i32) -> usize {
+    clamp_points((current as i32 + dir.signum() * WALL_WHEEL_POINTS_PER_NOTCH).max(0) as usize)
+}
+
 pub fn wall_wheel_points(current: usize, accum_px: f32) -> (usize, f32) {
     let steps = (accum_px / WHEEL_NOTCH_PX).trunc() as i32;
     if steps == 0 {
@@ -604,6 +610,13 @@ mod tests {
         assert_eq!(wall_wheel_points(90, 55.0), (80, 15.0));
         assert_eq!(wall_wheel_points(60, 40.0), (60, 0.0));
         assert_eq!(wall_wheel_points(180, -40.0), (180, 0.0));
+        // +/- shortcut (2.9.21): +-10 per press, clamped.
+        assert_eq!(points_key_step(90, 1), 100);
+        assert_eq!(points_key_step(90, -1), 80);
+        assert_eq!(points_key_step(175, 1), 180);
+        assert_eq!(points_key_step(65, -1), 60);
+        assert_eq!(points_key_step(180, 1), 180);
+        assert_eq!(points_key_step(60, -1), 60);
     }
 
     #[test]
