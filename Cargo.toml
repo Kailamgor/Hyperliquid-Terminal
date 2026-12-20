@@ -1,0 +1,39 @@
+[package]
+name = "hyperliquid-terminal"
+version = "2.9.17"
+edition = "2021"
+description = "Hyperliquid Terminal — Top-24 multi-chart wall + Top-48 picker for Windows 11 (Rust + egui/wgpu + SQLite)"
+license = "MIT"
+
+[lib]
+name = "hyperliquid_terminal"
+path = "src/lib.rs"
+
+[[bin]]
+name = "HyperliquidTerminal"
+path = "src/main.rs"
+
+[dependencies]
+# GUI: egui via eframe, wgpu GPU renderer
+eframe = { version = "0.32", default-features = false, features = ["wgpu", "glow", "default_fonts", "x11", "wayland"] }
+egui = "0.32"
+# wgpu GPU backends (eframe's wgpu feature alone enables none)
+wgpu = { version = "25", default-features = false, features = ["dx12", "vulkan", "gles", "wgsl"] }
+# SQL storage: bundled SQLite, no system dependency
+rusqlite = { version = "0.32", features = ["bundled"] }
+# HTTP: blocking client, native TLS (Schannel on Windows, OpenSSL on Linux)
+ureq = { version = "2", default-features = false, features = ["json", "native-tls"] }
+native-tls = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 16
+strip = true
+debug = false
