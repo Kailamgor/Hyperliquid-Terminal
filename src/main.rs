@@ -14,10 +14,10 @@ mod wall;
 
 use egui::{Pos2, Rect, RichText, Vec2, ViewportCommand, WindowLevel};
 use hyperliquid_terminal::api;
-use hyperliquid_terminal::update::{self, Release};
+use hyperliquid_terminal::update::{self, Release, VersionButtonState};
 use hyperliquid_terminal::db::{default_db_path, Db};
 use hyperliquid_terminal::model::{
-    clamp_window, cycle_tf, cycle_tf_wrap, dock_top_right_pos_exact, dock_window_indices, mini_next_idx, MINI_POOL, lerp_rect, rightmost_work_area, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
+    clamp_window, cycle_tf, cycle_tf_wrap, dock_top_right_pos_exact, dock_window_indices, rounded_rect_border_point, rounded_rect_perimeter, mini_next_idx, MINI_POOL, DOCK_W, DOCK_H, DOCK_SCALE, lerp_rect, rightmost_work_area, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
     MIN_WINDOW_H, MIN_WINDOW_W,
     classify_first_letter, classify_tab, move_sidebar_item, move_wall_cursor, move_watchlist, wall_cell_at,
     resolve_pending_letter, search_markets, secs_to_next_funding, sort_items, tf_millis,
@@ -201,7 +201,6 @@ struct MiniSnapshot {
     grid_page: usize,
     wall_cursor: usize,
     list_sel: usize,
-    paused: bool,
     wall_paused: bool,
     chart_visible: usize,
     chart_offset: usize,
@@ -240,7 +239,6 @@ struct App {
     focus_attempt_at: HashMap<String, Instant>,
     daily_hl: HashMap<String, (f64, f64)>,
     focus_idx: usize,
-    paused: bool,
     chart_view: chart::ViewState,
     hovered: Option<usize>,
     // async data plumbing
@@ -510,8 +508,9 @@ impl App {
         let (tx, rx) = channel();
         // Self-update (2.9.19): one quiet check at startup so the
         // version button can badge a new release, Tailscale-style.
-        if env_override("UPDATE").as_deref() != Some("off")
-            && env_override("UPDATE").as_deref() != Some("available") {
+        // Any HLTERMINAL_UPDATE preview state suppresses the
+        // startup check so screenshots keep the faked state.
+        if env_override("UPDATE").is_none() {
             let txu = tx.clone();
             std::thread::spawn(move || {
                 let _ = txu.send(Msg::UpdateCheck(update::check_latest()));
@@ -567,7 +566,6 @@ impl App {
             focus_attempt_at: HashMap::new(),
             daily_hl: HashMap::new(),
             focus_idx: 0,
-            paused: false,
             chart_view: chart::ViewState {
                 visible: single_visible,
                 offset: 0,
@@ -689,14 +687,32 @@ impl App {
             hold_toggle_at: None,
             hold_toggle_source: 0,
             hold_toggle_fired: false,
-            update_state: if env_override("UPDATE").as_deref() == Some("available") {
-                // Preview override: fake a newer release for screenshots.
-                UpdateState::Available(Release {
-                    version: "2.9.23".into(), tag: "v2.9.23".into(),
+            update_state: match env_override("UPDATE").as_deref() {
+                // Preview overrides: fake update states for
+                // screenshots (2.9.38: every version-button
+                // state, so label fit can be eyeballed).
+                Some("available") => UpdateState::Available(Release {
+                    version: "2.9.38".into(), tag: "v2.9.38".into(),
                     html_url: String::new(), exe: None, zip: None,
-                })
-            } else { UpdateState::Idle },
-            check_anim_start: None,
+                }),
+                Some("checking") => UpdateState::Checking,
+                Some("uptodate") => UpdateState::UpToDate,
+                Some("downloading") => UpdateState::Downloading(Release {
+                    version: "2.9.38".into(), tag: "v2.9.38".into(),
+                    html_url: String::new(), exe: None, zip: None,
+                }, 100, 100),
+                Some("restart") => UpdateState::ReadyToRestart(
+                    "2.9.38".into(), std::path::PathBuf::new()),
+                Some("zip") => UpdateState::ZipDownloaded(
+                    std::path::PathBuf::new()),
+                Some("failed") => UpdateState::Failed(
+                    "preview failure".into()),
+                _ => UpdateState::Idle,
+            },
+            // Preview: start the dot lap so screenshots show it.
+            check_anim_start: if env_override("UPDATE").as_deref() == Some("checking") {
+                Some(Instant::now())
+            } else { None },
             check_anim_dur: 2.0,
             pending_update: None,
             header_menu: match env_override("MENU").as_deref() {
@@ -1269,7 +1285,6 @@ impl App {
     /// it (appended after the ranking; wall pool stays Top 24),
     /// and the Dock Loop pauses so the picked coin stays put.
     fn open_coin_candle(&mut self, coin: String) {
-        self.paused = true;
         self.pinned_focus_coin = Some(coin.clone());
         if self.markets.iter().any(|m| m.coin == coin)
             || self.ticker.iter().any(|t| t.market.coin == coin)
@@ -1467,7 +1482,6 @@ impl App {
 
     /// Pick a coin from a market's Top-48 list (picker dropdown,
     /// Top-48 page): the wall scope follows the picked market, then
-    /// the coin opens on the K-Line page, pinned and paused.
     fn pick_coin(&mut self, scope: Scope, coin: String) {
         self.picker_open = None;
         self.picker_query.clear();
@@ -2030,10 +2044,7 @@ impl App {
                     self.settings.save(&self.db);
                     self.page_started = Instant::now();
                 }
-                View::Focus => {
-                    self.paused = !self.paused;
-                    self.last_switch = Instant::now();
-                }
+                // Single: no carousel, P does nothing (2.9.38).
                 _ => {}
             },
             't' => {
@@ -2764,15 +2775,8 @@ impl eframe::App for App {
                 self.apply_points_fetch();
             }
         }
-        // dock loop auto-advance
-        if self.view == View::Focus && !self.paused && !self.markets.is_empty() {
-            if self.last_switch.elapsed() >= Duration::from_secs(10) {
-                self.pinned_focus_coin = None;
-                self.focus_idx = (self.focus_idx + 1) % self.markets.len();
-                self.last_switch = Instant::now();
-                self.chart_view.offset = 0; // keep user candle count (2.9.3)
-            }
-        }
+        // Single never carousels (2.9.38): the coin stays put
+        // until the user switches it (arrows / picker / wheel).
         if !self.mini && self.win_anim.is_none()
             && self.settings.always_on_top != self.applied_on_top {
             self.applied_on_top = self.settings.always_on_top;
@@ -3165,11 +3169,6 @@ impl eframe::App for App {
                                     self.grid_page = 0;
                                     self.page_started = Instant::now();
                                 }
-                            } else if enter {
-                                if self.view == View::Focus {
-                                    self.paused = !self.paused;
-                                    self.last_switch = Instant::now();
-                                }
                             }
                         }
                         FocusZone::Main => match self.view {
@@ -3517,17 +3516,26 @@ impl eframe::App for App {
                     let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
                     let painter = ui.painter_at(rect);
                     // Bottom toggle row, same look as Dock/sidebar.
+                    let row_h = if self.mini { 34.0 * DOCK_SCALE } else { 34.0 };
                     let row = egui::Rect::from_min_size(
-                        egui::Pos2::new(rect.left(), rect.bottom() - 34.0),
-                        Vec2::new(if self.mini { 148.0 } else { rect.width().min(196.0) }, 34.0),
+                        egui::Pos2::new(rect.left(), rect.bottom() - row_h),
+                        Vec2::new(
+                            if self.mini { 148.0 * DOCK_SCALE } else { rect.width().min(196.0) },
+                            row_h,
+                        ),
                     );
                     painter.rect_filled(row, 8.0, pal.accent);
                     let fg = if pal.dark { egui::Color32::from_rgb(6, 24, 22) } else { egui::Color32::WHITE };
                     painter.text(
-                        egui::Pos2::new(row.left() + 10.0, row.center().y),
+                        egui::Pos2::new(
+                            row.left() + 10.0 * if self.mini { DOCK_SCALE } else { 1.0 },
+                            row.center().y,
+                        ),
                         egui::Align2::LEFT_CENTER,
                         if self.mini { "\u{25a3} Dock" } else { "\u{25a3} Dashboard" },
-                        egui::FontId::proportional(13.0), fg);
+                        egui::FontId::proportional(
+                            13.0 * if self.mini { DOCK_SCALE } else { 1.0 },
+                        ), fg);
                     if self.settings.show_clock {
                         painter.text(
                             egui::Pos2::new(rect.right(), rect.bottom() - 46.0),
@@ -3549,7 +3557,9 @@ impl eframe::App for App {
                 .frame(
                     egui::Frame::new()
                         .fill(pal.bg)
-                        .inner_margin(egui::Margin::same(10)),
+                        // 2.9.38: Dock enlarged 1.25x, margin
+                        // scales with the content.
+                        .inner_margin(egui::Margin::same((10.0 * DOCK_SCALE) as i8)),
                 )
                 .show(ctx, |ui| self.ui_mini(ui, &pal, &texts));
             self.ui_cheatsheet(ctx, &pal, &texts);
@@ -3935,44 +3945,92 @@ impl eframe::App for App {
                     let zh = self.settings.lang == Lang::Zh;
                     let cur = env!("CARGO_PKG_VERSION");
                     enum Act { None, Check, Download, Restart }
-                    let (label, act, hot) = match &self.update_state {
-                        UpdateState::Idle => (format!("v{cur}"), Act::Check, false),
-                        UpdateState::Checking => (
-                            if zh { format!("v{cur} · 檢查更新中…") }
-                            else { format!("v{cur} · Checking for updates…") }, Act::None, false),
-                        UpdateState::UpToDate => (
-                            if zh { format!("v{cur} · 已是最新版") }
-                            else { format!("v{cur} · Up to date") }, Act::Check, false),
-                        UpdateState::Available(rel) => (
-                            if zh { format!("⬆ 更新至 v{}", rel.version) }
-                            else { format!("⬆ Update to v{}", rel.version) },
-                            Act::Download, true),
+                    // 2.9.38: short face labels that fit the
+                    // 172px sidebar (148px of text); full wording
+                    // in the tooltip. The old long labels were
+                    // clipped at the button edge ("Restart to
+                    // update to v2.9." with the rest cut off).
+                    let (vstate, act, hot) = match &self.update_state {
+                        UpdateState::Idle =>
+                            (VersionButtonState::Idle, Act::Check, false),
+                        UpdateState::Checking =>
+                            (VersionButtonState::Checking, Act::None, false),
+                        UpdateState::UpToDate =>
+                            (VersionButtonState::UpToDate, Act::Check, false),
+                        UpdateState::Available(rel) =>
+                            (VersionButtonState::Available(&rel.version),
+                             Act::Download, true),
                         UpdateState::Downloading(rel, done, total) => {
                             let pct = if *total > 0 {
                                 *done as f64 / *total as f64 * 100.0
                             } else { 0.0 };
-                            (if zh { format!("下載緊 v{} · {pct:.0}%", rel.version) }
-                             else { format!("Downloading v{} · {pct:.0}%", rel.version) },
+                            (VersionButtonState::Downloading(&rel.version, pct),
                              Act::None, true)
                         }
-                        UpdateState::ReadyToRestart(v, _) => (
-                            if zh { format!("↻ 重啟更新至 v{v}") }
-                            else { format!("↻ Restart to update to v{v}") },
-                            Act::Restart, true),
-                        UpdateState::ZipDownloaded(_) => (
-                            if zh { "已下載 zip，解壓更新".to_string() }
-                            else { "Zip downloaded — unzip to update".to_string() },
-                            Act::Check, false),
-                        UpdateState::Failed(_) => (
-                            if zh { format!("v{cur} · 更新檢查失敗，撳一下重試") }
-                            else { format!("v{cur} · Update check failed — click to retry") },
-                            Act::Check, false),
+                        UpdateState::ReadyToRestart(v, _) =>
+                            (VersionButtonState::ReadyToRestart(v),
+                             Act::Restart, true),
+                        UpdateState::ZipDownloaded(_) =>
+                            (VersionButtonState::ZipDownloaded, Act::Check, false),
+                        UpdateState::Failed(_) =>
+                            (VersionButtonState::Failed, Act::Check, false),
                     };
+                    let label = update::version_button_label(zh, cur, vstate);
+                    let tooltip = update::version_button_tooltip(zh, cur, vstate);
                     // 2.9.30: custom row (30px, 12px side
                     // padding, 12.5pt) -- the old 22px button
                     // with 2px padding glued the text to the
                     // edges and the sidebar bottom.
                     ui.add_space(8.0);
+                    // 2.9.38 fit: measure the real glyph width
+                    // against the text area (button minus 12px
+                    // padding each side), shrink 12.5 -> 10pt
+                    // until it fits, and wrap to two lines
+                    // (still inside the 30px row) as the last
+                    // resort. No state truncates at the edge.
+                    let text_color = if hot { pal.accent } else { pal.muted };
+                    let max_text_w = (avail_w - 24.0).max(40.0);
+                    let measure = |ui: &egui::Ui, t: &str, size: f32| {
+                        ui.fonts(|f| {
+                            f.layout_no_wrap(
+                                t.to_string(),
+                                egui::FontId::proportional(size),
+                                text_color,
+                            )
+                            .size()
+                            .x
+                        })
+                    };
+                    let mut font_size = 12.5f32;
+                    while font_size > 10.0
+                        && measure(ui, &label, font_size) > max_text_w
+                    {
+                        font_size -= 0.5;
+                    }
+                    let lines: Vec<String> =
+                        if measure(ui, &label, font_size) <= max_text_w {
+                            vec![label.clone()]
+                        } else {
+                            // Split at the space nearest the middle.
+                            let mid = label.len() / 2;
+                            let split = label
+                                .char_indices()
+                                .filter(|(_, c)| *c == ' ')
+                                .min_by_key(|(i, _)| i.abs_diff(mid))
+                                .map(|(i, _)| i);
+                            match split {
+                                Some(i) => vec![
+                                    label[..i].to_string(),
+                                    label[i + 1..].to_string(),
+                                ],
+                                None => vec![label.clone()],
+                            }
+                        };
+                    while font_size > 8.5
+                        && lines.iter().any(|l| measure(ui, l, font_size) > max_text_w)
+                    {
+                        font_size -= 0.5;
+                    }
                     let (vrect, resp) = ui.allocate_exact_size(
                         Vec2::new(avail_w, 30.0), egui::Sense::click());
                     let vp = ui.painter_at(vrect);
@@ -3984,29 +4042,34 @@ impl eframe::App for App {
                         egui::StrokeKind::Inside);
                     // Checking: accent light dot laps the border
                     // (2.9.34), one lap per random 2.0-3.7s, with
-                    // a short fading trail behind it.
+                    // a short fading trail behind it. 2.9.38:
+                    // the dot rides the ROUNDED border (radius
+                    // 8 arcs, constant arc-length speed) instead
+                    // of the sharp square perimeter, so it
+                    // glides around corners without cutting
+                    // across or snapping direction; the trail
+                    // is spaced in arc length (5px) so it stays
+                    // even through the corners too.
                     if matches!(self.update_state, UpdateState::Checking) {
                         if let Some(start) = self.check_anim_start {
                             ui.ctx().request_repaint();
                             let frac = (start.elapsed().as_secs_f32()
                                 / self.check_anim_dur.max(0.1))
                             .fract();
-                            let per = 2.0 * (vrect.width() + vrect.height());
-                            for k in 0..14 {
-                                let f = frac - k as f32 * 0.012;
-                                let mut d = (f.fract() * per).rem_euclid(per);
-                                let (w, h) = (vrect.width(), vrect.height());
-                                let pos = if d < w {
-                                    egui::Pos2::new(vrect.left() + d, vrect.top())
-                                } else if { d -= w; d < h } {
-                                    egui::Pos2::new(vrect.right(), vrect.top() + d)
-                                } else if { d -= h; d < w } {
-                                    egui::Pos2::new(vrect.right() - d, vrect.bottom())
-                                } else {
-                                    egui::Pos2::new(vrect.left(), vrect.bottom() - (d - w))
-                                };
+                            let (bw, bh) = (vrect.width(), vrect.height());
+                            let per = rounded_rect_perimeter(bw, bh, 8.0);
+                            let head = frac * per;
+                            for k in 0..18 {
+                                let (px, py) = rounded_rect_border_point(
+                                    bw, bh, 8.0, head - k as f32 * 5.0,
+                                );
+                                let pos = egui::Pos2::new(
+                                    vrect.left() + px,
+                                    vrect.top() + py,
+                                );
                                 let a = pal.accent;
-                                let alpha = (255.0 * (1.0 - k as f32 / 14.0)) as u8;
+                                let fade = 1.0 - k as f32 / 18.0;
+                                let alpha = (255.0 * fade * fade) as u8;
                                 vp.circle_filled(
                                     pos,
                                     if k == 0 { 3.2 } else { 2.2 },
@@ -4017,15 +4080,35 @@ impl eframe::App for App {
                             }
                         }
                     }
-                    vp.text(
-                        egui::Pos2::new(vrect.left() + 12.0, vrect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        label,
-                        egui::FontId::proportional(12.5),
-                        if hot { pal.accent } else { pal.muted });
-                    if let UpdateState::Failed(e) = &self.update_state {
-                        resp.clone().on_hover_text(e.clone());
+                    if lines.len() == 1 {
+                        vp.text(
+                            egui::Pos2::new(vrect.left() + 12.0, vrect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            &lines[0],
+                            egui::FontId::proportional(font_size),
+                            text_color);
+                    } else {
+                        for (i, line) in lines.iter().enumerate() {
+                            vp.text(
+                                egui::Pos2::new(
+                                    vrect.left() + 12.0,
+                                    vrect.center().y
+                                        + (i as f32 - (lines.len() - 1) as f32 / 2.0)
+                                            * (font_size + 2.5),
+                                ),
+                                egui::Align2::LEFT_CENTER,
+                                line,
+                                egui::FontId::proportional(font_size),
+                                text_color);
+                        }
                     }
+                    // Full wording on hover (2.9.38); the failure
+                    // detail rides along instead of replacing it.
+                    let resp = if let UpdateState::Failed(e) = &self.update_state {
+                        resp.on_hover_text(format!("{tooltip}\n{e}"))
+                    } else {
+                        resp.on_hover_text(tooltip)
+                    };
                     if resp.clicked() {
                         match act {
                             Act::Check => self.start_update_check(),
@@ -4690,21 +4773,6 @@ impl App {
                                 self.chart_view.visible = clamp_points(shown + 1);
                                 self.chart_view.offset = 0;
                             }
-                            if ui
-                                .add(
-                                    egui::Button::new(if self.paused { "▶" } else { "⏸" })
-                                        .min_size(Vec2::new(40.0, 38.0)),
-                                )
-                                .on_hover_text(if self.paused {
-                                    texts.resume
-                                } else {
-                                    texts.pause
-                                })
-                                .clicked()
-                            {
-                                self.paused = !self.paused;
-                                self.last_switch = Instant::now();
-                            }
                         } else {
                             if ui
                                 .add(egui::Button::new("▲").min_size(Vec2::new(34.0, 38.0)))
@@ -5036,17 +5104,6 @@ impl App {
                 } else if resp.clicked() {
                     self.toggle_header_menu(3, resp.rect);
                 }
-                ui.separator();
-                if ui
-                    .add(
-                        egui::Button::new(if self.paused { texts.resume } else { texts.pause })
-                            .min_size(Vec2::new(84.0, 28.0)),
-                    )
-                    .clicked()
-                {
-                    self.paused = !self.paused;
-                    self.last_switch = Instant::now();
-                }
             } else {
                 // Points: one button, face = current points.
                 // Wheel keeps Wall direction (up -10 / down +10).
@@ -5142,7 +5199,14 @@ impl App {
                 } else {
                     !self.settings.ticker_enabled || self.ticker.len() > 24
                 };
-                let ready = live && wall_ready && focus_ready && ticker_ready && self.frames > 30;
+                // Dock preview: wall/ticker readiness never
+                // completes in mini mode (only the showing coin
+                // is fetched), so gate on live + frames instead.
+                let ready = if self.mini {
+                    live && !self.markets.is_empty() && self.frames > 90
+                } else {
+                    live && wall_ready && focus_ready && ticker_ready && self.frames > 30
+                };
                 if ready && !self.screenshot_sent {
                     self.screenshot_sent = true;
                     ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
@@ -5500,7 +5564,7 @@ impl App {
         }
         // Exact landing (2.9.34): physical-pixel maths with the
         // target monitor's DPI and the MEASURED outer width
-        // (inner 380 plus any invisible frame border), so the
+        // (inner DOCK_W plus any invisible frame border), so the
         // 12pt right/top margins are exact and no edge is
         // clipped on mixed-DPI setups.
         let (work_phys, target_ppp) = Self::rightmost_monitor_phys(ctx);
@@ -5518,8 +5582,8 @@ impl App {
             // Keep the inner size exact too, so the measured
             // outer width the corner maths relies on is stable.
             let inner = ctx.screen_rect().size();
-            if (inner.x - 380.0).abs() > 1.0 || (inner.y - 282.0).abs() > 1.0 {
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(380.0, 282.0)));
+            if (inner.x - DOCK_W).abs() > 1.0 || (inner.y - DOCK_H).abs() > 1.0 {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(DOCK_W, DOCK_H)));
             }
         }
     }
@@ -5611,7 +5675,6 @@ impl App {
                 self.grid_page = snap.grid_page;
                 self.wall_cursor = snap.wall_cursor;
                 self.list_sel = snap.list_sel;
-                self.paused = snap.paused;
                 self.wall_paused = snap.wall_paused;
                 self.chart_view.visible = snap.chart_visible;
                 self.chart_view.offset = snap.chart_offset;
@@ -5657,7 +5720,6 @@ impl App {
                 grid_page: self.grid_page,
                 wall_cursor: self.wall_cursor,
                 list_sel: self.list_sel,
-                paused: self.paused,
                 wall_paused: self.wall_paused,
                 chart_visible: self.chart_view.visible,
                 chart_offset: self.chart_view.offset,
@@ -5694,14 +5756,14 @@ impl App {
                 .unwrap_or(0.0);
             let (mx, my) = dock_top_right_pos_exact(
                 work_phys,
-                380.0 + border,
+                DOCK_W + border,
                 target_ppp,
                 ctx.pixels_per_point().max(0.5),
             );
             self.win_anim = Some(WinAnim {
                 started: Instant::now(),
                 from,
-                to: (mx, my, 380.0, 282.0),
+                to: (mx, my, DOCK_W, DOCK_H),
                 to_mini: true,
                 last_sent: None,
             });
@@ -5725,7 +5787,9 @@ impl App {
     fn ui_title_bar(&mut self, ctx: &egui::Context, pal: &theme::Palette, dock: bool) {
         let zh = self.settings.lang == Lang::Zh;
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        let height = if dock { 30.0 } else { 38.0 };
+        // 2.9.38: Dock enlarged 1.25x, its title bar scales too.
+        let ts = if dock { DOCK_SCALE } else { 1.0 };
+        let height = if dock { 30.0 * ts } else { 38.0 };
         let mut action = 0u8; // 1 min, 2 max/expand, 3 close
         egui::TopBottomPanel::top(if dock { "title-dock" } else { "title-dash" })
             .exact_height(height)
@@ -5739,7 +5803,7 @@ impl App {
                      egui::Pos2::new(rect.right(), rect.bottom() - 0.5)],
                     egui::Stroke::new(1.0_f32, pal.border),
                 );
-                let btn_w = 46.0;
+                let btn_w = 46.0 * ts;
                 let drag_rect = egui::Rect::from_min_max(
                     rect.min,
                     egui::Pos2::new(rect.right() - btn_w * 3.0, rect.bottom()),
@@ -5753,23 +5817,23 @@ impl App {
                 }
                 // Logo + name + mode.
                 let logo = egui::Rect::from_center_size(
-                    egui::Pos2::new(rect.left() + 18.0, rect.center().y),
-                    Vec2::splat(14.0),
+                    egui::Pos2::new(rect.left() + 18.0 * ts, rect.center().y),
+                    Vec2::splat(14.0 * ts),
                 );
                 painter.rect_filled(logo, 4.0, pal.accent);
                 painter.text(
-                    egui::Pos2::new(rect.left() + 32.0, rect.center().y),
+                    egui::Pos2::new(rect.left() + 32.0 * ts, rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     "Hyperliquid Terminal",
-                    egui::FontId::proportional(13.0),
+                    egui::FontId::proportional(13.0 * ts),
                     pal.text,
                 );
-                let name_w = 132.0;
+                let name_w = 132.0 * ts;
                 painter.text(
-                    egui::Pos2::new(rect.left() + 32.0 + name_w, rect.center().y),
+                    egui::Pos2::new(rect.left() + 32.0 * ts + name_w, rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     if dock { "· Dock" } else { "· Dashboard" },
-                    egui::FontId::proportional(12.0),
+                    egui::FontId::proportional(12.0 * ts),
                     pal.muted,
                 );
                 // Window buttons, right-aligned, app palette.
@@ -5795,15 +5859,15 @@ impl App {
                     match i {
                         0 => {
                             painter.line_segment(
-                                [egui::Pos2::new(c.x - 5.0, c.y + 3.0), egui::Pos2::new(c.x + 5.0, c.y + 3.0)],
+                                [egui::Pos2::new(c.x - 5.0 * ts, c.y + 3.0 * ts), egui::Pos2::new(c.x + 5.0 * ts, c.y + 3.0 * ts)],
                                 stroke,
                             );
                         }
                         1 if dock => {
                             // Expand arrows (Dock -> Dashboard).
-                            painter.line_segment([egui::Pos2::new(c.x - 4.0, c.y + 4.0), egui::Pos2::new(c.x + 4.0, c.y - 4.0)], stroke);
-                            painter.line_segment([egui::Pos2::new(c.x - 1.0, c.y - 4.0), egui::Pos2::new(c.x + 4.0, c.y - 4.0)], stroke);
-                            painter.line_segment([egui::Pos2::new(c.x + 4.0, c.y - 4.0), egui::Pos2::new(c.x + 4.0, c.y + 1.0)], stroke);
+                            painter.line_segment([egui::Pos2::new(c.x - 4.0 * ts, c.y + 4.0 * ts), egui::Pos2::new(c.x + 4.0 * ts, c.y - 4.0 * ts)], stroke);
+                            painter.line_segment([egui::Pos2::new(c.x - 1.0 * ts, c.y - 4.0 * ts), egui::Pos2::new(c.x + 4.0 * ts, c.y - 4.0 * ts)], stroke);
+                            painter.line_segment([egui::Pos2::new(c.x + 4.0 * ts, c.y - 4.0 * ts), egui::Pos2::new(c.x + 4.0 * ts, c.y + 1.0 * ts)], stroke);
                         }
                         1 if maximized => {
                             // Restore: two overlapping squares.
@@ -5814,12 +5878,12 @@ impl App {
                             painter.rect_stroke(front, 1.0, stroke, egui::StrokeKind::Inside);
                         }
                         1 => {
-                            let sq = egui::Rect::from_center_size(c, Vec2::splat(10.0));
+                            let sq = egui::Rect::from_center_size(c, Vec2::splat(10.0 * ts));
                             painter.rect_stroke(sq, 1.0, stroke, egui::StrokeKind::Inside);
                         }
                         _ => {
-                            painter.line_segment([egui::Pos2::new(c.x - 5.0, c.y - 5.0), egui::Pos2::new(c.x + 5.0, c.y + 5.0)], stroke);
-                            painter.line_segment([egui::Pos2::new(c.x + 5.0, c.y - 5.0), egui::Pos2::new(c.x - 5.0, c.y + 5.0)], stroke);
+                            painter.line_segment([egui::Pos2::new(c.x - 5.0 * ts, c.y - 5.0 * ts), egui::Pos2::new(c.x + 5.0 * ts, c.y + 5.0 * ts)], stroke);
+                            painter.line_segment([egui::Pos2::new(c.x + 5.0 * ts, c.y - 5.0 * ts), egui::Pos2::new(c.x - 5.0 * ts, c.y + 5.0 * ts)], stroke);
                         }
                     }
                     if resp.clicked() {
@@ -5883,6 +5947,10 @@ impl App {
         // in slot two; 2.9.36 the showing button glows
         // left-to-right with progress). Bottom toggle/hint/clock
         // unchanged.
+        // 2.9.38: Dock enlarged 1.25x overall (475x353);
+        // every geometry/font below scales by `s` so the
+        // content grows with the window.
+        let s = DOCK_SCALE;
         if self.mini_cycle_at.elapsed() >= Duration::from_secs(10) {
             self.mini_cycle_coin(1, true); // auto carousel wraps
             self.mini_cycle_at = Instant::now();
@@ -5894,8 +5962,8 @@ impl App {
             .map(|pos| {
                 let full = ui.max_rect();
                 Rect::from_min_size(
-                    egui::Pos2::new(full.right() - 86.0, full.top()),
-                    Vec2::new(86.0, 24.0),
+                    egui::Pos2::new(full.right() - 86.0 * s, full.top()),
+                    Vec2::new(86.0 * s, 24.0 * s),
                 )
                 .contains(pos)
             })
@@ -5940,8 +6008,8 @@ impl App {
         // rest of the row instead of one full-width toggle.
         let full = ui.max_rect();
         let toggle_rect = Rect::from_min_size(
-            egui::Pos2::new(full.left(), full.bottom() - 34.0),
-            Vec2::new(148.0, 34.0),
+            egui::Pos2::new(full.left(), full.bottom() - 34.0 * s),
+            Vec2::new(148.0 * s, 34.0 * s),
         );
         let drag = ui.interact(full, ui.id().with("mini_drag"), egui::Sense::drag());
         if drag.drag_started() {
@@ -5951,8 +6019,8 @@ impl App {
                 .map(|pos| {
                     toggle_rect.contains(pos)
                         || Rect::from_min_size(
-                            egui::Pos2::new(full.right() - 86.0, full.top()),
-                            Vec2::new(86.0, 24.0),
+                            egui::Pos2::new(full.right() - 86.0 * s, full.top()),
+                            Vec2::new(86.0 * s, 24.0 * s),
                         )
                         .contains(pos)
                 })
@@ -5965,10 +6033,10 @@ impl App {
         // funding/OI line removed, Dock 268 -> 282px), thin
         // ticker strip (30px) above the unchanged 34px
         // bottom row.
-        let strip_h = 30.0;
+        let strip_h = 30.0 * s;
         let main_rect = Rect::from_min_size(
             full.min,
-            Vec2::new(full.width(), (full.height() - 34.0 - 6.0 - strip_h - 6.0).max(80.0)),
+            Vec2::new(full.width(), (full.height() - 34.0 * s - 6.0 * s - strip_h - 6.0 * s).max(80.0 * s)),
         );
         // ---- Showing coin, price, chart (full width) ----
         let right = main_rect;
@@ -5980,20 +6048,20 @@ impl App {
             _ => coin.clone(),
         };
         painter.text(
-            egui::Pos2::new(right.left(), right.top() + 11.0),
+            egui::Pos2::new(right.left(), right.top() + 11.0 * s),
             egui::Align2::LEFT_CENTER, title,
-            egui::FontId::proportional(17.0), pal.text);
+            egui::FontId::proportional(17.0 * s), pal.text);
         painter.text(
-            egui::Pos2::new(right.right() - 92.0, right.top() + 11.0),
+            egui::Pos2::new(right.right() - 92.0 * s, right.top() + 11.0 * s),
             egui::Align2::RIGHT_CENTER, self.tf.clone(),
-            egui::FontId::proportional(11.0), pal.muted);
+            egui::FontId::proportional(11.0 * s), pal.muted);
         // Market button, Dock top-right (2.9.34): one button
         // showing the current market, click cycles
         // HL -> Crypto -> xyz, hover wheel steps (ends stop).
         // Carousel/ticker pool follows the chosen market.
         let mkt_rect = Rect::from_min_size(
-            egui::Pos2::new(right.right() - 86.0, right.top()),
-            Vec2::new(86.0, 22.0),
+            egui::Pos2::new(right.right() - 86.0 * s, right.top()),
+            Vec2::new(86.0 * s, 22.0 * s),
         );
         let mkt_resp = ui.interact(
             mkt_rect,
@@ -6019,7 +6087,7 @@ impl App {
                 self.dock_scope.hotkey_digit(),
                 self.dock_scope.label()
             ),
-            egui::FontId::proportional(12.0),
+            egui::FontId::proportional(12.0 * s),
             pal.text,
         );
         let mkt_resp = mkt_resp
@@ -6061,13 +6129,13 @@ impl App {
             let m = &item.market;
             let ch = m.change_24h_pct();
             painter.text(
-                egui::Pos2::new(right.left(), right.top() + 36.0),
+                egui::Pos2::new(right.left(), right.top() + 36.0 * s),
                 egui::Align2::LEFT_CENTER, fmt_price(m.price),
-                egui::FontId::proportional(22.0), pal.text);
+                egui::FontId::proportional(22.0 * s), pal.text);
             painter.text(
-                egui::Pos2::new(right.right(), right.top() + 36.0),
+                egui::Pos2::new(right.right(), right.top() + 36.0 * s),
                 egui::Align2::RIGHT_CENTER, format!("24h {}", fmt_pct(ch)),
-                egui::FontId::proportional(13.0),
+                egui::FontId::proportional(13.0 * s),
                 if ch >= 0.0 { pal.up } else { pal.down });
             if !self.candles.contains_key(&coin) {
                 let cs = self.db.load_candles(&coin, &self.tf.clone(), self.settings.points);
@@ -6077,7 +6145,7 @@ impl App {
                 self.queue_candles(&coin, self.settings.points, false);
             }
             let chart_rect = Rect::from_min_max(
-                egui::Pos2::new(right.left(), right.top() + 50.0),
+                egui::Pos2::new(right.left(), right.top() + 50.0 * s),
                 right.max,
             );
             painter.rect_filled(chart_rect, 8.0, pal.cell_bg);
@@ -6085,13 +6153,13 @@ impl App {
                 egui::Stroke::new(1.0_f32, pal.border),
                 egui::StrokeKind::Inside);
             if let Some(cs) = self.candles.get(&coin).filter(|c| c.len() >= 2) {
-                chart::draw_mini(ui, chart_rect.shrink(4.0), cs, true, pal);
+                chart::draw_mini(ui, chart_rect.shrink(4.0 * s), cs, true, pal);
             }
         } else {
             painter.text(
-                egui::Pos2::new(right.left(), right.top() + 36.0),
+                egui::Pos2::new(right.left(), right.top() + 36.0 * s),
                 egui::Align2::LEFT_CENTER, texts.loading,
-                egui::FontId::proportional(13.0), pal.muted);
+                egui::FontId::proportional(13.0 * s), pal.muted);
         }
         // ---- Thin ticker strip above the bottom row ----
         // -1, showing, +1, +2, +3; showing always slot two.
@@ -6100,13 +6168,13 @@ impl App {
         // left edge across to the right over the 10s
         // carousel interval (no bottom progress bar).
         let strip = Rect::from_min_size(
-            egui::Pos2::new(full.left(), full.bottom() - 34.0 - 6.0 - strip_h),
+            egui::Pos2::new(full.left(), full.bottom() - 34.0 * s - 6.0 * s - strip_h),
             Vec2::new(full.width(), strip_h),
         );
         let frac = (self.mini_cycle_at.elapsed().as_secs_f32() / 10.0).clamp(0.0, 1.0);
         let mut clicked_coin: Option<String> = None;
         if !window.is_empty() {
-            let gap = 4.0;
+            let gap = 4.0 * s;
             let cell_w = (strip.width() - gap * (window.len() as f32 - 1.0))
                 / window.len() as f32;
             for (slot, &idx) in window.iter().enumerate() {
@@ -6214,16 +6282,16 @@ impl App {
                         if is_cur { pal.accent } else { pal.border }),
                     egui::StrokeKind::Inside);
                 painter.text(
-                    egui::Pos2::new(rect.center().x, rect.top() + 9.0),
+                    egui::Pos2::new(rect.center().x, rect.top() + 9.0 * s),
                     egui::Align2::CENTER_CENTER,
                     format!("#{} {}", rank, row_coin),
-                    egui::FontId::proportional(if is_cur { 11.0 } else { 10.5 }),
+                    egui::FontId::proportional(if is_cur { 11.0 * s } else { 10.5 * s }),
                     if is_cur { pal.text } else { pal.muted });
                 painter.text(
-                    egui::Pos2::new(rect.center().x, rect.top() + 20.5),
+                    egui::Pos2::new(rect.center().x, rect.top() + 20.5 * s),
                     egui::Align2::CENTER_CENTER,
                     fmt_pct(*pct),
-                    egui::FontId::proportional(9.5),
+                    egui::FontId::proportional(9.5 * s),
                     if *pct >= 0.0 { pal.up } else { pal.down });
             }
         }
@@ -6234,9 +6302,9 @@ impl App {
         }
         // ---- Bottom row: short toggle, hint, clock ----
         let rect = Rect::from_min_size(
-            egui::Pos2::new(full.left(), full.bottom() - 34.0),
-            Vec2::new(full.width(), 34.0));
-        let toggle = Rect::from_min_size(rect.min, Vec2::new(148.0, 34.0));
+            egui::Pos2::new(full.left(), full.bottom() - 34.0 * s),
+            Vec2::new(full.width(), 34.0 * s));
+        let toggle = Rect::from_min_size(rect.min, Vec2::new(148.0 * s, 34.0 * s));
         let resp = ui.interact(toggle, ui.id().with("dock_toggle"), egui::Sense::click());
         let painter = ui.painter_at(rect);
         painter.rect_filled(toggle, 8.0, pal.accent);
@@ -6251,39 +6319,39 @@ impl App {
             egui::StrokeKind::Inside);
         let fg = if pal.dark { egui::Color32::from_rgb(6, 24, 22) } else { egui::Color32::WHITE };
         painter.text(
-            egui::Pos2::new(toggle.left() + 10.0, toggle.center().y),
+            egui::Pos2::new(toggle.left() + 10.0 * s, toggle.center().y),
             egui::Align2::LEFT_CENTER,
             "▣ Dock",
-            egui::FontId::proportional(13.0), fg);
+            egui::FontId::proportional(13.0 * s), fg);
         let ppp = ui.ctx().pixels_per_point().max(0.5);
         let snap = |v: f32| (v * ppp).round() / ppp;
         let pill = egui::Rect::from_center_size(
-            egui::Pos2::new(snap(toggle.right() - 26.0), snap(toggle.center().y)),
-            Vec2::new(36.0, 20.0));
-        painter.rect_filled(pill, 10.0, pal.cell_bg);
+            egui::Pos2::new(snap(toggle.right() - 26.0 * s), snap(toggle.center().y)),
+            Vec2::new(36.0 * s, 20.0 * s));
+        painter.rect_filled(pill, 10.0 * s, pal.cell_bg);
         painter.circle_filled(
-            egui::Pos2::new(pill.right() - 10.0, pill.center().y), 7.0,
+            egui::Pos2::new(pill.right() - 10.0 * s, pill.center().y), 7.0 * s,
             egui::Color32::WHITE);
         // Hint between toggle and clock; clock bottom-right,
         // vertically centred on the row (not glued to edge).
-        let clock_w = if self.settings.show_clock { 88.0 } else { 0.0 };
+        let clock_w = if self.settings.show_clock { 88.0 * s } else { 0.0 };
         let hint_rect = Rect::from_min_max(
-            egui::Pos2::new(toggle.right() + 6.0, rect.top()),
+            egui::Pos2::new(toggle.right() + 6.0 * s, rect.top()),
             egui::Pos2::new(rect.right() - clock_w, rect.bottom()),
         );
-        if hint_rect.width() > 40.0 {
+        if hint_rect.width() > 40.0 * s {
             painter.text(
                 hint_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 if self.settings.lang == Lang::Zh { "長按去 Dashboard" } else { "Hold to Dashboard" },
-                egui::FontId::proportional(11.0), pal.muted);
+                egui::FontId::proportional(11.0 * s), pal.muted);
         }
         if self.settings.show_clock {
             painter.text(
                 egui::Pos2::new(rect.right(), rect.center().y),
                 egui::Align2::RIGHT_CENTER,
                 clock_text(self.settings.clock_tz_min),
-                egui::FontId::proportional(CLOCK_FONT_PT), pal.text);
+                egui::FontId::proportional(CLOCK_FONT_PT * s), pal.text);
         }
         let resp = resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -6431,7 +6499,7 @@ impl App {
             ("G / Shift+G", "格數轉換 / 反向（兩端停）", "Grid step / back (ends stop)"),
             ("1/2/3/4", "牆直接切市場/自選；列表轉清單；單圖開選幣", "Wall switch / List tabs / Single picker"),
             ("打字母", "搜尋；功能鍵連打第二字搜尋", "Search; 2nd letter searches"),
-            ("L / P", "多圖牆↔列表 / 暫停", "Wall/List / pause"),
+            ("L / P", "多圖牆↔列表 / 自動滾動", "Wall/List / auto scroll"),
             ("Space / M", "Dock／Dashboard", "Dock / Dashboard"),
             ("Tab / Shift+Tab", "直接切側欄頁面／反向", "Cycle sidebar pages / back"),
             ("長按 Esc", "入設定頁", "Hold: Settings"),
@@ -6526,12 +6594,12 @@ impl App {
             .show(ctx, |ui| {
                 self.picker_rect = Some(ui.max_rect().expand(12.0));
                 ui.horizontal(|ui| {
-                    let edit = ui.add(
+                    let edit = ui.add_sized(
+                        Vec2::new(320.0, 36.0),
                         egui::TextEdit::singleline(&mut self.picker_query)
                             .hint_text(texts.search_all)
                             .font(egui::FontId::proportional(15.0))
-                            .margin(egui::Margin::symmetric(10, 9))
-                            .desired_width(320.0),
+                            .margin(egui::Margin::symmetric(10, 9)),
                     );
                     self.text_input_focused = true;
                     if !edit.has_focus() {
@@ -6544,7 +6612,9 @@ impl App {
                         self.picker_sel = 0;
                         self.picker_scroll_to_sel = true;
                     }
-                    if !self.picker_query.is_empty() && ui.button("×").clicked() {
+                    if !self.picker_query.is_empty()
+                        && ui.add_sized(Vec2::new(36.0, 36.0), egui::Button::new("×")).clicked()
+                    {
                         self.picker_query.clear();
                     }
                     ui.label(
@@ -6558,7 +6628,7 @@ impl App {
                             .size(11.0),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("× Esc").clicked() {
+                        if ui.add_sized(Vec2::new(64.0, 36.0), egui::Button::new("× Esc")).clicked() {
                             close = true;
                         }
                     });
@@ -7051,8 +7121,13 @@ impl App {
                 }
                 SortMode::Custom => texts.sort_custom.to_string(),
             };
+            // Sort + search share one height (2.9.38): the
+            // Sort button was 28px beside a ~36px search box,
+            // tops/bottoms visibly out of line.
+            const SORT_SEARCH_H: f32 = 36.0;
             let resp = ui
-                .add(
+                .add_sized(
+                    Vec2::new(150.0, SORT_SEARCH_H),
                     egui::Button::new(
                         RichText::new(format!(
                             "{} {}",
@@ -7061,8 +7136,7 @@ impl App {
                         ))
                         .strong()
                         .size(13.5),
-                    )
-                    .min_size(Vec2::new(150.0, 28.0)),
+                    ),
                 )
                 .on_hover_text(if zh {
                     "撳開列表揀排序／滾輪轉排序"
@@ -7089,17 +7163,19 @@ impl App {
                 self.set_sort_mode(next);
             }
             ui.separator();
-            let list_edit = ui.add(
+            let list_edit = ui.add_sized(
+                Vec2::new(280.0, SORT_SEARCH_H),
                 egui::TextEdit::singleline(&mut self.top48_query)
                     .hint_text(texts.search_all)
                     .font(egui::FontId::proportional(15.0))
-                    .margin(egui::Margin::symmetric(10, 9))
-                    .desired_width(280.0),
+                    .margin(egui::Margin::symmetric(10, 9)),
             );
             if list_edit.has_focus() {
                 self.text_input_focused = true;
             }
-            if !self.top48_query.is_empty() && ui.button("×").clicked() {
+            if !self.top48_query.is_empty()
+                && ui.add_sized(Vec2::new(36.0, SORT_SEARCH_H), egui::Button::new("×")).clicked()
+            {
                 self.top48_query.clear();
             }
         });
@@ -7276,10 +7352,12 @@ impl App {
         }
 
         let avail = ui.available_size();
-        let stats_h = 54.0;
+        // Bottom stats row removed (2.9.38): Price / 24h Change
+        // / Volume / High-Low / Funding / OI already live in
+        // the header; the chart now fills the full height.
         let chart_rect = Rect::from_min_size(
             ui.min_rect().min + Vec2::new(0.0, ui.cursor().top() - ui.min_rect().top()),
-            Vec2::new(avail.x, (avail.y - stats_h - 22.0).max(120.0)),
+            Vec2::new(avail.x, avail.y.max(120.0)),
         );
         let mut view = self.chart_view;
         self.hovered = chart::draw_focus(
@@ -7294,44 +7372,6 @@ impl App {
         view.visible = clamp_points(view.visible);
         self.chart_view = view;
 
-        // six stats
-        let (dh, dl) = self.daily_hl.get(&m.coin).copied().unwrap_or((0.0, 0.0));
-        let stats: [(String, String); 6] = [
-            (texts.price.into(), fmt_price(m.price)),
-            (texts.change24.into(), fmt_pct(m.change_24h_pct())),
-            (texts.volume24.into(), fmt_usd(m.day_volume)),
-            (
-                texts.high_low24.into(),
-                if dh > 0.0 {
-                    format!("{} / {}", fmt_price(dh), fmt_price(dl))
-                } else {
-                    "—".into()
-                },
-            ),
-            (texts.funding.into(), format!("{:.4}%", m.funding * 100.0)),
-            (texts.open_interest.into(), format!("{:.0}", m.open_interest)),
-        ];
-        let stats_rect = ui.available_rect_before_wrap();
-        let col_w = stats_rect.width() / 6.0;
-        let painter = ui.painter_at(stats_rect);
-        for (i, (label, value)) in stats.iter().enumerate() {
-            let x = stats_rect.left() + col_w * i as f32;
-            painter.text(
-                Pos2::new(x, stats_rect.top() + 10.0),
-                egui::Align2::LEFT_CENTER,
-                label,
-                egui::FontId::proportional(11.0),
-                pal.muted,
-            );
-            painter.text(
-                Pos2::new(x, stats_rect.top() + 27.0),
-                egui::Align2::LEFT_CENTER,
-                value,
-                egui::FontId::proportional(14.0),
-                pal.text,
-            );
-        }
-        ui.allocate_space(Vec2::new(stats_rect.width(), stats_h));
     }
 
     fn ui_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, texts: &i18n::T) {

@@ -45,6 +45,103 @@ pub struct Asset {
     pub digest: Option<String>,
 }
 
+/// Sidebar version-button state, for label rendering (2.9.38).
+/// The sidebar is 196px wide (172px usable, 148px of text after
+/// 12px padding each side): the old labels ("Restart to update
+/// to v2.9.37", "v2.9.37 · Update check failed — click to
+/// retry", "Zip downloaded — unzip to update") overflowed and
+/// were clipped at the button edge. Labels here are the short
+/// forms that fit; the full wording lives in the tooltip
+/// (`version_button_tooltip`), and the GUI additionally
+/// auto-shrinks the font (12.5 -> 10pt) and wraps as a last
+/// resort, so no state can truncate again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VersionButtonState<'a> {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(&'a str),
+    /// (version, percent downloaded)
+    Downloading(&'a str, f64),
+    ReadyToRestart(&'a str),
+    ZipDownloaded,
+    Failed,
+}
+
+/// Short label shown on the sidebar version button (2.9.38).
+pub fn version_button_label(zh: bool, cur: &str, state: VersionButtonState) -> String {
+    match state {
+        VersionButtonState::Idle => format!("v{cur}"),
+        VersionButtonState::Checking => {
+            if zh { format!("v{cur} · 檢查更新中…") }
+            else { format!("v{cur} · Checking…") }
+        }
+        VersionButtonState::UpToDate => {
+            if zh { format!("v{cur} · 已是最新版") }
+            else { format!("v{cur} · Up to date") }
+        }
+        VersionButtonState::Available(v) => {
+            if zh { format!("⬆ 更新至 v{v}") }
+            else { format!("⬆ Update to v{v}") }
+        }
+        VersionButtonState::Downloading(v, pct) => {
+            if zh { format!("下載緊 v{v} · {pct:.0}%") }
+            else { format!("Downloading v{v} · {pct:.0}%") }
+        }
+        VersionButtonState::ReadyToRestart(v) => {
+            if zh { format!("↻ 重啟更新至 v{v}") }
+            else { format!("↻ Restart to update v{v}") }
+        }
+        VersionButtonState::ZipDownloaded => {
+            if zh { "已下載 zip，解壓更新".to_string() }
+            else { "Zip downloaded — unzip".to_string() }
+        }
+        VersionButtonState::Failed => {
+            if zh { format!("v{cur} · 檢查失敗，重試") }
+            else { format!("v{cur} · Failed — retry") }
+        }
+    }
+}
+
+/// Full wording for the version button tooltip (2.9.38): the
+/// button face is shortened to fit the sidebar, nothing is lost.
+pub fn version_button_tooltip(zh: bool, cur: &str, state: VersionButtonState) -> String {
+    match state {
+        VersionButtonState::Idle => {
+            if zh { format!("v{cur} · 撳一下檢查更新") }
+            else { format!("v{cur} · Click to check for updates") }
+        }
+        VersionButtonState::Checking => {
+            if zh { format!("v{cur} · 檢查更新中…") }
+            else { format!("v{cur} · Checking for updates…") }
+        }
+        VersionButtonState::UpToDate => {
+            if zh { format!("v{cur} · 已是最新版") }
+            else { format!("v{cur} · Up to date") }
+        }
+        VersionButtonState::Available(v) => {
+            if zh { format!("⬆ 更新至 v{v}（撳一下下載）") }
+            else { format!("⬆ Update to v{v} (click to download)") }
+        }
+        VersionButtonState::Downloading(v, pct) => {
+            if zh { format!("下載緊 v{v} · {pct:.0}%") }
+            else { format!("Downloading v{v} · {pct:.0}%") }
+        }
+        VersionButtonState::ReadyToRestart(v) => {
+            if zh { format!("↻ 重啟更新至 v{v}") }
+            else { format!("↻ Restart to update to v{v}") }
+        }
+        VersionButtonState::ZipDownloaded => {
+            if zh { "已下載 zip，解壓更新".to_string() }
+            else { "Zip downloaded — unzip to update".to_string() }
+        }
+        VersionButtonState::Failed => {
+            if zh { format!("v{cur} · 更新檢查失敗，撳一下重試") }
+            else { format!("v{cur} · Update check failed — click to retry") }
+        }
+    }
+}
+
 /// Parse "v2.9.19" / "2.9.19" / "v2.10" into numeric parts.
 pub fn parse_version(s: &str) -> Option<Vec<u64>> {
     let s = s.trim().trim_start_matches(['v', 'V']);
@@ -294,5 +391,57 @@ mod tests {
         assert_eq!(r.exe.unwrap().name, "HyperliquidTerminal.exe");
         assert_eq!(r.zip.unwrap().size, 8000000);
         assert!(parse_release(&json!({"tag_name": "nightly"})).is_err());
+    }
+
+    #[test]
+    fn version_button_labels_fit_sidebar() {
+        // 2.9.38: every state, both languages, must be a short
+        // label that fits the 148px text width of the sidebar
+        // version button (the GUI auto-shrinks 12.5 -> 10pt and
+        // wraps beyond that, but the face text itself must not
+        // be the old overflowing sentences). Cap the character
+        // count well below the old longest (48 chars EN Failed)
+        // and pin the exact short forms.
+        use VersionButtonState::*;
+        let states = [
+            Idle, Checking, UpToDate, Available("2.9.38"),
+            Downloading("2.9.38", 100.0), ReadyToRestart("2.9.38"),
+            ZipDownloaded, Failed,
+        ];
+        for zh in [true, false] {
+            for s in states {
+                let label = version_button_label(zh, "2.9.37", s);
+                assert!(
+                    label.chars().count() <= 28,
+                    "label too long for sidebar: {label:?}"
+                );
+                assert!(!version_button_tooltip(zh, "2.9.37", s).is_empty());
+            }
+        }
+        assert_eq!(
+            version_button_label(false, "2.9.37", ReadyToRestart("2.9.38")),
+            "↻ Restart to update v2.9.38"
+        );
+        assert_eq!(
+            version_button_label(false, "2.9.37", Failed),
+            "v2.9.37 · Failed — retry"
+        );
+        assert_eq!(
+            version_button_label(false, "2.9.37", ZipDownloaded),
+            "Zip downloaded — unzip"
+        );
+        assert_eq!(
+            version_button_label(false, "2.9.37", Checking),
+            "v2.9.37 · Checking…"
+        );
+        // Full wording survives in the tooltip.
+        assert_eq!(
+            version_button_tooltip(false, "2.9.37", ReadyToRestart("2.9.38")),
+            "↻ Restart to update to v2.9.38"
+        );
+        assert_eq!(
+            version_button_tooltip(false, "2.9.37", Failed),
+            "v2.9.37 · Update check failed — click to retry"
+        );
     }
 }

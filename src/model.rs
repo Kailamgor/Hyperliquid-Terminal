@@ -305,6 +305,16 @@ pub fn all_markets(crypto: Vec<Market>, xyz: Vec<Market>) -> Vec<TickerItem> {
 /// Mini mode pool size (2.9.25): HL Top 48 by 24h volume.
 pub const MINI_POOL: usize = 48;
 
+/// Dock window size (2.9.38): enlarged 1.25x overall from
+/// 380x282 at the user's request, content scaled by the same
+/// factor (geometry + fonts in ui_mini / Dock title bar), so
+/// the whole Dock reads bigger, not just emptier. Landing is
+/// unchanged: top-right of the rightmost monitor, computed
+/// backwards from that corner (dock_top_right_pos_exact).
+pub const DOCK_SCALE: f32 = 1.25;
+pub const DOCK_W: f32 = 475.0; // 380 * 1.25
+pub const DOCK_H: f32 = 353.0; // 282 * 1.25 = 352.5, rounded
+
 /// Next index in the mini Top-48 pool. `cur` is None when the
 /// current coin sits outside the pool: stepping forward lands
 /// on #1, backward on #48. Auto carousel wraps; wheel stops
@@ -602,7 +612,7 @@ impl PriceAlert {
 
 /// Main-window minimum size (2.8.1): below this the sidebar +
 /// header + wall/list columns overlap, so the window simply
-/// refuses to shrink further. Mini mode is exempt (380x240).
+/// refuses to shrink further. Dock mode is exempt (475x353).
 pub const MIN_WINDOW_W: f32 = 980.0;
 pub const MIN_WINDOW_H: f32 = 640.0;
 
@@ -686,7 +696,7 @@ pub fn dock_top_right_pos(work: (f32, f32, f32, f32), w: f32, _h: f32) -> (f32, 
 /// coming from; once it lands, current == target and the
 /// result is the plain logical corner).
 /// `work_phys` is (left, top, right, bottom) physical px,
-/// `outer_w` the measured outer width in points (inner 380
+/// `outer_w` the measured outer width in points (inner DOCK_W
 /// plus any invisible frame border).
 pub fn dock_top_right_pos_exact(
     work_phys: (f32, f32, f32, f32),
@@ -700,6 +710,76 @@ pub fn dock_top_right_pos_exact(
     let x_phys = (right - (outer_w + 12.0) * tp).max(left).round();
     let y_phys = (top + 12.0 * tp).round();
     (x_phys / cp, y_phys / cp)
+}
+
+/// Point at arc-length `d` along a rounded rect's border
+/// (2.9.38), clockwise from the top edge's left end of the
+/// straight run. The Checking light dot used to travel the
+/// sharp square perimeter, so it cut across outside the
+/// rounded corner and snapped direction at each corner --
+/// visibly not smooth. This walks the real border: straight
+/// runs joined by quarter-circle arcs of radius `r`, constant
+/// speed in arc length, so the dot glides around corners.
+/// Returns (x, y) relative to the rect's top-left; `d` wraps.
+pub fn rounded_rect_border_point(w: f32, h: f32, r: f32, d: f32) -> (f32, f32) {
+    let r = r.clamp(0.0, (w.min(h) / 2.0).max(0.0));
+    let straight_x = (w - 2.0 * r).max(0.0);
+    let straight_y = (h - 2.0 * r).max(0.0);
+    let arc = std::f32::consts::FRAC_PI_2 * r;
+    let per = 2.0 * (straight_x + straight_y) + 4.0 * arc;
+    if per <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let mut d = d.rem_euclid(per);
+    // Top straight, left -> right.
+    if d < straight_x {
+        return (r + d, 0.0);
+    }
+    d -= straight_x;
+    // Top-right arc, centre (w-r, r), angle -90..0 deg.
+    if d < arc {
+        let a = -std::f32::consts::FRAC_PI_2 + d / r.max(0.001);
+        return (w - r + r * a.cos(), r + r * a.sin());
+    }
+    d -= arc;
+    // Right straight, top -> bottom.
+    if d < straight_y {
+        return (w, r + d);
+    }
+    d -= straight_y;
+    // Bottom-right arc, centre (w-r, h-r), angle 0..90 deg.
+    if d < arc {
+        let a = d / r.max(0.001);
+        return (w - r + r * a.cos(), h - r + r * a.sin());
+    }
+    d -= arc;
+    // Bottom straight, right -> left.
+    if d < straight_x {
+        return (w - r - d, h);
+    }
+    d -= straight_x;
+    // Bottom-left arc, centre (r, h-r), angle 90..180 deg.
+    if d < arc {
+        let a = std::f32::consts::FRAC_PI_2 + d / r.max(0.001);
+        return (r + r * a.cos(), h - r + r * a.sin());
+    }
+    d -= arc;
+    // Left straight, bottom -> top.
+    if d < straight_y {
+        return (0.0, h - r - d);
+    }
+    d -= straight_y;
+    // Top-left arc, centre (r, r), angle 180..270 deg.
+    let a = std::f32::consts::PI + d / r.max(0.001);
+    (r + r * a.cos(), r + r * a.sin())
+}
+
+/// Perimeter of a rounded rect border (2.9.38), companion to
+/// `rounded_rect_border_point`.
+pub fn rounded_rect_perimeter(w: f32, h: f32, r: f32) -> f32 {
+    let r = r.clamp(0.0, (w.min(h) / 2.0).max(0.0));
+    2.0 * ((w - 2.0 * r).max(0.0) + (h - 2.0 * r).max(0.0))
+        + 2.0 * std::f32::consts::PI * r
 }
 
 /// Ease-out cubic for the mini/max window shrink-grow animation
@@ -1065,6 +1145,32 @@ mod tests {
 #[test]
     fn mini_pool_top48() {
         assert_eq!(MINI_POOL, 48);
+        // Dock enlarged 1.25x (2.9.38), aspect preserved.
+        assert_eq!(DOCK_W, 380.0 * DOCK_SCALE);
+        assert!((DOCK_H - 282.0 * DOCK_SCALE).abs() <= 0.5);
+        // Checking dot rides the rounded border smoothly
+        // (2.9.38): consecutive arc-length steps never jump,
+        // and corner points sit on the radius-8 arc (inside
+        // the sharp corner, not cutting across outside it).
+        let (bw, bh, br) = (172.0f32, 30.0f32, 8.0f32);
+        let per = rounded_rect_perimeter(bw, bh, br);
+        assert!((per - (2.0 * (156.0 + 14.0) + 2.0 * std::f32::consts::PI * 8.0)).abs() < 0.01);
+        let mut prev = rounded_rect_border_point(bw, bh, br, 0.0);
+        assert_eq!(prev, (8.0, 0.0));
+        for i in 1..=400 {
+            let d = per * i as f32 / 400.0;
+            let pt = rounded_rect_border_point(bw, bh, br, d);
+            let step = ((pt.0 - prev.0).powi(2) + (pt.1 - prev.1).powi(2)).sqrt();
+            assert!(step <= per / 400.0 + 0.01, "jump at {d}: {step}");
+            assert!(pt.0 >= -0.01 && pt.0 <= bw + 0.01);
+            assert!(pt.1 >= -0.01 && pt.1 <= bh + 0.01);
+            prev = pt;
+        }
+        // Mid top-right arc: on the circle, inside the corner.
+        let mid_arc = rounded_rect_border_point(bw, bh, br, 156.0 + std::f32::consts::FRAC_PI_4 * 8.0);
+        let dist_c = ((mid_arc.0 - 164.0).powi(2) + (mid_arc.1 - 8.0).powi(2)).sqrt();
+        assert!((dist_c - 8.0).abs() < 0.01, "{mid_arc:?}");
+        assert!(mid_arc.0 < bw && mid_arc.1 > 0.0);
         // Auto carousel wraps inside Top 48.
         assert_eq!(mini_next_idx(Some(47), 48, 1, true), Some(0));
         assert_eq!(mini_next_idx(Some(0), 48, -1, true), Some(47));

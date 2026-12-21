@@ -989,7 +989,7 @@ checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
 name = "hyperliquid-terminal"
-version = "2.9.37"
+version = "2.9.38"
 dependencies = [
  "chrono",
  "eframe",
