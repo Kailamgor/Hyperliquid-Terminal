@@ -27,10 +27,10 @@ fn agent() -> &'static ureq::Agent {
 fn build_agent() -> ureq::Agent {
     let mut builder = ureq::AgentBuilder::new()
         .max_idle_connections(16)
-        .max_idle_connections_per_host(10)
+        .max_idle_connections_per_host(14)
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(20))
-        .user_agent("HyperliquidTerminal/2.8");
+        .user_agent("HyperliquidTerminal/2.9");
     if let Ok(connector) = native_tls::TlsConnector::new() {
         builder = builder.tls_connector(std::sync::Arc::new(connector));
     }
@@ -46,35 +46,29 @@ fn build_agent() -> ureq::Agent {
 /// POST with retry + exponential backoff on 429 / transient errors.
 fn post_info(body: Value) -> Result<Value, String> {
     let agent = agent();
-    // 3 attempts max: a slow failure must not stall the wall for
-    // seconds; the next refresh cycle retries anyway. 429 gets a
-    // LONG backoff (2.9.7: 2s -> 4s) instead of the old 400ms —
-    // quick retries from many concurrent threads were exactly
-    // what kept the rate limit saturated.
+    // 3 attempts max for transient errors: a slow failure must
+    // not stall the wall for seconds; the next refresh cycle
+    // retries anyway. 429 is NOT retried here (2.9.36): the old
+    // in-thread 2s/4s retry kept many threads hammering a
+    // saturated budget and hid the limit from the scheduler.
+    // Returning immediately lets the caller's global cooldown +
+    // token budget pace the requeue instead.
     let mut delay = Duration::from_millis(400);
-    let mut rate_delay = Duration::from_secs(2);
     let mut last_err = String::new();
     for attempt in 0..3 {
-        let mut rate_limited = false;
         match agent.post(API_URL).send_json(body.clone()) {
             Ok(resp) => match resp.into_json::<Value>() {
                 Ok(v) => return Ok(v),
                 Err(e) => last_err = format!("bad json: {e}"),
             },
             Err(ureq::Error::Status(429, _)) => {
-                last_err = "rate limited (429)".into();
-                rate_limited = true;
+                return Err("rate limited (429)".into());
             }
             Err(e) => last_err = e.to_string(),
         }
         if attempt < 2 {
-            if rate_limited {
-                std::thread::sleep(rate_delay);
-                rate_delay *= 2;
-            } else {
-                std::thread::sleep(delay);
-                delay *= 2;
-            }
+            std::thread::sleep(delay);
+            delay *= 2;
         }
     }
     Err(last_err)
@@ -231,6 +225,8 @@ pub fn history_points(tf: &str) -> usize {
 }
 
 /// Last `points` candles for a coin at an interval (e.g. "15m", "3m").
+/// Incremental refreshes pass a small `points` (last few bars);
+/// the caller merges them into the cached window.
 pub fn fetch_candles(coin: &str, interval: &str, points: usize) -> Result<Vec<Candle>, String> {
     let end = now_ms();
     let start = end - tf_millis(interval) * (points as i64 + 2);

@@ -262,16 +262,31 @@ fn switch(ui: &mut Ui, pal: &theme::Palette, salt: &str, on: &mut bool, width: f
     changed
 }
 
-fn switch_inner(ui: &mut Ui, pal: &theme::Palette, salt: &str, on: &mut bool, width: f32) -> bool {
-    let size = Vec2::new(width, SEG_H);
+fn switch_inner(ui: &mut Ui, pal: &theme::Palette, salt: &str, on: &mut bool, _width: f32) -> bool {
+    // Fixed geometry (2.9.34): track is always exactly
+    // 52x28pt and the knob a true circle of constant radius,
+    // whatever the column width / font scale / DPI — layout
+    // can only move the toggle, never stretch it skew.
+    let size = Vec2::new(52.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let ppp0 = ui.ctx().pixels_per_point().max(0.5);
+    // Snap the RIGHT edge (2.9.34): every toggle's right edge
+    // lands on the same physical pixel column as the other
+    // controls — one straight line, no per-row drift.
+    let rect = Rect::from_min_size(
+        Pos2::new(
+            (rect.right() * ppp0).round() / ppp0 - size.x,
+            (rect.min.y * ppp0).round() / ppp0,
+        ),
+        size,
+    );
     if resp.clicked() {
         *on = !*on;
     }
     let painter = ui.painter_at(rect);
     let track = if *on { pal.accent } else { pal.hover_bg };
-    painter.rect_filled(rect, 15.0, track);
-    painter.rect_stroke(rect, 15.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    painter.rect_filled(rect, 14.0, track);
+    painter.rect_stroke(rect, 14.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
     // knob slides with a short animation
     let t = ui.ctx().animate_value_with_time(
         ui.id().with(("switch-t", salt)),
@@ -280,8 +295,8 @@ fn switch_inner(ui: &mut Ui, pal: &theme::Palette, salt: &str, on: &mut bool, wi
     );
     // Knob is a true circle (2.9.3): radius from track height
     // only, centre pixel-snapped, never stretched by layout.
-    let knob_r = (rect.height() / 2.0 - 3.0).max(4.0);
-    let travel = (rect.width() - 2.0 * (knob_r + 3.0)).max(0.0);
+    let knob_r = 11.0_f32; // constant: true circle, never derived from layout
+    let travel = 52.0 - 2.0 * (knob_r + 3.0);
     let ppp = ui.ctx().pixels_per_point().max(0.5);
     let snap = |v: f32| (v * ppp).round() / ppp;
     let knob_c = Pos2::new(
@@ -803,13 +818,28 @@ pub fn draw(
                 // Auto on = slider greyed and inert; off = the
                 // slider sets the size (80-140%).
                 let mut font_changed = false;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.label(RichText::new(texts.font_auto).size(13.0));
-                    if switch(ui, &pal, "font_auto", &mut s.font_auto, (w - 64.0).max(52.0)) {
-                        font_changed = true;
-                    }
+                // Exact-width row (2.9.34): label left, toggle
+                // right edge flush with every other control's
+                // right edge — one straight line down the page.
+                let (frow, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
+                ui.painter_at(frow).text(
+                    Pos2::new(frow.left(), frow.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    texts.font_auto,
+                    egui::FontId::proportional(13.0),
+                    pal.text,
+                );
+                let trect = Rect::from_min_size(
+                    Pos2::new(frow.right() - 52.0, frow.top()),
+                    Vec2::new(52.0, 28.0),
+                );
+                let mut tchanged = false;
+                ui.allocate_ui_at_rect(trect, |ui| {
+                    tchanged = switch_inner(ui, &pal, "font_auto", &mut s.font_auto, 52.0);
                 });
+                if tchanged {
+                    font_changed = true;
+                }
                 ui.add_space(6.0);
                 let mut pct = s.font_custom_pct;
                 if value_slider(ui, &pal, "font_pct", &mut pct, 80, 140, 5, 5, "%", w, !s.font_auto) {

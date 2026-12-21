@@ -110,28 +110,81 @@ impl Db {
         Ok(Db { conn, path })
     }
 
-    pub fn upsert_candles(&mut self, coin: &str, interval: &str, candles: &[Candle]) {
+    /// Store candles, writing only rows that are new or actually
+    /// changed (2.9.36). The old path upserted every fetched row,
+    /// so a 60-bar refresh rewrote ~57 unchanged bars (WAL churn
+    /// for nothing). Now the existing rows in the fetched ts
+    /// range are read once through the PK index (prepare_cached),
+    /// compared exactly — same API decimal parses to the same
+    /// f64 bits SQLite stored — and only differences go through
+    /// the cached upsert statement. Returns rows written.
+    pub fn upsert_candles(&mut self, coin: &str, interval: &str, candles: &[Candle]) -> usize {
+        if candles.is_empty() {
+            return 0;
+        }
+        let min_ts = candles.iter().map(|c| c.ts).min().unwrap_or(0);
+        let max_ts = candles.iter().map(|c| c.ts).max().unwrap_or(0);
         let tx = match self.conn.transaction() {
             Ok(t) => t,
-            Err(_) => return,
+            Err(_) => return 0,
         };
+        let mut existing: HashMap<i64, Candle> = HashMap::new();
         {
-            let mut stmt = match tx.prepare(
+            let mut stmt = match tx.prepare_cached(
+                "SELECT ts,open,high,low,close,volume FROM candles
+                 WHERE coin=?1 AND interval=?2 AND ts>=?3 AND ts<=?4",
+            ) {
+                Ok(s) => s,
+                Err(_) => return 0,
+            };
+            let rows = stmt.query_map(params![coin, interval, min_ts, max_ts], |r| {
+                Ok(Candle {
+                    ts: r.get(0)?,
+                    open: r.get(1)?,
+                    high: r.get(2)?,
+                    low: r.get(3)?,
+                    close: r.get(4)?,
+                    volume: r.get(5)?,
+                })
+            });
+            if let Ok(it) = rows {
+                for c in it.flatten() {
+                    existing.insert(c.ts, c);
+                }
+            }
+        }
+        let changed: Vec<&Candle> = candles
+            .iter()
+            .filter(|c| match existing.get(&c.ts) {
+                Some(old) => {
+                    old.open != c.open
+                        || old.high != c.high
+                        || old.low != c.low
+                        || old.close != c.close
+                        || old.volume != c.volume
+                }
+                None => true,
+            })
+            .collect();
+        let written = changed.len();
+        if written > 0 {
+            let mut stmt = match tx.prepare_cached(
                 "INSERT INTO candles(coin,interval,ts,open,high,low,close,volume)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
                  ON CONFLICT(coin,interval,ts) DO UPDATE SET
                    open=?4, high=?5, low=?6, close=?7, volume=?8",
             ) {
                 Ok(s) => s,
-                Err(_) => return,
+                Err(_) => return 0,
             };
-            for c in candles {
+            for c in changed {
                 let _ = stmt.execute(params![
                     coin, interval, c.ts, c.open, c.high, c.low, c.close, c.volume
                 ]);
             }
         }
         let _ = tx.commit();
+        written
     }
 
     pub fn load_candles(&mut self, coin: &str, interval: &str, points: usize) -> Vec<Candle> {
@@ -160,9 +213,13 @@ impl Db {
         out
     }
 
-    /// Batch-load the newest `points` candles for many coins in ONE
-    /// query (window function over the PK index) instead of one query
-    /// per coin on startup / scope / TF switches.
+    /// Batch-load the newest `points` candles for many coins
+    /// (2.9.36): one indexed `ORDER BY ts DESC LIMIT` probe per
+    /// coin through the prepare_cached statement. The old
+    /// ROW_NUMBER() window query scanned every stored row of
+    /// those series (24 coins x up to 5,000 bars) to return
+    /// 24 x points; per-coin LIMIT walks the PK index straight
+    /// to the newest bars and stops.
     pub fn load_candles_batch(
         &mut self,
         coins: &[String],
@@ -170,61 +227,49 @@ impl Db {
         points: usize,
     ) -> HashMap<String, Vec<Candle>> {
         let mut out: HashMap<String, Vec<Candle>> = HashMap::new();
-        if coins.is_empty() {
-            return out;
-        }
-        let placeholders = vec!["?"; coins.len()].join(",");
-        let sql = format!(
-            "SELECT coin,ts,open,high,low,close,volume FROM (
-                 SELECT coin,ts,open,high,low,close,volume,
-                        ROW_NUMBER() OVER (PARTITION BY coin ORDER BY ts DESC) AS rn
-                 FROM candles WHERE interval=? AND coin IN ({placeholders}))
-             WHERE rn<=? ORDER BY coin, ts ASC"
-        );
-        let mut stmt = match self.conn.prepare(&sql) {
-            Ok(s) => s,
-            Err(_) => return out,
-        };
-        let mut params: Vec<rusqlite::types::Value> =
-            vec![rusqlite::types::Value::Text(interval.to_string())];
-        params.extend(
-            coins
-                .iter()
-                .map(|c| rusqlite::types::Value::Text(c.clone())),
-        );
-        params.push(rusqlite::types::Value::Integer(points as i64));
-        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                Candle {
-                    ts: r.get(1)?,
-                    open: r.get(2)?,
-                    high: r.get(3)?,
-                    low: r.get(4)?,
-                    close: r.get(5)?,
-                    volume: r.get(6)?,
-                },
-            ))
-        });
-        if let Ok(it) = rows {
-            for row in it.flatten() {
-                out.entry(row.0).or_default().push(row.1);
+        for coin in coins {
+            let cs = self.load_candles(coin, interval, points);
+            if !cs.is_empty() {
+                out.insert(coin.clone(), cs);
             }
         }
         out
     }
 
-    /// (row count, newest ts) for one series — cheap PK-index probe
-    /// used to skip backfill / refetch when the cache is already fresh.
-    pub fn candle_stats(&self, coin: &str, interval: &str) -> (i64, i64) {
+    /// Newest stored ts for one series (0 when empty) — a pure
+    /// MAX(ts) PK-index probe, no COUNT(*) scan (2.9.36).
+    pub fn candle_latest_ts(&self, coin: &str, interval: &str) -> i64 {
         self.conn
             .query_row(
-                "SELECT COUNT(*), COALESCE(MAX(ts),0) FROM candles
+                "SELECT COALESCE(MAX(ts),0) FROM candles
                  WHERE coin=?1 AND interval=?2",
                 params![coin, interval],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                |r| r.get::<_, i64>(0),
             )
-            .unwrap_or((0, 0))
+            .unwrap_or(0)
+    }
+
+    /// Does the cache hold at least `want` bars for this series,
+    /// and what is the newest ts? (2.9.36) Two index probes:
+    /// MAX(ts) for freshness and the ts at OFFSET want-1 for
+    /// coverage — replacing COUNT(*) over the whole series,
+    /// which the prefetch scan ran thousands of times on the
+    /// UI thread.
+    pub fn candle_coverage(&self, coin: &str, interval: &str, want: usize) -> (bool, i64) {
+        let latest = self.candle_latest_ts(coin, interval);
+        if latest == 0 || want == 0 {
+            return (want == 0 && latest > 0, latest);
+        }
+        let nth: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT ts FROM candles WHERE coin=?1 AND interval=?2
+                 ORDER BY ts DESC LIMIT 1 OFFSET ?3",
+                params![coin, interval, (want - 1) as i64],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok();
+        (nth.is_some(), latest)
     }
 
     /// Latest ranking for a scope, stored as ONE overwritten settings row
@@ -337,12 +382,33 @@ mod tests {
             Candle { ts: 1000, open: 1.0, high: 2.0, low: 0.5, close: 1.5, volume: 10.0 },
             Candle { ts: 2000, open: 1.5, high: 2.5, low: 1.0, close: 2.0, volume: 20.0 },
         ];
-        db.upsert_candles("BTC", "15m", &cs);
-        db.upsert_candles("BTC", "15m", &cs); // upsert must not duplicate
+        assert_eq!(db.upsert_candles("BTC", "15m", &cs), 2);
+        // Identical re-fetch writes nothing (2.9.36 changed-only).
+        assert_eq!(db.upsert_candles("BTC", "15m", &cs), 0);
         assert_eq!(db.candle_count(), 2);
+        // Forming-bar update writes exactly the changed row.
+        let mut updated = cs.clone();
+        updated[1].close = 2.25;
+        assert_eq!(db.upsert_candles("BTC", "15m", &updated), 1);
+        assert_eq!(db.load_candles("BTC", "15m", 60)[1].close, 2.25);
+        // Coverage / latest probes (MAX + OFFSET, no COUNT).
+        assert_eq!(db.candle_latest_ts("BTC", "15m"), 2000);
+        assert_eq!(db.candle_coverage("BTC", "15m", 2), (true, 2000));
+        assert_eq!(db.candle_coverage("BTC", "15m", 3), (false, 2000));
+        assert_eq!(db.candle_coverage("ETH", "15m", 1), (false, 0));
+        // Batch load is per-coin newest-LIMIT.
+        db.upsert_candles("ETH", "15m", &cs);
+        let batch = db.load_candles_batch(
+            &["BTC".to_string(), "ETH".to_string(), "SOL".to_string()],
+            "15m",
+            1,
+        );
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch["BTC"][0].ts, 2000);
+        assert_eq!(batch["ETH"][0].ts, 2000);
         let loaded = db.load_candles("BTC", "15m", 60);
         assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded[1].close, 2.0);
+        assert_eq!(loaded[1].close, 2.25);
 
         // latest ranking: one overwritten settings row, no history table
         let m = Market {

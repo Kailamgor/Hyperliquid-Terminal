@@ -671,6 +671,37 @@ pub fn dock_top_right_pos(work: (f32, f32, f32, f32), w: f32, _h: f32) -> (f32, 
     ((right - w - 12.0).max(left), top + 12.0)
 }
 
+/// Exact Dock placement (2.9.34): mixed-DPI monitors made the
+/// old points-only maths land off-corner (the work area was
+/// divided by the CURRENT window's scale, but the Dock's
+/// physical width follows the TARGET monitor's scale, so the
+/// right margin shrank/grew by the scale ratio and an edge
+/// could be clipped). Compute the landing spot in physical
+/// pixels of the target monitor — right edge minus
+/// (outer width + 12pt margin) at the target scale, rounded to
+/// a whole physical pixel — then convert to the egui points
+/// OuterPosition expects by dividing by the current window
+/// scale (winit multiplies back by that same scale, so the
+/// physical landing is exact whichever monitor the window is
+/// coming from; once it lands, current == target and the
+/// result is the plain logical corner).
+/// `work_phys` is (left, top, right, bottom) physical px,
+/// `outer_w` the measured outer width in points (inner 380
+/// plus any invisible frame border).
+pub fn dock_top_right_pos_exact(
+    work_phys: (f32, f32, f32, f32),
+    outer_w: f32,
+    target_ppp: f32,
+    current_ppp: f32,
+) -> (f32, f32) {
+    let (left, top, right, _bottom) = work_phys;
+    let tp = target_ppp.max(0.5);
+    let cp = current_ppp.max(0.5);
+    let x_phys = (right - (outer_w + 12.0) * tp).max(left).round();
+    let y_phys = (top + 12.0 * tp).round();
+    (x_phys / cp, y_phys / cp)
+}
+
 /// Ease-out cubic for the mini/max window shrink-grow animation
 /// (2.9.23): fast start, soft landing on the toggle.
 pub fn ease_out_cubic(t: f32) -> f32 {
@@ -865,6 +896,140 @@ pub fn rate_cooldown_secs(streak: u32) -> u64 {
     }
 }
 
+/// Candle dispatch limits (2.9.36). Hyperliquid's documented IP
+/// budget is 1,200 REST weight/minute; `candleSnapshot` costs
+/// 20 + 1 per 60 returned candles and `metaAndAssetCtxs` costs
+/// 20. Concurrency therefore only hides round-trip latency: a
+/// 24-coin wall at 60 points costs 24*21 = 504 weight whether it
+/// flies 3-wide or 12-wide. Measured 2026-12-21 from this VM:
+/// 24x60-point wall at 8-wide/50ms took 2.72s, at 12-wide/35ms
+/// 1.81s, all 200s — latency, not weight, is what concurrency
+/// buys, and past ~12 the start ramp is already under one
+/// round trip. Background
+/// history may fly 3-wide silently behind it (2.9.37: only
+/// once no visible request is queued or in flight), spending
+/// the budget down to a 1% safety reserve.
+pub const VISIBLE_CANDLE_CONCURRENCY: usize = 12;
+pub const VISIBLE_CANDLE_START_MS: u64 = 35;
+pub const HISTORY_CANDLE_CONCURRENCY: usize = 3;
+pub const HISTORY_CANDLE_START_MS: u64 = 150;
+pub const TOTAL_CANDLE_CONCURRENCY: usize = 12;
+/// 99% of the 1,200 weight/minute IP budget = 1,188/minute
+/// = 19.8 weight/sec (2.9.37). The token bucket capacity is
+/// that full minute; the initial fill leaves room for the
+/// first meta pair (40 weight, charged via the refill share
+/// below rather than the bucket). Background history may
+/// spend down to the 1% safety reserve (12 weight); visible
+/// requests are never blocked by the bucket.
+pub const HL_WEIGHT_PER_MIN: f64 = 1200.0;
+pub const HL_WEIGHT_TARGET_PER_MIN: f64 = 1188.0; // 99%
+pub const CANDLE_BUDGET_CAPACITY: f64 = 1188.0;
+pub const CANDLE_BUDGET_INITIAL: f64 = 1148.0;
+pub const CANDLE_BUDGET_HISTORY_RESERVE: f64 = 12.0;
+
+/// Documented Hyperliquid weight for one candleSnapshot request
+/// returning `points` candles: base 20, plus 1 per 60 items.
+/// The scheduler charges the requested count (conservative when
+/// a young coin returns fewer bars).
+pub fn candle_request_weight(points: usize) -> f64 {
+    20.0 + points.div_ceil(60) as f64
+}
+
+/// Sustainable candle-budget refill (weight/sec), targeting
+/// 99% of the IP budget (2.9.37): 1,200/minute = 20/sec, 99%
+/// is 19.8/sec total. Two metaAndAssetCtxs calls per refresh
+/// cost 40 weight, so candles get 19.8 minus the meta share:
+/// 17.8/sec at the default 20s refresh, 11.8/sec at 5s,
+/// ~19.67/sec at 300s. Meta + candles together therefore run
+/// at 99% of the documented limit, rendering first.
+pub fn candle_budget_refill_per_sec(refresh_secs: u64) -> f64 {
+    let meta_per_sec = 40.0 / refresh_secs.max(1) as f64;
+    (19.8 - meta_per_sec).clamp(6.0, 19.8)
+}
+
+/// How many newest candles to actually request when `have_len`
+/// bars ending at `have_last_ts` are already cached and the
+/// caller wants a `want_points` window (2.9.36 incremental
+/// fetch). With a full cached window and only a small gap, ask
+/// for just the gap plus overlap (minimum 3, so the forming bar
+/// and its predecessor are refreshed) and merge locally / in
+/// SQLite. A short cache or a gap over 12 bars needs the full
+/// window: fetching only the newest few could never backfill
+/// the missing older bars.
+pub fn incremental_fetch_points(
+    have_len: usize,
+    have_last_ts: Option<i64>,
+    want_points: usize,
+    tf: &str,
+    now_ms: i64,
+) -> usize {
+    let want = want_points.max(1);
+    let Some(last_ts) = have_last_ts else {
+        return want;
+    };
+    if have_len < want {
+        return want;
+    }
+    let step = tf_millis(tf).max(1);
+    let current_bar = now_ms.div_euclid(step) * step;
+    if last_ts >= current_bar {
+        return 3.min(want);
+    }
+    let gap_bars = ((current_bar - last_ts) / step + 1).max(1) as usize;
+    let fetch = gap_bars + 2; // overlap: forming + previous close
+    if fetch <= 12 {
+        fetch.max(3).min(want)
+    } else {
+        want
+    }
+}
+
+/// Background-history variant: the DB already holds a covered
+/// series (see Db::candle_has_coverage) but its newest bar is
+/// stale. Fetch only the stale gap plus overlap, however large,
+/// capped at the full window — for a 5,000-bar series that is
+/// the difference between weight ~21 and ~104 per refresh.
+/// Without coverage the full window is still required.
+pub fn history_fetch_points(
+    covered: bool,
+    have_last_ts: Option<i64>,
+    want_points: usize,
+    tf: &str,
+    now_ms: i64,
+) -> usize {
+    let want = want_points.max(1);
+    if !covered {
+        return want;
+    }
+    let Some(last_ts) = have_last_ts else {
+        return want;
+    };
+    let step = tf_millis(tf).max(1);
+    let current_bar = now_ms.div_euclid(step) * step;
+    if last_ts >= current_bar {
+        return 3.min(want);
+    }
+    let gap_bars = ((current_bar - last_ts) / step + 1).max(1) as usize;
+    (gap_bars + 2).max(3).min(want)
+}
+
+/// Merge freshly fetched candles into a cached series: fetched
+/// bars win on timestamp collision (the forming bar updates in
+/// place), result sorted ascending and trimmed to the newest
+/// `want_points`.
+pub fn merge_candles(existing: &[Candle], fetched: &[Candle], want_points: usize) -> Vec<Candle> {
+    let mut by_ts: std::collections::BTreeMap<i64, Candle> =
+        existing.iter().map(|c| (c.ts, *c)).collect();
+    for c in fetched {
+        by_ts.insert(c.ts, *c);
+    }
+    let mut out: Vec<Candle> = by_ts.into_values().collect();
+    if out.len() > want_points {
+        out.drain(0..out.len() - want_points);
+    }
+    out
+}
+
 /// Pick the first label candidate that fits `max_w` (2.9.18):
 /// sidebar mini toggle text must never run under its pill, so
 /// long labels fall back to shorter forms instead of truncating
@@ -948,6 +1113,30 @@ mod tests {
         assert_eq!(rightmost_work_area(&[]), None);
         // Dock top-right of the rightmost screen, 12pt margin.
         assert_eq!(dock_top_right_pos((1920.0, 0.0, 3840.0, 1040.0), 380.0, 268.0), (3448.0, 12.0));
+        // Exact placement (2.9.34), same scale: plain corner.
+        assert_eq!(
+            dock_top_right_pos_exact((1920.0, 0.0, 3840.0, 1040.0), 380.0, 1.0, 1.0),
+            (3448.0, 12.0)
+        );
+        // Mixed DPI: target 150%, window coming from 100%.
+        // Physical x = 3840 - 392*1.5 = 3252, sent as points at
+        // the current 100% scale; right margin stays 12pt at
+        // the target scale (18 physical px), nothing clipped.
+        assert_eq!(
+            dock_top_right_pos_exact((1920.0, 0.0, 3840.0, 1560.0), 380.0, 1.5, 1.0),
+            (3252.0, 18.0)
+        );
+        // Once landed (current == target) it is the logical
+        // corner of the 1280pt-wide work area.
+        assert_eq!(
+            dock_top_right_pos_exact((1920.0, 0.0, 3840.0, 1560.0), 380.0, 1.5, 1.5),
+            (2168.0, 12.0)
+        );
+        // Invisible frame border counts in the outer width.
+        assert_eq!(
+            dock_top_right_pos_exact((0.0, 0.0, 1920.0, 1040.0), 396.0, 1.0, 1.0),
+            (1512.0, 12.0)
+        );
     }
 
     #[test]
@@ -1014,6 +1203,62 @@ mod tests {
         assert_eq!(rate_cooldown_secs(2), 10);
         assert_eq!(rate_cooldown_secs(3), 20);
         assert_eq!(rate_cooldown_secs(9), 30);
+    }
+
+    #[test]
+    fn incremental_fetch_and_merge() {
+        let step = tf_millis("15m");
+        let now = step * 100 + 1234; // inside bar 100
+        // Full cache, newest bar is the forming bar: refresh 3.
+        assert_eq!(incremental_fetch_points(60, Some(step * 100), 60, "15m", now), 3);
+        // Two bars behind: gap 3 (98,99,100) + 2 overlap = 5.
+        assert_eq!(incremental_fetch_points(60, Some(step * 98), 60, "15m", now), 5);
+        // Short cache or a long gap: full window, newest-few
+        // could never backfill the missing older bars.
+        assert_eq!(incremental_fetch_points(59, Some(step * 100), 60, "15m", now), 60);
+        assert_eq!(incremental_fetch_points(60, Some(step * 80), 60, "15m", now), 60);
+        assert_eq!(incremental_fetch_points(60, None, 60, "15m", now), 60);
+        // History: covered 5000-bar series two bars stale asks
+        // for 5, not 5000; uncovered still asks for everything.
+        assert_eq!(history_fetch_points(true, Some(step * 98), 5000, "15m", now), 5);
+        assert_eq!(history_fetch_points(false, Some(step * 98), 5000, "15m", now), 5000);
+        assert_eq!(history_fetch_points(true, Some(step * 0), 5000, "15m", now), 103);
+        // Merge: fetched forming bar replaces, new bar appends,
+        // window trims to the newest `want`.
+        let mk = |ts: i64, close: f64| Candle {
+            ts, open: close, high: close, low: close, close, volume: 1.0,
+        };
+        let existing = vec![mk(0, 1.0), mk(step, 2.0), mk(step * 2, 3.0)];
+        let fetched = vec![mk(step * 2, 3.5), mk(step * 3, 4.0)];
+        let merged = merge_candles(&existing, &fetched, 3);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].ts, step);
+        assert_eq!(merged[1].close, 3.5);
+        assert_eq!(merged[2].close, 4.0);
+    }
+
+    #[test]
+    fn candle_weight_budget_math() {
+        // Documented weight: 20 + 1 per 60 returned candles.
+        assert_eq!(candle_request_weight(3), 21.0);
+        assert_eq!(candle_request_weight(60), 21.0);
+        assert_eq!(candle_request_weight(180), 23.0);
+        assert_eq!(candle_request_weight(300), 25.0);
+        assert_eq!(candle_request_weight(5000), 104.0);
+        // A 24-coin 60-point wall burst is 504 of the 1200/min
+        // budget regardless of concurrency; refill reserves the
+        // meta share (40 weight per refresh).
+        assert_eq!(24.0 * candle_request_weight(60), 504.0);
+        // 99% target: 1188/min = 19.8/sec total; candles get
+        // 19.8 minus the meta share (40 weight per refresh).
+        assert_eq!(HL_WEIGHT_TARGET_PER_MIN, HL_WEIGHT_PER_MIN * 0.99);
+        assert!((candle_budget_refill_per_sec(20) - 17.8).abs() < 1e-9);
+        assert!((candle_budget_refill_per_sec(5) - 11.8).abs() < 1e-9);
+        assert!((candle_budget_refill_per_sec(300) - (19.8 - 40.0 / 300.0)).abs() < 1e-9);
+        // Refill + meta share = 19.8/sec = 99% of 1200/min.
+        assert!((candle_budget_refill_per_sec(20) + 2.0 - 19.8).abs() < 1e-9);
+        assert_eq!(CANDLE_BUDGET_CAPACITY, 1188.0);
+        assert_eq!(CANDLE_BUDGET_HISTORY_RESERVE, 12.0);
     }
 
     #[test]

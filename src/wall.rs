@@ -111,6 +111,15 @@ pub fn draw_cell(
                 .size(11.0 * sc),
         );
     }
+    if inner.width() >= 300.0 {
+        child2.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("{} {}", texts.vol24, fmt_usd(market.day_volume)))
+                    .color(pal.muted)
+                    .size(11.0 * sc),
+            );
+        });
+    }
 
     // chart area (line + volume bars)
     let chart_rect = Rect::from_min_max(
@@ -129,16 +138,17 @@ pub fn draw_cell(
         );
     }
 
-    // Footer time axis (2.9.27), adaptive by cell size:
-    //   wide   start · mid ............ 24h Vol
-    //   medium start · mid
-    //   narrow start only
-    // Times use the clock timezone setting. Format follows
-    // the window span: >= 2 days (or 1d TF) shows dates,
-    // otherwise clock times. Hidden on very short cells.
+    // Footer time axis (2.9.37): three points under the chart
+    // at their true x positions — start (first candle, left
+    // edge), middle (centre candle, chart centre), now
+    // (current time, right edge). Previously start and mid
+    // were printed together at the left, so neither sat under
+    // its point and there was no now. Times use the clock
+    // timezone setting; format follows the window span.
+    // Narrow cells keep start + now. Hidden on short cells.
     if rect.height() >= 105.0 && candles.len() >= 2 {
         let first = candles.first().unwrap();
-        let mid = &candles[candles.len() / 2];
+        let mid = &candles[(candles.len() - 1) / 2];
         let span_ms = candles.last().unwrap().ts - first.ts;
         let fmt = if tf == "1d" {
             "%m-%d"
@@ -147,43 +157,40 @@ pub fn draw_cell(
         } else {
             "%H:%M"
         };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or_else(|_| candles.last().unwrap().ts);
         let start_s = crate::fmt_ts_tz(first.ts, tz_min, fmt);
         let mid_s = crate::fmt_ts_tz(mid.ts, tz_min, fmt);
+        let now_s = crate::fmt_ts_tz(now_ms, tz_min, fmt);
         let painter = ui.painter_at(rect);
         let y = inner.bottom() - 7.0 * sc;
         let font = egui::FontId::proportional(10.5 * sc);
-        if inner.width() >= 300.0 {
+        painter.text(
+            Pos2::new(inner.left(), y),
+            egui::Align2::LEFT_CENTER,
+            start_s,
+            font.clone(),
+            pal.muted,
+        );
+        if inner.width() >= 165.0 {
             painter.text(
-                Pos2::new(inner.left(), y),
-                egui::Align2::LEFT_CENTER,
-                format!("{start_s} · {mid_s}"),
+                Pos2::new(inner.center().x, y),
+                egui::Align2::CENTER_CENTER,
+                mid_s,
                 font.clone(),
                 pal.muted,
             );
-            painter.text(
-                Pos2::new(inner.right(), y),
-                egui::Align2::RIGHT_CENTER,
-                format!("{} {}", texts.vol24, fmt_usd(market.day_volume)),
-                font,
-                pal.muted,
-            );
-        } else if inner.width() >= 165.0 {
-            painter.text(
-                Pos2::new(inner.left(), y),
-                egui::Align2::LEFT_CENTER,
-                format!("{start_s} · {mid_s}"),
-                font,
-                pal.muted,
-            );
-        } else {
-            painter.text(
-                Pos2::new(inner.left(), y),
-                egui::Align2::LEFT_CENTER,
-                start_s,
-                font,
-                pal.muted,
-            );
         }
+        let now_x = if starred { inner.right() - 16.0 } else { inner.right() };
+        painter.text(
+            Pos2::new(now_x, y),
+            egui::Align2::RIGHT_CENTER,
+            now_s,
+            font,
+            pal.muted,
+        );
     } else if rect.height() >= 105.0 {
         ui.painter_at(rect).text(
             Pos2::new(inner.left(), inner.bottom() - 7.0 * sc),

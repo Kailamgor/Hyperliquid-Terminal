@@ -17,7 +17,7 @@ use hyperliquid_terminal::api;
 use hyperliquid_terminal::update::{self, Release};
 use hyperliquid_terminal::db::{default_db_path, Db};
 use hyperliquid_terminal::model::{
-    clamp_window, cycle_tf, cycle_tf_wrap, dock_top_right_pos, dock_window_indices, mini_next_idx, MINI_POOL, lerp_rect, rightmost_work_area, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
+    clamp_window, cycle_tf, cycle_tf_wrap, dock_top_right_pos_exact, dock_window_indices, mini_next_idx, MINI_POOL, lerp_rect, rightmost_work_area, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
     MIN_WINDOW_H, MIN_WINDOW_W,
     classify_first_letter, classify_tab, move_sidebar_item, move_wall_cursor, move_watchlist, wall_cell_at,
     resolve_pending_letter, search_markets, secs_to_next_funding, sort_items, tf_millis,
@@ -25,6 +25,11 @@ use hyperliquid_terminal::model::{
     sidebar_focus_allows, tab_cycle_page, tab_step_page, TabPage, classify_esc,
     EscGesture, SidebarItem, TabGesture,
     toggle_watchlist, window_change_pct, candle_priority, rate_cooldown_secs, fit_label, auto_scroll_wheel_on, Candle, GridMode, Market, Scope,
+    candle_request_weight, candle_budget_refill_per_sec, incremental_fetch_points,
+    history_fetch_points, merge_candles, VISIBLE_CANDLE_CONCURRENCY,
+    VISIBLE_CANDLE_START_MS, HISTORY_CANDLE_CONCURRENCY, HISTORY_CANDLE_START_MS,
+    TOTAL_CANDLE_CONCURRENCY, CANDLE_BUDGET_CAPACITY, CANDLE_BUDGET_INITIAL,
+    CANDLE_BUDGET_HISTORY_RESERVE,
     SortMode, TickerItem, TIMEFRAMES,
 };
 use hyperliquid_terminal::settings::{
@@ -95,6 +100,9 @@ enum Msg {
         coin: String,
         tf: String,
         points: usize,
+        /// Bars actually requested (2.9.36 incremental fetch:
+        /// may be far fewer than `points` when cache is warm).
+        fetch_points: usize,
         focus: bool,
         history: bool,
         result: Result<Vec<Candle>, String>,
@@ -130,7 +138,11 @@ const WALL_COUNT: usize = 24;
 struct CandleReq {
     coin: String,
     tf: String,
+    /// Window the caller wants to end up with.
     points: usize,
+    /// Bars actually requested from HL (2.9.36): == points on a
+    /// cold cache, last-few on a warm one (merged on arrival).
+    fetch_points: usize,
     focus: bool,
     /// Background long-history / other-TF cache fill (low priority,
     /// DB only — never blocks the visible wall).
@@ -138,7 +150,7 @@ struct CandleReq {
 }
 impl CandleReq {
     fn key(&self) -> String {
-        format!("{}|{}|{}|{}|{}", self.coin, self.tf, self.points, self.focus, self.history)
+        format!("{}|{}|{}|{}|{}|{}", self.coin, self.tf, self.points, self.fetch_points, self.focus, self.history)
     }
 }
 
@@ -237,11 +249,23 @@ struct App {
     gen: u64,
     meta_in_flight: bool,
     candle_in_flight: usize,
-    /// Rate-limit pacing (2.9.7): last candle request start,
-    /// global 429 cooldown deadline + consecutive streak.
-    last_candle_start: Option<Instant>,
+    /// Split in-flight counts (2.9.36): visible may fly
+    /// 12-wide, background history 3-wide, 12 total.
+    visible_in_flight: usize,
+    history_in_flight: usize,
+    /// Rate-limit pacing: last request start per lane, global
+    /// 429 cooldown deadline + consecutive streak, and the
+    /// weight token budget (2.9.36). Visible requests spend
+    /// from the budget but are never blocked by it (user action
+    /// first, 429 cooldown is the backstop); history only
+    /// spends down to the 1% reserve, silently, only once
+    /// nothing visible is queued or in flight (2.9.37).
+    last_visible_start: Option<Instant>,
+    last_history_start: Option<Instant>,
     rate_cooldown_until: Option<Instant>,
     rate_fail_streak: u32,
+    rate_tokens: f64,
+    rate_tokens_at: Instant,
     candle_queue: Vec<CandleReq>,
     candle_queued: HashSet<String>,
     candle_fetched_at: HashMap<String, Instant>,
@@ -375,6 +399,9 @@ struct App {
     /// 2.9.15 mini carousel: last auto/manual coin switch.
     mini_cycle_at: Instant,
     mini_wheel_accum: f32,
+    /// Dock market (2.9.34): HL/Crypto/xyz Top-48 pool the
+    /// Dock carousel runs over; top-right button switches.
+    dock_scope: Scope,
     /// 2.9.23 mini/max shrink-grow window animation in flight.
     win_anim: Option<WinAnim>,
     /// Maximize queued for the rightmost monitor (2.9.30):
@@ -391,6 +418,12 @@ struct App {
     hold_toggle_source: u8,
     hold_toggle_fired: bool,
     update_state: UpdateState,
+    /// Checking animation (2.9.34): light dot laps the version
+    /// button border; lap/hold duration random 2.0-3.7s per
+    /// check, result held until it elapses.
+    check_anim_start: Option<Instant>,
+    check_anim_dur: f32,
+    pending_update: Option<UpdateState>,
     /// 2.9.24 header dropdown list: kind (1 market, 2 TF,
     /// 3 points/candles, 4 grid, 25 sort) + anchor button rect.
     /// Click opens the list to pick from; hover wheel unchanged.
@@ -466,6 +499,10 @@ impl App {
             .unwrap_or_else(|| settings.default_tf.clone());
         let layout_view = db.get_setting("layout_view");
         let layout_watch_tab = db.get_setting("layout_watch_tab").as_deref() == Some("1");
+        let dock_scope = db
+            .get_setting("dock_scope")
+            .map(|v| Scope::from_key(&v))
+            .unwrap_or(Scope::Hl);
         // Instant display from DB, then background refresh.
         let markets = db.load_last_markets(scope);
         let coins: Vec<String> = markets.iter().map(|m| m.coin.clone()).collect();
@@ -541,9 +578,14 @@ impl App {
             gen: 1,
             meta_in_flight: false,
             candle_in_flight: 0,
-            last_candle_start: None,
+            visible_in_flight: 0,
+            history_in_flight: 0,
+            last_visible_start: None,
+            last_history_start: None,
             rate_cooldown_until: None,
             rate_fail_streak: 0,
+            rate_tokens: CANDLE_BUDGET_INITIAL,
+            rate_tokens_at: Instant::now(),
             candle_queue: Vec::new(),
             candle_queued: HashSet::new(),
             candle_fetched_at: HashMap::new(),
@@ -640,6 +682,7 @@ impl App {
             mini_snapshot: None,
             mini_cycle_at: Instant::now(),
             mini_wheel_accum: 0.0,
+            dock_scope,
             win_anim: None,
             pending_maximize: if start_maximized { Some(Instant::now()) } else { None },
             sidebar_toggle_rect: None,
@@ -653,6 +696,9 @@ impl App {
                     html_url: String::new(), exe: None, zip: None,
                 })
             } else { UpdateState::Idle },
+            check_anim_start: None,
+            check_anim_dur: 2.0,
+            pending_update: None,
             header_menu: match env_override("MENU").as_deref() {
                 Some("market") => Some(1),
                 Some("tf") => Some(2),
@@ -729,11 +775,65 @@ impl App {
         focus: bool,
         history: bool,
     ) {
+        // Incremental fetch (2.9.36): a warm cache only needs
+        // the last few bars. Visible lanes check memory first,
+        // then SQLite (loading the cached window into memory so
+        // the merge on arrival has something to merge into);
+        // history checks DB coverage. Cold/short/long-gap stays
+        // a full-window fetch.
+        let fetch_points = if history {
+            let (covered, latest) = self.db.candle_coverage(coin, tf, points * 9 / 10);
+            history_fetch_points(
+                covered,
+                (latest > 0).then_some(latest),
+                points,
+                tf,
+                now_ms(),
+            )
+        } else if tf == self.tf {
+            let have = if focus {
+                self.focus_candles.get(coin)
+            } else {
+                self.candles.get(coin)
+            };
+            let (len, last) = have
+                .map(|cs| (cs.len(), cs.last().map(|c| c.ts)))
+                .unwrap_or((0, None));
+            if len >= points {
+                incremental_fetch_points(len, last, points, tf, now_ms())
+            } else {
+                let cached = self.db.load_candles(coin, tf, points);
+                let (clen, clast) = (cached.len(), cached.last().map(|c| c.ts));
+                if clen > len {
+                    if focus {
+                        self.focus_candles.insert(coin.to_string(), cached);
+                    } else {
+                        self.candles.insert(coin.to_string(), cached);
+                    }
+                }
+                incremental_fetch_points(clen.max(len), clast.or(last), points, tf, now_ms())
+            }
+        } else {
+            points
+        };
+        self.queue_candles_fetch(coin, tf, points, fetch_points, focus, history);
+    }
+
+    fn queue_candles_fetch(
+        &mut self,
+        coin: &str,
+        tf: &str,
+        points: usize,
+        fetch_points: usize,
+        focus: bool,
+        history: bool,
+    ) {
         // de-duplicate: same coin+tf+size+purpose never flies twice
         let req = CandleReq {
             coin: coin.to_string(),
             tf: tf.to_string(),
             points,
+            fetch_points: fetch_points.clamp(1, points.max(1)),
             focus,
             history,
         };
@@ -756,7 +856,7 @@ impl App {
     /// SQLite. The ~300 coins nearest the current page (focus
     /// coin neighbourhood in the full ranking) go first at the
     /// current TF, then their other TFs; the rest fills in
-    /// behind. Fetching stays one-at-a-time in idle slots only
+    /// behind. Fetching is weight-budgeted background work
     /// (pump_candle_queue), respecting the HL rate limit, and
     /// anything already fresh in DB is skipped. Sidebar progress
     /// is real done/total of this queue.
@@ -801,11 +901,19 @@ impl App {
         };
         let mut queue_if_stale = |app: &mut App, coin: &str, tf: &str| {
             let pts = pts_for(tf);
-            let (count, last_ts) = app.db.candle_stats(coin, tf);
-            let fresh = count as usize >= pts * 9 / 10
-                && last_ts > now_ms() - tf_millis(tf) * 2;
+            let (covered, last_ts) = app.db.candle_coverage(coin, tf, pts * 9 / 10);
+            let fresh = covered && last_ts > now_ms() - tf_millis(tf) * 2;
             if !fresh {
-                app.queue_candles_tf(coin, tf, pts, false, true);
+                // Covered-but-stale series fetch only the stale
+                // gap (2.9.36); uncovered fetch the full window.
+                let fetch = history_fetch_points(
+                    covered,
+                    (last_ts > 0).then_some(last_ts),
+                    pts,
+                    tf,
+                    now_ms(),
+                );
+                app.queue_candles_fetch(coin, tf, pts, fetch, false, true);
             }
         };
         // 1) Nearby 300 at current TF. 2) Nearby 300 other TFs.
@@ -822,7 +930,7 @@ impl App {
 
     /// Predictive DB prefetch (2.9.4): guess the user's next
     /// moves and warm the SQLite cache ahead of them, slowly —
-    /// history queue only, one request at a time in idle slots,
+    /// history queue only, weight-budgeted in idle slots,
     /// so it never competes with visible data or the HL rate
     /// limit. Targets: focus-coin neighbours (±2, for Single /
     /// mini cycling), focus coin on adjacent TFs (T key), the
@@ -834,7 +942,7 @@ impl App {
             return;
         }
         // Full-wiring queue is large by design (2.9.6); fetching
-        // is still one-at-a-time in idle slots. Reprioritise:
+        // still spends only surplus token budget. Reprioritise:
         // current-page neighbourhood (focus +-150 in the full
         // ranking, ~300 coins) at the current TF jumps the queue.
         {
@@ -909,11 +1017,17 @@ impl App {
             targets.push((coin, tf.clone(), points));
         }
         for (coin, t, pts) in targets {
-            let (count, last_ts) = self.db.candle_stats(&coin, &t);
-            let fresh = count as usize >= pts * 9 / 10
-                && last_ts > now_ms() - tf_millis(&t) * 2;
+            let (covered, last_ts) = self.db.candle_coverage(&coin, &t, pts * 9 / 10);
+            let fresh = covered && last_ts > now_ms() - tf_millis(&t) * 2;
             if !fresh {
-                self.queue_candles_tf(&coin, &t, pts, false, true);
+                let fetch = history_fetch_points(
+                    covered,
+                    (last_ts > 0).then_some(last_ts),
+                    pts,
+                    &t,
+                    now_ms(),
+                );
+                self.queue_candles_fetch(&coin, &t, pts, fetch, false, true);
             }
         }
     }
@@ -956,6 +1070,16 @@ impl App {
     }
 
     fn pump_candle_queue(&mut self) {
+        // Refill the weight token budget (2.9.36) even during
+        // cooldown, so recovery pacing reflects elapsed time.
+        {
+            let now = Instant::now();
+            let elapsed = now.duration_since(self.rate_tokens_at).as_secs_f64();
+            self.rate_tokens_at = now;
+            let refill = candle_budget_refill_per_sec(self.settings.refresh_secs);
+            self.rate_tokens =
+                (self.rate_tokens + elapsed * refill).min(CANDLE_BUDGET_CAPACITY);
+        }
         // Global 429 cooldown (2.9.7): dispatch nothing until it
         // expires — visible or prefetch alike.
         if let Some(until) = self.rate_cooldown_until {
@@ -987,47 +1111,70 @@ impl App {
             });
         }
         loop {
-            // Throttled (2.9.7): max 3 concurrent (was 8) and a
-            // minimum 120ms between request starts, so a 24-coin
-            // wall loads as a paced stream instead of a burst
-            // that trips the HL rate limit. History prefetch only
-            // fills a fully idle slot, one at a time, paced 400ms,
-            // and never while anything visible is queued/flying —
-            // prefetch cannot starve the current screen.
-            let since_start = self
-                .last_candle_start
+            // Concurrency (2.9.36, weight-budgeted): visible
+            // 12-wide at 35ms start spacing — a 24-coin wall
+            // (504 weight of the 1200/min IP budget) measured
+            // 1.81s vs 2.72s at 8-wide/50ms and ~3.2s for the
+            // old 3-wide/120ms. History flies
+            // 3-wide at 150ms spacing, but only once nothing
+            // visible is queued OR in flight and only down to
+            // the 1% token reserve (2.9.37: 99% of the
+            // 1200/min budget, rendering filled first, the
+            // rest silently behind). Visible requests always dispatch
+            // (spending tokens, possibly into deficit): the
+            // 429 global cooldown remains the hard backstop.
+            let since_visible = self
+                .last_visible_start
                 .map(|t| t.elapsed())
                 .unwrap_or(Duration::from_secs(60));
+            let since_history = self
+                .last_history_start
+                .map(|t| t.elapsed())
+                .unwrap_or(Duration::from_secs(60));
+            let history_cost = self
+                .history_queue
+                .first()
+                .map(|r| candle_request_weight(r.fetch_points))
+                .unwrap_or(0.0);
             let req = if !self.candle_queue.is_empty()
-                && self.candle_in_flight < 3
-                && since_start >= Duration::from_millis(120)
+                && self.visible_in_flight < VISIBLE_CANDLE_CONCURRENCY
+                && self.candle_in_flight < TOTAL_CANDLE_CONCURRENCY
+                && since_visible >= Duration::from_millis(VISIBLE_CANDLE_START_MS)
             {
                 let req = self.candle_queue.remove(0);
                 self.candle_queued.remove(&req.key());
+                self.last_visible_start = Some(Instant::now());
+                self.visible_in_flight += 1;
                 req
             } else if self.candle_queue.is_empty()
-                && self.candle_in_flight == 0
+                && self.visible_in_flight == 0
                 && !self.history_queue.is_empty()
-                && since_start >= Duration::from_millis(400)
+                && self.history_in_flight < HISTORY_CANDLE_CONCURRENCY
+                && self.candle_in_flight < TOTAL_CANDLE_CONCURRENCY
+                && since_history >= Duration::from_millis(HISTORY_CANDLE_START_MS)
+                && self.rate_tokens >= CANDLE_BUDGET_HISTORY_RESERVE + history_cost
             {
                 let req = self.history_queue.remove(0);
                 self.history_queued.remove(&req.key());
+                self.last_history_start = Some(Instant::now());
+                self.history_in_flight += 1;
                 req
             } else {
                 break;
             };
-            self.last_candle_start = Some(Instant::now());
+            self.rate_tokens -= candle_request_weight(req.fetch_points);
             self.candle_in_flight_set.insert(req.key());
             self.candle_in_flight += 1;
             let tx = self.tx.clone();
             let gen = self.gen;
             std::thread::spawn(move || {
-                let result = api::fetch_candles(&req.coin, &req.tf, req.points);
+                let result = api::fetch_candles(&req.coin, &req.tf, req.fetch_points);
                 let _ = tx.send(Msg::Candles {
                     gen,
                     coin: req.coin,
                     tf: req.tf,
                     points: req.points,
+                    fetch_points: req.fetch_points,
                     focus: req.focus,
                     history: req.history,
                     result,
@@ -1596,6 +1743,14 @@ impl App {
 
     fn start_update_check(&mut self) {
         self.update_state = UpdateState::Checking;
+        // Random 2.0-3.7s checking animation (2.9.34).
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        self.check_anim_dur = 2.0 + (nanos % 1700) as f32 / 1000.0;
+        self.check_anim_start = Some(Instant::now());
+        self.pending_update = None;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(Msg::UpdateCheck(update::check_latest()));
@@ -1632,6 +1787,18 @@ impl App {
     }
 
     fn poll_messages(&mut self) {
+        if self.pending_update.is_some() {
+            let elapsed = self
+                .check_anim_start
+                .map(|t| t.elapsed().as_secs_f32())
+                .unwrap_or(99.0);
+            if elapsed >= self.check_anim_dur {
+                if let Some(next) = self.pending_update.take() {
+                    self.update_state = next;
+                }
+                self.check_anim_start = None;
+            }
+        }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Meta { gen, scope, result } => {
@@ -1689,12 +1856,18 @@ impl App {
                         }
                     }
                 }
-                Msg::Candles { gen, coin, tf, points, focus, history, result } => {
+                Msg::Candles { gen, coin, tf, points, fetch_points, focus, history, result } => {
                     self.candle_in_flight = self.candle_in_flight.saturating_sub(1);
+                    if history {
+                        self.history_in_flight = self.history_in_flight.saturating_sub(1);
+                    } else {
+                        self.visible_in_flight = self.visible_in_flight.saturating_sub(1);
+                    }
                     let req = CandleReq {
                         coin: coin.clone(),
                         tf: tf.clone(),
                         points,
+                        fetch_points,
                         focus,
                         history,
                     };
@@ -1704,6 +1877,8 @@ impl App {
                     // queue — loading cells retry first once the
                     // cooldown expires instead of waiting for the
                     // next meta refresh. Success clears the streak.
+                    // 2.9.36: also drain the token budget so history
+                    // stays parked long after the cooldown ends.
                     match &result {
                         Ok(_) => self.rate_fail_streak = 0,
                         Err(e) if e.contains("429") => {
@@ -1711,6 +1886,7 @@ impl App {
                             let secs = rate_cooldown_secs(self.rate_fail_streak);
                             self.rate_cooldown_until =
                                 Some(Instant::now() + Duration::from_secs(secs));
+                            self.rate_tokens = self.rate_tokens.min(-300.0);
                             self.status_msg = if self.settings.lang == Lang::Zh {
                                 format!("限流 (429) · 等 {secs} 秒")
                             } else {
@@ -1731,27 +1907,44 @@ impl App {
                         self.prefetch_done += 1;
                         // Cache fill only: always store, never disturb
                         // the visible wall (even after scope/TF switches).
+                        // Incremental rows merge into SQLite by PK.
                         if let Ok(cs) = result {
                             let _ = self.db_writer.send((coin, tf, cs));
                         }
                         continue;
                     }
-                    if gen != self.gen || tf != self.tf {
-                        continue;
-                    }
                     if let Ok(cs) = result {
                         if !cs.is_empty() {
+                            // Store even if the user already switched
+                            // scope/TF: background DB fill continues
+                            // (2.9.36), only the display merge is
+                            // generation-gated. The writer upserts
+                            // just these fetched rows, changed-only.
                             let _ = self.db_writer.send((coin.clone(), tf.clone(), cs.clone()));
-                            if focus {
-                                let n = cs.len();
-                                self.focus_candles.insert(coin.clone(), cs);
-                                self.focus_fetched_at.insert(coin.clone(), Instant::now());
-                                let texts = i18n::t(self.settings.lang);
-                                self.status_msg =
-                                    format!("{} {} {}×{}", texts.fetched_candles, coin, n, tf);
-                            } else {
-                                self.candles.insert(coin.clone(), cs);
-                                self.candle_fetched_at.insert(coin, Instant::now());
+                            if gen == self.gen && tf == self.tf {
+                                if focus {
+                                    let existing = self
+                                        .focus_candles
+                                        .get(&coin)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let merged = merge_candles(&existing, &cs, points);
+                                    let n = merged.len();
+                                    self.focus_candles.insert(coin.clone(), merged);
+                                    self.focus_fetched_at.insert(coin.clone(), Instant::now());
+                                    let texts = i18n::t(self.settings.lang);
+                                    self.status_msg =
+                                        format!("{} {} {}×{}", texts.fetched_candles, coin, n, tf);
+                                } else {
+                                    let existing = self
+                                        .candles
+                                        .get(&coin)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let merged = merge_candles(&existing, &cs, points);
+                                    self.candles.insert(coin.clone(), merged);
+                                    self.candle_fetched_at.insert(coin, Instant::now());
+                                }
                             }
                         }
                     }
@@ -1760,13 +1953,25 @@ impl App {
                     self.daily_hl.insert(coin, (high, low));
                 }
                 Msg::UpdateCheck(result) => {
-                    self.update_state = match result {
+                    let next = match result {
                         Ok(rel) if update::is_newer(&rel.version, env!("CARGO_PKG_VERSION")) => {
                             UpdateState::Available(rel)
                         }
                         Ok(_) => UpdateState::UpToDate,
                         Err(e) => UpdateState::Failed(e),
                     };
+                    // Hold the result until the checking
+                    // animation has run its random duration.
+                    let elapsed = self
+                        .check_anim_start
+                        .map(|t| t.elapsed().as_secs_f32())
+                        .unwrap_or(99.0);
+                    if elapsed < self.check_anim_dur {
+                        self.pending_update = Some(next);
+                    } else {
+                        self.update_state = next;
+                        self.check_anim_start = None;
+                    }
                 }
                 Msg::UpdateProgress(done, total) => {
                     if let UpdateState::Downloading(_, d, t) = &mut self.update_state {
@@ -2531,7 +2736,7 @@ impl eframe::App for App {
         }
         // Predictive prefetch scan (2.9.4): every 6s once the
         // first screen is in; queueing is deduped + DB-fresh
-        // checked, fetching stays one-at-a-time in idle slots.
+        // checked, fetching spends only surplus token budget.
         if self.win_anim.is_none()
             && self.backfill_started
             && self.last_prefetch_at
@@ -3634,8 +3839,10 @@ impl eframe::App for App {
                             label,
                             font, fg);
                         // Toggle pill at the right end.
+                        let ppp = ctx.pixels_per_point().max(0.5);
+                        let snap = |v: f32| (v * ppp).round() / ppp;
                         let pill = egui::Rect::from_center_size(
-                            egui::Pos2::new(rect.right() - 26.0, rect.center().y),
+                            egui::Pos2::new(snap(rect.right() - 26.0), snap(rect.center().y)),
                             Vec2::new(36.0, 20.0));
                         painter.rect_filled(pill, 10.0,
                             if self.mini { pal.cell_bg } else { pal.active_bg });
@@ -3775,6 +3982,41 @@ impl eframe::App for App {
                     vp.rect_stroke(vrect, 8.0,
                         egui::Stroke::new(1.0_f32, pal.border),
                         egui::StrokeKind::Inside);
+                    // Checking: accent light dot laps the border
+                    // (2.9.34), one lap per random 2.0-3.7s, with
+                    // a short fading trail behind it.
+                    if matches!(self.update_state, UpdateState::Checking) {
+                        if let Some(start) = self.check_anim_start {
+                            ui.ctx().request_repaint();
+                            let frac = (start.elapsed().as_secs_f32()
+                                / self.check_anim_dur.max(0.1))
+                            .fract();
+                            let per = 2.0 * (vrect.width() + vrect.height());
+                            for k in 0..14 {
+                                let f = frac - k as f32 * 0.012;
+                                let mut d = (f.fract() * per).rem_euclid(per);
+                                let (w, h) = (vrect.width(), vrect.height());
+                                let pos = if d < w {
+                                    egui::Pos2::new(vrect.left() + d, vrect.top())
+                                } else if { d -= w; d < h } {
+                                    egui::Pos2::new(vrect.right(), vrect.top() + d)
+                                } else if { d -= h; d < w } {
+                                    egui::Pos2::new(vrect.right() - d, vrect.bottom())
+                                } else {
+                                    egui::Pos2::new(vrect.left(), vrect.bottom() - (d - w))
+                                };
+                                let a = pal.accent;
+                                let alpha = (255.0 * (1.0 - k as f32 / 14.0)) as u8;
+                                vp.circle_filled(
+                                    pos,
+                                    if k == 0 { 3.2 } else { 2.2 },
+                                    egui::Color32::from_rgba_unmultiplied(
+                                        a.r(), a.g(), a.b(), alpha,
+                                    ),
+                                );
+                            }
+                        }
+                    }
                     vp.text(
                         egui::Pos2::new(vrect.left() + 12.0, vrect.center().y),
                         egui::Align2::LEFT_CENTER,
@@ -4228,7 +4470,8 @@ impl App {
                 for i in 0..3 {
                     options.push((format!("{} {}", Scope::ALL[i].hotkey_digit(), Scope::ALL[i].label()), cur == i, i as i32));
                 }
-                options.push((format!("4 {}", texts.watchlist), cur == 3, 3));
+                // Market is three tiers only (2.9.34):
+                // HL / Crypto / xyz; watchlist stays on key 4.
             }
             2 => {
                 for (i, tf) in TIMEFRAMES.iter().enumerate() {
@@ -5104,6 +5347,113 @@ impl App {
         Self::current_work_area(ctx)
     }
 
+    /// Rightmost monitor work area in PHYSICAL pixels plus that
+    /// monitor's own scale factor (2.9.34): exact Dock landing
+    /// on mixed-DPI setups needs the target monitor's DPI
+    /// (GetDpiForMonitor, shcore), not the current window's.
+    /// Fallback: current work area scaled back to physical.
+    fn rightmost_monitor_phys(ctx: &egui::Context) -> ((f32, f32, f32, f32), f32) {
+        let cur_ppp = ctx.pixels_per_point().max(0.5);
+        #[cfg(windows)]
+        {
+            #[repr(C)]
+            struct WinRect { left: i32, top: i32, right: i32, bottom: i32 }
+            #[repr(C)]
+            struct MonitorInfo {
+                cb_size: u32,
+                rc_monitor: WinRect,
+                rc_work: WinRect,
+                dw_flags: u32,
+            }
+            struct Collect { areas: Vec<((f32, f32, f32, f32), f32)> }
+            unsafe extern "system" fn enum_cb(
+                mon: *mut core::ffi::c_void,
+                _hdc: *mut core::ffi::c_void,
+                _rect: *mut WinRect,
+                data: isize,
+            ) -> i32 {
+                #[link(name = "user32")]
+                extern "system" {
+                    fn GetMonitorInfoW(mon: *mut core::ffi::c_void, info: *mut MonitorInfo) -> i32;
+                }
+                #[link(name = "shcore")]
+                extern "system" {
+                    fn GetDpiForMonitor(
+                        mon: *mut core::ffi::c_void,
+                        dpi_type: i32,
+                        dpi_x: *mut u32,
+                        dpi_y: *mut u32,
+                    ) -> i32;
+                }
+                let collect = &mut *(data as *mut Collect);
+                let mut info = MonitorInfo {
+                    cb_size: core::mem::size_of::<MonitorInfo>() as u32,
+                    rc_monitor: WinRect { left: 0, top: 0, right: 0, bottom: 0 },
+                    rc_work: WinRect { left: 0, top: 0, right: 0, bottom: 0 },
+                    dw_flags: 0,
+                };
+                if GetMonitorInfoW(mon, &mut info) != 0 {
+                    let r = &info.rc_work;
+                    if r.right > r.left && r.bottom > r.top {
+                        // MDT_EFFECTIVE_DPI = 0; 96 dpi = 100%.
+                        let (mut dx, mut dy) = (0u32, 0u32);
+                        let ppp = if GetDpiForMonitor(mon, 0, &mut dx, &mut dy) == 0 && dx > 0 {
+                            (dx as f32 / 96.0).max(0.5)
+                        } else {
+                            1.0
+                        };
+                        collect.areas.push((
+                            (r.left as f32, r.top as f32, r.right as f32, r.bottom as f32),
+                            ppp,
+                        ));
+                    }
+                }
+                1
+            }
+            #[link(name = "user32")]
+            extern "system" {
+                fn EnumDisplayMonitors(
+                    hdc: *mut core::ffi::c_void,
+                    clip: *const WinRect,
+                    cb: unsafe extern "system" fn(
+                        *mut core::ffi::c_void,
+                        *mut core::ffi::c_void,
+                        *mut WinRect,
+                        isize,
+                    ) -> i32,
+                    data: isize,
+                ) -> i32;
+            }
+            let mut collect = Collect { areas: Vec::new() };
+            let ok = unsafe {
+                EnumDisplayMonitors(
+                    core::ptr::null_mut(),
+                    core::ptr::null(),
+                    enum_cb,
+                    &mut collect as *mut Collect as isize,
+                )
+            };
+            if ok != 0 {
+                let rects: Vec<(f32, f32, f32, f32)> =
+                    collect.areas.iter().map(|a| a.0).collect();
+                if let Some(area) = rightmost_work_area(&rects) {
+                    let ppp = collect
+                        .areas
+                        .iter()
+                        .find(|a| a.0 == area)
+                        .map(|a| a.1)
+                        .unwrap_or(cur_ppp);
+                    return (area, ppp);
+                }
+            }
+        }
+        let work = Self::current_work_area(ctx);
+        (
+            (work.0 * cur_ppp, work.1 * cur_ppp, work.2 * cur_ppp, work.3 * cur_ppp),
+            cur_ppp,
+        )
+    }
+
     /// Maximize on the rightmost monitor (2.9.30): move the
     /// window inside that work area first, then maximize a
     /// beat later (step_pending_maximize) so Windows picks
@@ -5148,11 +5498,28 @@ impl App {
         if ctx.input(|i| i.pointer.primary_down()) {
             return;
         }
-        let work = Self::rightmost_work_area(ctx);
-        let (tx, ty) = dock_top_right_pos(work, 380.0, 282.0);
+        // Exact landing (2.9.34): physical-pixel maths with the
+        // target monitor's DPI and the MEASURED outer width
+        // (inner 380 plus any invisible frame border), so the
+        // 12pt right/top margins are exact and no edge is
+        // clipped on mixed-DPI setups.
+        let (work_phys, target_ppp) = Self::rightmost_monitor_phys(ctx);
+        let cur_ppp = ctx.pixels_per_point().max(0.5);
         if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
-            if (outer.min.x - tx).abs() > 1.0 || (outer.min.y - ty).abs() > 1.0 {
+            let (tx, ty) = dock_top_right_pos_exact(
+                work_phys,
+                outer.width(),
+                target_ppp,
+                cur_ppp,
+            );
+            if (outer.min.x - tx).abs() > 0.75 || (outer.min.y - ty).abs() > 0.75 {
                 ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(tx, ty)));
+            }
+            // Keep the inner size exact too, so the measured
+            // outer width the corner maths relies on is stable.
+            let inner = ctx.screen_rect().size();
+            if (inner.x - 380.0).abs() > 1.0 || (inner.y - 282.0).abs() > 1.0 {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(380.0, 282.0)));
             }
         }
     }
@@ -5318,7 +5685,19 @@ impl App {
             // Dock always lands top-right of the rightmost
             // monitor (2.9.30, replaces toggle-aligned
             // bottom-left on the current monitor).
-            let (mx, my) = dock_top_right_pos(work, 380.0, 282.0);
+            // Exact corner (2.9.34): target-monitor DPI plus the
+            // measured invisible-border delta, so the animation
+            // lands flush 12pt from the top-right, unclipped.
+            let (work_phys, target_ppp) = Self::rightmost_monitor_phys(ctx);
+            let border = outer
+                .map(|r| (r.width() - inner.x).clamp(0.0, 32.0))
+                .unwrap_or(0.0);
+            let (mx, my) = dock_top_right_pos_exact(
+                work_phys,
+                380.0 + border,
+                target_ppp,
+                ctx.pixels_per_point().max(0.5),
+            );
             self.win_anim = Some(WinAnim {
                 started: Instant::now(),
                 from,
@@ -5501,15 +5880,33 @@ impl App {
         // 2.9.32 Dock: chart extends full width to the left;
         // the ranking is a thin ticker strip above the bottom
         // row (-1, showing, +1, +2, +3 — showing always lit
-        // in slot two, carousel progress fills inside that
-        // slot; when it finishes the next coin lights, still
-        // slot two). Bottom toggle/hint/clock unchanged.
+        // in slot two; 2.9.36 the showing button glows
+        // left-to-right with progress). Bottom toggle/hint/clock
+        // unchanged.
         if self.mini_cycle_at.elapsed() >= Duration::from_secs(10) {
             self.mini_cycle_coin(1, true); // auto carousel wraps
             self.mini_cycle_at = Instant::now();
         }
         let (raw_x, raw_y) = ui.ctx().input(|i| (i.raw_scroll_delta.x, i.raw_scroll_delta.y));
-        let delta = if raw_y != 0.0 { raw_y } else { raw_x };
+        // Hovering the top-right market button: wheel switches
+        // market there (handled below), not the coin.
+        let over_market_btn = ui.ctx().input(|i| i.pointer.hover_pos())
+            .map(|pos| {
+                let full = ui.max_rect();
+                Rect::from_min_size(
+                    egui::Pos2::new(full.right() - 86.0, full.top()),
+                    Vec2::new(86.0, 24.0),
+                )
+                .contains(pos)
+            })
+            .unwrap_or(false);
+        let delta = if over_market_btn {
+            0.0
+        } else if raw_y != 0.0 {
+            raw_y
+        } else {
+            raw_x
+        };
         if delta != 0.0 {
             self.mini_wheel_accum += delta;
             // One coin per wheel notch (~40px), remainder kept.
@@ -5533,15 +5930,9 @@ impl App {
         let item = self.all_markets.iter().find(|t| t.market.coin == coin).cloned();
         // Five-slot ticker window (2.9.32): (rank, coin,
         // 24h %) for -1, showing, +1..+3; slot two = chart.
-        let pool_rows: Vec<(usize, String, f64)> = if !self.all_markets.is_empty() {
-            self.all_markets.iter().take(MINI_POOL)
-                .map(|t| (t.rank, t.market.coin.clone(), t.market.change_24h_pct()))
-                .collect()
-        } else {
-            self.markets.iter().take(MINI_POOL).enumerate()
-                .map(|(i, m)| (i + 1, m.coin.clone(), m.change_24h_pct()))
-                .collect()
-        };
+        // Pool rows follow the Dock market (2.9.34): rank is
+        // the rank inside that market's Top 48.
+        let pool_rows: Vec<(usize, String, f64)> = self.dock_pool_rows();
         let cur_idx = pool_rows.iter().position(|r| r.1 == coin).unwrap_or(0);
         let window = dock_window_indices(cur_idx, pool_rows.len());
         // Geometry: main area over a 34px bottom row. Toggle
@@ -5557,7 +5948,14 @@ impl App {
             let on_toggle = ui
                 .ctx()
                 .input(|i| i.pointer.press_origin())
-                .map(|pos| toggle_rect.contains(pos))
+                .map(|pos| {
+                    toggle_rect.contains(pos)
+                        || Rect::from_min_size(
+                            egui::Pos2::new(full.right() - 86.0, full.top()),
+                            Vec2::new(86.0, 24.0),
+                        )
+                        .contains(pos)
+                })
                 .unwrap_or(false);
             if !on_toggle {
                 ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
@@ -5575,8 +5973,8 @@ impl App {
         // ---- Showing coin, price, chart (full width) ----
         let right = main_rect;
         let painter = ui.painter_at(right);
-        let rank = item.as_ref().map(|t| t.rank)
-            .or_else(|| pool_rows.get(cur_idx).map(|r| r.0));
+        let rank = pool_rows.get(cur_idx).map(|r| r.0)
+            .or_else(|| item.as_ref().map(|t| t.rank));
         let title = match rank {
             Some(r) if r > 0 => format!("#{} {}", r, coin),
             _ => coin.clone(),
@@ -5586,9 +5984,79 @@ impl App {
             egui::Align2::LEFT_CENTER, title,
             egui::FontId::proportional(17.0), pal.text);
         painter.text(
-            egui::Pos2::new(right.right(), right.top() + 11.0),
+            egui::Pos2::new(right.right() - 92.0, right.top() + 11.0),
             egui::Align2::RIGHT_CENTER, self.tf.clone(),
             egui::FontId::proportional(11.0), pal.muted);
+        // Market button, Dock top-right (2.9.34): one button
+        // showing the current market, click cycles
+        // HL -> Crypto -> xyz, hover wheel steps (ends stop).
+        // Carousel/ticker pool follows the chosen market.
+        let mkt_rect = Rect::from_min_size(
+            egui::Pos2::new(right.right() - 86.0, right.top()),
+            Vec2::new(86.0, 22.0),
+        );
+        let mkt_resp = ui.interact(
+            mkt_rect,
+            ui.id().with("dock_market"),
+            egui::Sense::click(),
+        );
+        let mp = ui.painter_at(mkt_rect);
+        mp.rect_filled(mkt_rect, 8.0, pal.cell_bg);
+        mp.rect_stroke(
+            mkt_rect,
+            8.0,
+            egui::Stroke::new(
+                1.0_f32,
+                if mkt_resp.hovered() { pal.accent } else { pal.border },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        mp.text(
+            mkt_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            format!(
+                "{} {} \u{25bc}",
+                self.dock_scope.hotkey_digit(),
+                self.dock_scope.label()
+            ),
+            egui::FontId::proportional(12.0),
+            pal.text,
+        );
+        let mkt_resp = mkt_resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if self.settings.lang == Lang::Zh {
+                "市場：撳切換 HL／Crypto／xyz，hover 滾輪轉"
+            } else {
+                "Market: click to switch HL/Crypto/xyz, hover wheel steps"
+            });
+        let mut dock_scope_step: Option<i32> = None;
+        if mkt_resp.clicked() {
+            dock_scope_step = Some(1); // click cycles the three
+        } else if mkt_resp.hovered() && raw_y != 0.0 {
+            dock_scope_step = Some(if raw_y > 0.0 { -1 } else { 1 });
+        }
+        if let Some(step) = dock_scope_step {
+            let cur = self.dock_scope.index() as i32;
+            let next = if step > 0 && mkt_resp.clicked() {
+                (cur + 1).rem_euclid(3)
+            } else {
+                (cur + step).clamp(0, 2)
+            };
+            if next != cur {
+                self.dock_scope = Scope::ALL[next as usize];
+                self.db.set_setting("dock_scope", self.dock_scope.key());
+                // Jump to the new market's #1 if the showing
+                // coin is not in its Top 48; reset the timer.
+                let pool = self.mini_pool();
+                if !pool.iter().any(|c| *c == coin) {
+                    if let Some(first) = pool.first() {
+                        self.pinned_focus_coin = Some(first.clone());
+                        self.apply_pinned_focus();
+                    }
+                }
+                self.mini_cycle_at = Instant::now();
+            }
+        }
         if let Some(item) = &item {
             let m = &item.market;
             let ch = m.change_24h_pct();
@@ -5626,8 +6094,11 @@ impl App {
                 egui::FontId::proportional(13.0), pal.muted);
         }
         // ---- Thin ticker strip above the bottom row ----
-        // -1, showing, +1, +2, +3; showing always slot two,
-        // carousel progress fills inside the showing slot.
+        // -1, showing, +1, +2, +3; showing always slot two.
+        // 2.9.36: progress is the original left-to-right
+        // glow — light fills the showing button from its
+        // left edge across to the right over the 10s
+        // carousel interval (no bottom progress bar).
         let strip = Rect::from_min_size(
             egui::Pos2::new(full.left(), full.bottom() - 34.0 - 6.0 - strip_h),
             Vec2::new(full.width(), strip_h),
@@ -5649,24 +6120,97 @@ impl App {
                 if resp.clicked() && !is_cur {
                     clicked_coin = Some(row_coin.clone());
                 }
+                if is_cur {
+                    // Button glow (2.9.36): soft halo around the
+                    // showing button; the progress itself is the
+                    // left-to-right light fill drawn inside the
+                    // button below. Layered accent strokes on
+                    // the unclipped painter so the halo shows
+                    // around the button.
+                    let a = pal.accent;
+                    let glow = ui.painter();
+                    let strength = 0.55 + 0.45 * frac;
+                    for (expand, alpha, width) in
+                        [(3.5_f32, 36.0_f32, 3.0_f32), (2.0, 72.0, 2.5), (0.75, 130.0, 2.0)]
+                    {
+                        let expand = expand + 1.5 * frac;
+                        glow.rect_stroke(
+                            rect.expand(expand),
+                            8.0 + expand,
+                            egui::Stroke::new(
+                                width,
+                                egui::Color32::from_rgba_unmultiplied(
+                                    a.r(),
+                                    a.g(),
+                                    a.b(),
+                                    (alpha * strength) as u8,
+                                ),
+                            ),
+                            egui::StrokeKind::Middle,
+                        );
+                    }
+                }
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 8.0, if is_cur { pal.active_bg } else { pal.cell_bg });
                 if is_cur {
-                    // Progress inside the showing slot: accent
-                    // fill grows left-to-right over 10s, plus a
-                    // thin bar along the slot's bottom edge.
-                    let mut fill = rect;
-                    fill.set_width(rect.width() * frac);
+                    // Left-to-right glowing progress (2.9.36):
+                    // light fills the button from the left edge
+                    // across, width = 10s progress, with a
+                    // bright leading edge — the original sweep,
+                    // not just halo strength. Faint tint marks
+                    // the unfilled remainder.
                     let a = pal.accent;
-                    painter.rect_filled(fill, 8.0,
-                        egui::Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 64));
-                    let bar = Rect::from_min_size(
-                        egui::Pos2::new(rect.left() + 4.0, rect.bottom() - 4.0),
-                        Vec2::new((rect.width() - 8.0) * frac, 2.5));
-                    painter.rect_filled(bar, 1.25, pal.accent);
+                    painter.rect_filled(
+                        rect,
+                        8.0,
+                        egui::Color32::from_rgba_unmultiplied(
+                            a.r(), a.g(), a.b(), 14,
+                        ),
+                    );
+                    let fill_w = (rect.width() * frac).max(10.0).min(rect.width());
+                    let mut sweep = rect;
+                    sweep.set_width(fill_w);
+                    // Soft body of the light, then a brighter
+                    // core inset from top/bottom.
+                    painter.rect_filled(
+                        sweep,
+                        8.0,
+                        egui::Color32::from_rgba_unmultiplied(
+                            a.r(), a.g(), a.b(), 58,
+                        ),
+                    );
+                    let core = Rect::from_min_max(
+                        egui::Pos2::new(sweep.left() + 1.0, sweep.top() + 3.0),
+                        egui::Pos2::new(sweep.right(), sweep.bottom() - 3.0),
+                    );
+                    painter.rect_filled(
+                        core,
+                        5.0,
+                        egui::Color32::from_rgba_unmultiplied(
+                            a.r(), a.g(), a.b(), 46,
+                        ),
+                    );
+                    // Bright leading edge with soft falloff.
+                    let edge_x = sweep.right() - 1.5;
+                    for (width, alpha) in
+                        [(11.0_f32, 26.0_f32), (7.0, 54.0), (3.0, 225.0)]
+                    {
+                        painter.line_segment(
+                            [
+                                egui::Pos2::new(edge_x, rect.top() + 4.0),
+                                egui::Pos2::new(edge_x, rect.bottom() - 4.0),
+                            ],
+                            egui::Stroke::new(
+                                width,
+                                egui::Color32::from_rgba_unmultiplied(
+                                    a.r(), a.g(), a.b(), alpha as u8,
+                                ),
+                            ),
+                        );
+                    }
                 }
                 painter.rect_stroke(rect, 8.0,
-                    egui::Stroke::new(if is_cur { 1.5_f32 } else { 1.0_f32 },
+                    egui::Stroke::new(if is_cur { 2.0_f32 } else { 1.0_f32 },
                         if is_cur { pal.accent } else { pal.border }),
                     egui::StrokeKind::Inside);
                 painter.text(
@@ -5711,8 +6255,10 @@ impl App {
             egui::Align2::LEFT_CENTER,
             "▣ Dock",
             egui::FontId::proportional(13.0), fg);
+        let ppp = ui.ctx().pixels_per_point().max(0.5);
+        let snap = |v: f32| (v * ppp).round() / ppp;
         let pill = egui::Rect::from_center_size(
-            egui::Pos2::new(toggle.right() - 26.0, toggle.center().y),
+            egui::Pos2::new(snap(toggle.right() - 26.0), snap(toggle.center().y)),
             Vec2::new(36.0, 20.0));
         painter.rect_filled(pill, 10.0, pal.cell_bg);
         painter.circle_filled(
@@ -5763,15 +6309,30 @@ impl App {
         }
     }
 
-    /// Mini pool (2.9.25): HL Top 48 by 24h volume — the
-    /// combined ranking, never the watchlist. Falls back to
-    /// the current ranking before the first full payload.
-    fn mini_pool(&self) -> Vec<String> {
+    /// Dock pool rows (2.9.34): Top 48 of the chosen Dock
+    /// market (HL combined / Crypto dex / xyz dex) by 24h
+    /// volume, rank inside that market. Falls back to the
+    /// current ranking before the first full payload.
+    fn dock_pool_rows(&self) -> Vec<(usize, String, f64)> {
         if !self.all_markets.is_empty() {
-            self.all_markets.iter().take(MINI_POOL).map(|t| t.market.coin.clone()).collect()
+            self.all_markets
+                .iter()
+                .filter(|t| self.dock_scope == Scope::Hl || t.source == self.dock_scope)
+                .take(MINI_POOL)
+                .enumerate()
+                .map(|(i, t)| (i + 1, t.market.coin.clone(), t.market.change_24h_pct()))
+                .collect()
         } else {
-            self.markets.iter().take(MINI_POOL).map(|m| m.coin.clone()).collect()
+            self.markets.iter().take(MINI_POOL).enumerate()
+                .map(|(i, m)| (i + 1, m.coin.clone(), m.change_24h_pct()))
+                .collect()
         }
+    }
+
+    /// Mini pool: the Dock market's Top 48 coins (2.9.34;
+    /// HL only before that), never the watchlist.
+    fn mini_pool(&self) -> Vec<String> {
+        self.dock_pool_rows().into_iter().map(|r| r.1).collect()
     }
 
     fn mini_cycle_coin(&mut self, dir: i32, wrap: bool) {
