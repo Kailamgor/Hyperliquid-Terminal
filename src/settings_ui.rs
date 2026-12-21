@@ -836,13 +836,6 @@ pub fn draw(
                     changed = true;
                 }
             });
-            row(ui, texts.clock_size, texts.desc_clock_size, |ui, w| {
-                let mut size = s.clock_size.round() as i64;
-                if value_slider(ui, &pal, "clock_size", &mut size, 10, 22, 1, 1, " pt", w, true) {
-                    s.clock_size = size as f32;
-                    changed = true;
-                }
-            });
             row(ui, texts.clock_tz, texts.desc_clock_tz, |ui, w| {
                 // -9999 sentinel = system local time.
                 let mut tz = s.clock_tz_min.unwrap_or(-9999);

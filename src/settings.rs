@@ -286,12 +286,10 @@ pub fn migrate_retention(stored: Option<i64>, already_migrated: bool) -> i64 {
     }
 }
 
-/// Clock text size range (2.9.27): slider, points.
-pub const CLOCK_SIZE_MIN: f32 = 10.0;
-pub const CLOCK_SIZE_MAX: f32 = 22.0;
-pub fn clamp_clock_size(v: f32) -> f32 {
-    if v.is_finite() { v.clamp(CLOCK_SIZE_MIN, CLOCK_SIZE_MAX) } else { 12.0 }
-}
+/// Bottom-right clock text size (2.9.30): fixed points, no
+/// separate setting -- it follows the global text size scale
+/// (pixels_per_point), just set larger than body text.
+pub const CLOCK_FONT_PT: f32 = 17.0;
 
 /// Custom text size (2.9.29): percent slider used when the
 /// Auto toggle is off; Auto on = slider greyed, scale follows
@@ -397,8 +395,6 @@ pub struct Settings {
     /// Bottom-right clock (2.9.26), shown in both Mini and
     /// Max mode; settings page toggle.
     pub show_clock: bool,
-    /// Clock text size in points (2.9.27), slider 10..=22.
-    pub clock_size: f32,
     /// Clock timezone (2.9.27): None = system local time,
     /// Some(minutes east of UTC) = fixed offset (no DST).
     pub clock_tz_min: Option<i32>,
@@ -435,7 +431,6 @@ impl Default for Settings {
             sidebar_order: SidebarItem::DEFAULT_ORDER.to_vec(),
             show_shortcut_hints: true,
             show_clock: true,
-            clock_size: 12.0,
             clock_tz_min: None,
             wall_auto_scroll: None,
         }
@@ -485,7 +480,6 @@ impl Settings {
             || self.ticker_enabled != draft.ticker_enabled
             || self.show_shortcut_hints != draft.show_shortcut_hints
             || self.show_clock != draft.show_clock
-            || self.clock_size != draft.clock_size
             || self.clock_tz_min != draft.clock_tz_min
             || self.ticker_speed != draft.ticker_speed
             || self.default_scope != draft.default_scope
@@ -512,7 +506,6 @@ impl Settings {
         self.ticker_enabled = draft.ticker_enabled;
         self.show_shortcut_hints = draft.show_shortcut_hints;
         self.show_clock = draft.show_clock;
-        self.clock_size = draft.clock_size;
         self.clock_tz_min = draft.clock_tz_min;
         self.ticker_speed = draft.ticker_speed;
         self.default_scope = draft.default_scope;
@@ -544,7 +537,6 @@ impl Settings {
         self.ticker_speed = draft.ticker_speed;
         self.show_shortcut_hints = draft.show_shortcut_hints;
         self.show_clock = draft.show_clock;
-        self.clock_size = draft.clock_size;
         self.clock_tz_min = draft.clock_tz_min;
     }
 
@@ -658,9 +650,7 @@ impl Settings {
         if let Some(v) = get("show_clock") {
             s.show_clock = v != "0";
         }
-        if let Some(v) = get("clock_size") {
-            s.clock_size = clamp_clock_size(v.parse::<f32>().unwrap_or(12.0));
-        }
+        // clock_size (pre-2.9.30) ignored: clock follows text size.
         if let Some(v) = get("clock_tz_min") {
             s.clock_tz_min = if v == "local" {
                 None
@@ -700,7 +690,6 @@ impl Settings {
         db.set_setting("watchlist", &self.watchlist.join("\n"));
         db.set_setting("show_shortcut_hints", if self.show_shortcut_hints { "1" } else { "0" });
         db.set_setting("show_clock", if self.show_clock { "1" } else { "0" });
-        db.set_setting("clock_size", &self.clock_size.to_string());
         db.set_setting(
             "clock_tz_min",
             &self.clock_tz_min.map(|m| m.to_string()).unwrap_or_else(|| "local".into()),
@@ -740,12 +729,10 @@ mod tests {
         draft.theme = ThemeMode::Light;
         draft.ticker_speed = 120;
         draft.show_clock = false;
-        draft.clock_size = 18.0;
         draft.clock_tz_min = Some(480);
         // Live preview copies visual fields only (2.9.27).
         let mut preview = applied.clone();
         preview.apply_preview_fields(&draft);
-        assert_eq!(preview.clock_size, 18.0);
         assert_eq!(preview.clock_tz_min, Some(480));
         assert!(!preview.show_clock);
         assert_eq!(preview.points, applied.points); // staged, not previewed
@@ -755,11 +742,8 @@ mod tests {
         assert_eq!(next.theme, ThemeMode::Light);
         assert_eq!(next.ticker_speed, 120);
         assert!(!next.show_clock); // 2.9.26 clock toggle staged
-        assert_eq!(next.clock_size, 18.0);
         assert_eq!(next.clock_tz_min, Some(480));
-        assert_eq!(clamp_clock_size(4.0), CLOCK_SIZE_MIN);
-        assert_eq!(clamp_clock_size(99.0), CLOCK_SIZE_MAX);
-        assert_eq!(clamp_clock_size(f32::NAN), 12.0);
+        assert_eq!(CLOCK_FONT_PT, 17.0); // 2.9.30 fixed, follows text scale
         assert!(Settings::default().show_clock); // default on
         assert!(next.watchlist.is_empty());
         assert_eq!(next.grid_mode, GridMode::Wall24);

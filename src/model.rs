@@ -320,6 +320,22 @@ pub fn mini_next_idx(cur: Option<usize>, len: usize, dir: i32, wrap: bool) -> Op
     })
 }
 
+/// Dock ticker window (2.9.32): five pool indices in the
+/// thin strip above the bottom row — one before, the showing
+/// coin always lit in the SECOND slot, then +1/+2/+3 —
+/// wrapping inside the Top-48 pool. When the progress inside
+/// the showing slot finishes, the next coin lights up, still
+/// in slot two; the strip shifts under it. Pools shorter
+/// than five return whole.
+pub fn dock_window_indices(cur: usize, len: usize) -> Vec<usize> {
+    if len == 0 { return Vec::new(); }
+    if len <= 5 { return (0..len).collect(); }
+    let n = len as i32;
+    (-1..=3)
+        .map(|d| (cur as i32 + d).rem_euclid(n) as usize)
+        .collect()
+}
+
 /// Full-market search (2.7): case-insensitive match across BOTH
 /// dexes (xyz coins keep their `xyz:` prefix), ranked by relevance
 /// — exact name, then prefix, then substring — and by 24h volume
@@ -636,6 +652,25 @@ pub fn mini_aligned_pos(
     )
 }
 
+/// Rightmost monitor work area (2.9.30): Dock always lives at
+/// the top-right of the rightmost screen and Dashboard
+/// maximizes there, replacing the current-monitor rule.
+/// `areas` are (left, top, right, bottom); rightmost = largest
+/// right edge, ties broken by the higher top edge.
+pub fn rightmost_work_area(areas: &[(f32, f32, f32, f32)]) -> Option<(f32, f32, f32, f32)> {
+    areas.iter().copied().max_by(|a, b| {
+        a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal)
+            .then(b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+    })
+}
+
+/// Dock placement (2.9.30): top-right corner of the work area,
+/// 12pt margin.
+pub fn dock_top_right_pos(work: (f32, f32, f32, f32), w: f32, _h: f32) -> (f32, f32) {
+    let (left, top, right, _bottom) = work;
+    ((right - w - 12.0).max(left), top + 12.0)
+}
+
 /// Ease-out cubic for the mini/max window shrink-grow animation
 /// (2.9.23): fast start, soft landing on the toggle.
 pub fn ease_out_cubic(t: f32) -> f32 {
@@ -878,6 +913,20 @@ mod tests {
     }
 
     #[test]
+    fn dock_window_second_slot() {
+        // Showing coin always in slot two: -1, showing, +1..+3.
+        assert_eq!(dock_window_indices(2, 48), vec![1, 2, 3, 4, 5]);
+        assert_eq!(dock_window_indices(10, 48), vec![9, 10, 11, 12, 13]);
+        // Wraps inside Top 48 at both ends.
+        assert_eq!(dock_window_indices(0, 48), vec![47, 0, 1, 2, 3]);
+        assert_eq!(dock_window_indices(47, 48), vec![46, 47, 0, 1, 2]);
+        assert_eq!(dock_window_indices(1, 48), vec![0, 1, 2, 3, 4]);
+        // Short / empty pools.
+        assert_eq!(dock_window_indices(0, 3), vec![0, 1, 2]);
+        assert!(dock_window_indices(0, 0).is_empty());
+    }
+
+    #[test]
     fn full_rank_wheel_loops() {
         // Full ranking (~393), not Top 48: #48 -> #49, tail wraps.
         assert_eq!(full_rank_loop_idx(47, 1, 393), 48);
@@ -886,6 +935,19 @@ mod tests {
         assert_eq!(full_rank_loop_idx(5, 1, 393), 6);
         assert_eq!(full_rank_loop_idx(2, 1, 3), 0);
         assert_eq!(full_rank_loop_idx(0, 1, 0), 0);
+    }
+
+    #[test]
+    fn rightmost_monitor_and_dock_corner() {
+        let areas = [
+            (0.0, 0.0, 1920.0, 1040.0),
+            (1920.0, 0.0, 3840.0, 1040.0),
+            (-1280.0, 0.0, 0.0, 984.0),
+        ];
+        assert_eq!(rightmost_work_area(&areas), Some((1920.0, 0.0, 3840.0, 1040.0)));
+        assert_eq!(rightmost_work_area(&[]), None);
+        // Dock top-right of the rightmost screen, 12pt margin.
+        assert_eq!(dock_top_right_pos((1920.0, 0.0, 3840.0, 1040.0), 380.0, 268.0), (3448.0, 12.0));
     }
 
     #[test]
