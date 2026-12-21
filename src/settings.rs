@@ -77,6 +77,31 @@ impl AccentColor {
             _ => AccentColor::Teal,
         }
     }
+    /// Preset hue degrees (2.9.29): the custom colour slider
+    /// starts from the old preset's hue when migrating.
+    pub fn hue(self) -> i64 {
+        match self {
+            AccentColor::Teal => 172,
+            AccentColor::Blue => 217,
+            AccentColor::Purple => 271,
+            AccentColor::Orange => 25,
+            AccentColor::Pink => 330,
+            AccentColor::Cyan => 189,
+            AccentColor::Gold => 45,
+        }
+    }
+    /// Nearest preset to a custom hue (for older builds that
+    /// only read the accent key).
+    pub fn nearest_hue(hue: i64) -> AccentColor {
+        let h = hue.rem_euclid(360);
+        AccentColor::ALL
+            .into_iter()
+            .min_by_key(|a| {
+                let d = (a.hue() - h).abs();
+                d.min(360 - d)
+            })
+            .unwrap_or(AccentColor::Teal)
+    }
     /// (dark-theme, light-theme) RGB. Teal is the pre-2.5 accent.
     pub fn rgb(self) -> ((u8, u8, u8), (u8, u8, u8)) {
         match self {
@@ -261,6 +286,61 @@ pub fn migrate_retention(stored: Option<i64>, already_migrated: bool) -> i64 {
     }
 }
 
+/// Clock text size range (2.9.27): slider, points.
+pub const CLOCK_SIZE_MIN: f32 = 10.0;
+pub const CLOCK_SIZE_MAX: f32 = 22.0;
+pub fn clamp_clock_size(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(CLOCK_SIZE_MIN, CLOCK_SIZE_MAX) } else { 12.0 }
+}
+
+/// Custom text size (2.9.29): percent slider used when the
+/// Auto toggle is off; Auto on = slider greyed, scale follows
+/// the window width (FontSize::auto_scale).
+pub const FONT_PCT_MIN: i64 = 80;
+pub const FONT_PCT_MAX: i64 = 140;
+pub fn clamp_font_pct(v: i64) -> i64 {
+    v.clamp(FONT_PCT_MIN, FONT_PCT_MAX)
+}
+
+/// Custom accent colour (2.9.29): hue slider 0..=359 replaces
+/// the fixed colour dots; saturation/lightness are fixed per
+/// theme so any hue stays readable on the app background.
+pub fn clamp_hue(v: i64) -> i64 {
+    v.rem_euclid(360)
+}
+pub fn hsl_to_rgb(hue: i64, sat: f32, light: f32) -> (u8, u8, u8) {
+    let h = clamp_hue(hue) as f32 / 60.0;
+    let c = (1.0 - (2.0 * light - 1.0).abs()) * sat;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let m = light - c / 2.0;
+    let (r, g, b) = if h < 1.0 {
+        (c, x, 0.0)
+    } else if h < 2.0 {
+        (x, c, 0.0)
+    } else if h < 3.0 {
+        (0.0, c, x)
+    } else if h < 4.0 {
+        (0.0, x, c)
+    } else if h < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    (
+        ((r + m) * 255.0).round() as u8,
+        ((g + m) * 255.0).round() as u8,
+        ((b + m) * 255.0).round() as u8,
+    )
+}
+/// Accent RGB for a hue on dark / light theme.
+pub fn accent_rgb_for_hue(hue: i64, dark: bool) -> (u8, u8, u8) {
+    if dark {
+        hsl_to_rgb(hue, 0.65, 0.55)
+    } else {
+        hsl_to_rgb(hue, 0.75, 0.38)
+    }
+}
+
 /// Hold-to-confirm duration (2.9.17): the settings page
 /// top-right button must be held this long to apply the draft;
 /// a plain click does nothing.
@@ -291,10 +371,20 @@ pub struct Settings {
     pub always_on_top: bool,
     pub start_maximized: bool,
     pub font_size: FontSize,
+    /// Text size Auto toggle (2.9.29): on = scale follows the
+    /// window width and the custom slider is greyed out;
+    /// off = font_custom_pct slider rules. font_size is kept
+    /// in sync (Auto / nearest tier) for older builds.
+    pub font_auto: bool,
+    /// Custom text size percent (2.9.29), 80..=140.
+    pub font_custom_pct: i64,
     pub ticker_enabled: bool,
     pub ticker_speed: u64, // px per second
     pub grid_mode: GridMode,
     pub accent: AccentColor,
+    /// Custom accent hue 0..=359 (2.9.29 slider); accent is
+    /// kept as nearest preset for older builds.
+    pub accent_hue: i64,
     /// List sort order (picker / List mode / watchlist), 2.7.
     pub sort_mode: SortMode,
     /// Watchlist coin ids in manual order (2.7), DB-persisted.
@@ -304,6 +394,14 @@ pub struct Settings {
     pub sidebar_order: Vec<SidebarItem>,
     /// Bottom shortcut hint bar (2.9.2), per-mode keys.
     pub show_shortcut_hints: bool,
+    /// Bottom-right clock (2.9.26), shown in both Mini and
+    /// Max mode; settings page toggle.
+    pub show_clock: bool,
+    /// Clock text size in points (2.9.27), slider 10..=22.
+    pub clock_size: f32,
+    /// Clock timezone (2.9.27): None = system local time,
+    /// Some(minutes east of UTC) = fixed offset (no DST).
+    pub clock_tz_min: Option<i32>,
     /// Wall auto-scroll over time (2.9.13): None = default by
     /// grid (1/4/8 on, 24 off); Some = user's manual toggle.
     pub wall_auto_scroll: Option<bool>,
@@ -325,14 +423,20 @@ impl Default for Settings {
             always_on_top: false,
             start_maximized: false,
             font_size: FontSize::Auto,
+            font_auto: true,
+            font_custom_pct: 100,
             ticker_enabled: true,
             ticker_speed: 60,
             grid_mode: GridMode::Wall24,
             accent: AccentColor::Teal,
+            accent_hue: 172,
             sort_mode: SortMode::Volume,
             watchlist: Vec::new(),
             sidebar_order: SidebarItem::DEFAULT_ORDER.to_vec(),
             show_shortcut_hints: true,
+            show_clock: true,
+            clock_size: 12.0,
+            clock_tz_min: None,
             wall_auto_scroll: None,
         }
     }
@@ -345,6 +449,26 @@ impl Settings {
         self.wall_auto_scroll.unwrap_or(grid != GridMode::Wall24)
     }
 
+    /// Effective text scale (2.9.29): Auto toggle on follows
+    /// the window width; off uses the custom percent slider.
+    pub fn font_scale_for_width(&self, width_px: f32) -> f32 {
+        if self.font_auto {
+            FontSize::auto_scale(width_px)
+        } else {
+            clamp_font_pct(self.font_custom_pct) as f32 / 100.0
+        }
+    }
+
+    /// Keep the legacy tier field in sync with the toggle +
+    /// slider so older builds reading font_size stay sane.
+    pub fn sync_font_tier(&mut self) {
+        self.font_size = if self.font_auto {
+            FontSize::Auto
+        } else {
+            FontSize::from_legacy_scale(clamp_font_pct(self.font_custom_pct) as f32 / 100.0)
+        };
+    }
+
     /// Settings-page draft (2.9.17): edits on the page are
     /// staged in a draft and only applied on Hold to confirm.
     /// True when the draft differs from `self` in any field the
@@ -354,9 +478,15 @@ impl Settings {
         self.lang != draft.lang
             || self.theme != draft.theme
             || self.accent != draft.accent
+            || self.accent_hue != draft.accent_hue
             || self.font_size != draft.font_size
+            || self.font_auto != draft.font_auto
+            || self.font_custom_pct != draft.font_custom_pct
             || self.ticker_enabled != draft.ticker_enabled
             || self.show_shortcut_hints != draft.show_shortcut_hints
+            || self.show_clock != draft.show_clock
+            || self.clock_size != draft.clock_size
+            || self.clock_tz_min != draft.clock_tz_min
             || self.ticker_speed != draft.ticker_speed
             || self.default_scope != draft.default_scope
             || self.default_tf != draft.default_tf
@@ -375,9 +505,15 @@ impl Settings {
         self.lang = draft.lang;
         self.theme = draft.theme;
         self.accent = draft.accent;
+        self.accent_hue = draft.accent_hue;
         self.font_size = draft.font_size;
+        self.font_auto = draft.font_auto;
+        self.font_custom_pct = draft.font_custom_pct;
         self.ticker_enabled = draft.ticker_enabled;
         self.show_shortcut_hints = draft.show_shortcut_hints;
+        self.show_clock = draft.show_clock;
+        self.clock_size = draft.clock_size;
+        self.clock_tz_min = draft.clock_tz_min;
         self.ticker_speed = draft.ticker_speed;
         self.default_scope = draft.default_scope;
         self.default_tf = draft.default_tf.clone();
@@ -387,6 +523,29 @@ impl Settings {
         self.retention_days = draft.retention_days;
         self.always_on_top = draft.always_on_top;
         self.start_maximized = draft.start_maximized;
+    }
+
+    /// Live preview (2.9.27): copy only the fields visible on
+    /// the settings page itself (language / theme / accent /
+    /// font / ticker / hints / clock) from the draft so edits
+    /// show immediately. Data defaults (scope / TF / points /
+    /// refresh / retention / system toggles) stay staged until
+    /// Hold to confirm; leaving unconfirmed reverts the
+    /// preview from the confirmed backup via this same copy.
+    pub fn apply_preview_fields(&mut self, draft: &Settings) {
+        self.lang = draft.lang;
+        self.theme = draft.theme;
+        self.accent = draft.accent;
+        self.accent_hue = draft.accent_hue;
+        self.font_size = draft.font_size;
+        self.font_auto = draft.font_auto;
+        self.font_custom_pct = draft.font_custom_pct;
+        self.ticker_enabled = draft.ticker_enabled;
+        self.ticker_speed = draft.ticker_speed;
+        self.show_shortcut_hints = draft.show_shortcut_hints;
+        self.show_clock = draft.show_clock;
+        self.clock_size = draft.clock_size;
+        self.clock_tz_min = draft.clock_tz_min;
     }
 
     pub fn load(db: &Db) -> Settings {
@@ -450,6 +609,18 @@ impl Settings {
             // pre-2.3.0 free slider value -> nearest tier
             s.font_size = FontSize::from_legacy_scale(v.parse::<f32>().unwrap_or(1.0));
         }
+        // 2.9.29 Auto toggle + custom percent slider; older DBs
+        // derive both from the tier (Auto -> toggle on, fixed
+        // tier -> toggle off at that tier's percent).
+        s.font_auto = s.font_size == FontSize::Auto;
+        s.font_custom_pct = (s.font_size.fixed_scale() * 100.0).round() as i64;
+        if let Some(v) = get("font_auto") {
+            s.font_auto = v == "1";
+        }
+        if let Some(v) = get("font_custom_pct") {
+            s.font_custom_pct = clamp_font_pct(v.parse::<i64>().unwrap_or(100));
+        }
+        s.sync_font_tier();
         if let Some(v) = get("ticker_enabled") {
             s.ticker_enabled = v != "0";
         }
@@ -461,6 +632,11 @@ impl Settings {
         }
         if let Some(v) = get("accent") {
             s.accent = AccentColor::from_key(&v);
+        }
+        s.accent_hue = s.accent.hue();
+        if let Some(v) = get("accent_hue") {
+            s.accent_hue = clamp_hue(v.parse::<i64>().unwrap_or(s.accent_hue));
+            s.accent = AccentColor::nearest_hue(s.accent_hue);
         }
         if let Some(v) = get("sort_mode") {
             s.sort_mode = SortMode::from_key(&v);
@@ -478,6 +654,19 @@ impl Settings {
         s.sidebar_order = SidebarItem::DEFAULT_ORDER.to_vec();
         if let Some(v) = get("show_shortcut_hints") {
             s.show_shortcut_hints = v != "0";
+        }
+        if let Some(v) = get("show_clock") {
+            s.show_clock = v != "0";
+        }
+        if let Some(v) = get("clock_size") {
+            s.clock_size = clamp_clock_size(v.parse::<f32>().unwrap_or(12.0));
+        }
+        if let Some(v) = get("clock_tz_min") {
+            s.clock_tz_min = if v == "local" {
+                None
+            } else {
+                v.parse::<i32>().ok().map(|m| m.clamp(-720, 840))
+            };
         }
         if let Some(v) = get("wall_auto_scroll") {
             s.wall_auto_scroll = Some(v == "1");
@@ -499,14 +688,23 @@ impl Settings {
         db.set_setting("always_on_top", if self.always_on_top { "1" } else { "0" });
         db.set_setting("start_maximized", if self.start_maximized { "1" } else { "0" });
         db.set_setting("font_size", self.font_size.key());
+        db.set_setting("font_auto", if self.font_auto { "1" } else { "0" });
+        db.set_setting("font_custom_pct", &clamp_font_pct(self.font_custom_pct).to_string());
         db.set_setting("ticker_enabled", if self.ticker_enabled { "1" } else { "0" });
         db.set_setting("ticker_speed", &self.ticker_speed.to_string());
         db.set_setting("grid_mode", self.grid_mode.key());
-        db.set_setting("accent", self.accent.key());
+        db.set_setting("accent", AccentColor::nearest_hue(self.accent_hue).key());
+        db.set_setting("accent_hue", &clamp_hue(self.accent_hue).to_string());
         db.set_setting("sort_mode", self.sort_mode.key());
         db.set_setting("sidebar_order", &sidebar_order_key(&self.sidebar_order));
         db.set_setting("watchlist", &self.watchlist.join("\n"));
         db.set_setting("show_shortcut_hints", if self.show_shortcut_hints { "1" } else { "0" });
+        db.set_setting("show_clock", if self.show_clock { "1" } else { "0" });
+        db.set_setting("clock_size", &self.clock_size.to_string());
+        db.set_setting(
+            "clock_tz_min",
+            &self.clock_tz_min.map(|m| m.to_string()).unwrap_or_else(|| "local".into()),
+        );
         if let Some(v) = self.wall_auto_scroll {
             db.set_setting("wall_auto_scroll", if v { "1" } else { "0" });
         }
@@ -541,11 +739,28 @@ mod tests {
         assert!(!applied.page_draft_dirty(&draft));
         draft.theme = ThemeMode::Light;
         draft.ticker_speed = 120;
+        draft.show_clock = false;
+        draft.clock_size = 18.0;
+        draft.clock_tz_min = Some(480);
+        // Live preview copies visual fields only (2.9.27).
+        let mut preview = applied.clone();
+        preview.apply_preview_fields(&draft);
+        assert_eq!(preview.clock_size, 18.0);
+        assert_eq!(preview.clock_tz_min, Some(480));
+        assert!(!preview.show_clock);
+        assert_eq!(preview.points, applied.points); // staged, not previewed
         assert!(applied.page_draft_dirty(&draft));
         let mut next = applied.clone();
         next.apply_page_draft(&draft);
         assert_eq!(next.theme, ThemeMode::Light);
         assert_eq!(next.ticker_speed, 120);
+        assert!(!next.show_clock); // 2.9.26 clock toggle staged
+        assert_eq!(next.clock_size, 18.0);
+        assert_eq!(next.clock_tz_min, Some(480));
+        assert_eq!(clamp_clock_size(4.0), CLOCK_SIZE_MIN);
+        assert_eq!(clamp_clock_size(99.0), CLOCK_SIZE_MAX);
+        assert_eq!(clamp_clock_size(f32::NAN), 12.0);
+        assert!(Settings::default().show_clock); // default on
         assert!(next.watchlist.is_empty());
         assert_eq!(next.grid_mode, GridMode::Wall24);
         assert!(!next.page_draft_dirty(&draft));
@@ -631,6 +846,31 @@ mod tests {
     }
 
     #[test]
+    fn accent_hue_slider_colour() {
+        assert_eq!(Settings::default().accent_hue, 172); // teal
+        assert_eq!(clamp_hue(360), 0);
+        assert_eq!(clamp_hue(-10), 350);
+        // Pure hues at full sat / half light.
+        assert_eq!(hsl_to_rgb(0, 1.0, 0.5), (255, 0, 0));
+        assert_eq!(hsl_to_rgb(120, 1.0, 0.5), (0, 255, 0));
+        assert_eq!(hsl_to_rgb(240, 1.0, 0.5), (0, 0, 255));
+        // Dark accent is lighter than light-theme accent.
+        let d = accent_rgb_for_hue(172, true);
+        let l = accent_rgb_for_hue(172, false);
+        assert!(d.1 > l.1);
+        assert_eq!(AccentColor::nearest_hue(175), AccentColor::Teal);
+        assert_eq!(AccentColor::nearest_hue(355), AccentColor::Pink);
+        // Draft carries hue.
+        let applied = Settings::default();
+        let mut draft = applied.clone();
+        draft.accent_hue = 300;
+        assert!(applied.page_draft_dirty(&draft));
+        let mut preview = applied.clone();
+        preview.apply_preview_fields(&draft);
+        assert_eq!(preview.accent_hue, 300);
+    }
+
+    #[test]
     fn retention_migrates_to_180() {
         assert_eq!(migrate_retention(None, false), 180);
         assert_eq!(migrate_retention(Some(3), false), 180); // old default
@@ -653,6 +893,41 @@ mod tests {
         assert_eq!(FontSize::from_key("auto"), FontSize::Auto);
         assert_eq!(FontSize::from_key("large"), FontSize::Large);
         assert_eq!(FontSize::from_key("junk"), FontSize::Auto);
+    }
+
+    #[test]
+    fn font_auto_toggle_and_custom_pct() {
+        let mut s = Settings::default();
+        assert!(s.font_auto); // default Auto on, slider greyed
+        // Auto on: width rules, custom pct ignored.
+        s.font_custom_pct = 140;
+        assert!((s.font_scale_for_width(1440.0) - 1.0).abs() < 0.001);
+        // Auto off: slider percent rules at any width, clamped.
+        s.font_auto = false;
+        assert!((s.font_scale_for_width(900.0) - 1.40).abs() < 0.001);
+        s.font_custom_pct = 999;
+        assert!((s.font_scale_for_width(1440.0) - 1.40).abs() < 0.001);
+        s.font_custom_pct = 10;
+        assert!((s.font_scale_for_width(1440.0) - 0.80).abs() < 0.001);
+        assert_eq!(clamp_font_pct(80), 80);
+        assert_eq!(clamp_font_pct(140), 140);
+        // Legacy tier stays in sync for older builds.
+        s.font_custom_pct = 115;
+        s.sync_font_tier();
+        assert_eq!(s.font_size, FontSize::Large);
+        s.font_auto = true;
+        s.sync_font_tier();
+        assert_eq!(s.font_size, FontSize::Auto);
+        // Draft dirty / preview / apply carry both fields.
+        let applied = Settings::default();
+        let mut draft = applied.clone();
+        draft.font_auto = false;
+        draft.font_custom_pct = 125;
+        assert!(applied.page_draft_dirty(&draft));
+        let mut preview = applied.clone();
+        preview.apply_preview_fields(&draft);
+        assert!(!preview.font_auto);
+        assert_eq!(preview.font_custom_pct, 125);
     }
 
     #[test]

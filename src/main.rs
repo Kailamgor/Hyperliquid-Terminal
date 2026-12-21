@@ -17,7 +17,7 @@ use hyperliquid_terminal::api;
 use hyperliquid_terminal::update::{self, Release};
 use hyperliquid_terminal::db::{default_db_path, Db};
 use hyperliquid_terminal::model::{
-    clamp_window, cycle_tf, cycle_tf_wrap, mini_aligned_pos, mini_bottom_left_pos, lerp_rect, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
+    clamp_window, cycle_tf, cycle_tf_wrap, mini_aligned_pos, mini_bottom_left_pos, mini_next_idx, MINI_POOL, lerp_rect, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
     MIN_WINDOW_H, MIN_WINDOW_W,
     classify_first_letter, classify_tab, move_sidebar_item, move_wall_cursor, move_watchlist, wall_cell_at,
     resolve_pending_letter, search_markets, secs_to_next_funding, sort_items, tf_millis,
@@ -146,6 +146,35 @@ fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+/// Bottom-right clock (2.9.26): local HH:MM:SS, shown in both
+/// Mini and Max mode when Settings.show_clock is on. The app
+/// already repaints every 250ms, so the seconds tick live.
+fn clock_text(tz_min: Option<i32>) -> String {
+    match tz_min {
+        None => chrono::Local::now().format("%H:%M:%S").to_string(),
+        Some(m) => {
+            let offset = chrono::FixedOffset::east_opt(m * 60)
+                .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap());
+            chrono::Utc::now().with_timezone(&offset).format("%H:%M:%S").to_string()
+        }
+    }
+}
+
+/// Format a candle timestamp in the clock timezone (2.9.27),
+/// so wall-cell time labels and the clock always agree.
+pub fn fmt_ts_tz(ts_ms: i64, tz_min: Option<i32>, fmt: &str) -> String {
+    let dt = chrono::DateTime::from_timestamp_millis(ts_ms);
+    match (dt, tz_min) {
+        (Some(dt), None) => dt.with_timezone(&chrono::Local).format(fmt).to_string(),
+        (Some(dt), Some(m)) => {
+            let offset = chrono::FixedOffset::east_opt(m * 60)
+                .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap());
+            dt.with_timezone(&offset).format(fmt).to_string()
+        }
+        (None, _) => "--:--".to_string(),
+    }
+}
+
 /// Task state snapshot taken when entering mini mode (2.9.4):
 /// Space back to maximised restores the exact task the user
 /// left — view, scope, TF, coin, grid page, cursors — instead
@@ -223,6 +252,17 @@ struct App {
     /// Settings-page draft (2.9.17): staged edits, applied
     /// only on Hold to confirm; leaving the page discards it.
     settings_draft: Option<Settings>,
+    /// Confirmed settings snapshot while the settings page is
+    /// open (2.9.27 live preview): draft visual fields preview
+    /// in `settings` immediately; leaving unconfirmed reverts
+    /// from this backup, Hold to confirm saves + refreshes it.
+    settings_backup: Option<Settings>,
+    /// Page to return to from Settings via hold-Back (2.9.28):
+    /// wherever Settings was entered from; Wall at startup.
+    settings_return_view: View,
+    /// Last theme/accent pushed into egui visuals, so preview
+    /// and revert both re-apply without explicit call sites.
+    applied_visuals: Option<(bool, i64)>,
     applied_font_scale: f32,
     candle_in_flight_set: HashSet<String>,
     screenshot_path: Option<String>,
@@ -343,6 +383,11 @@ struct App {
     hold_toggle_source: u8,
     hold_toggle_fired: bool,
     update_state: UpdateState,
+    /// 2.9.24 header dropdown list: kind (1 market, 2 TF,
+    /// 3 points/candles, 4 grid, 25 sort) + anchor button rect.
+    /// Click opens the list to pick from; hover wheel unchanged.
+    header_menu: Option<u8>,
+    header_menu_anchor: Option<Rect>,
 }
 
 impl App {
@@ -371,10 +416,15 @@ impl App {
         }
         if let Some(v) = env_override("ACCENT") {
             settings.accent = AccentColor::from_key(&v);
+            settings.accent_hue = settings.accent.hue();
         }
         // HLTERMINAL_FONT=auto|small|medium|large, HLTERMINAL_POINTS=60..180
         if let Some(v) = env_override("FONT") {
             settings.font_size = FontSize::from_key(&v);
+            settings.font_auto = settings.font_size == FontSize::Auto;
+            settings.font_custom_pct =
+                (settings.font_size.fixed_scale() * 100.0).round() as i64;
+            settings.sync_font_tier();
         }
         if let Some(v) = env_override("POINTS") {
             if let Ok(n) = v.parse::<usize>() {
@@ -435,8 +485,12 @@ impl App {
                 }
             });
         }
-        theme::apply(&cc.egui_ctx, theme::resolve_dark(settings.theme), settings.accent);
-        cc.egui_ctx.set_pixels_per_point(settings.font_size.fixed_scale());
+        theme::apply(&cc.egui_ctx, theme::resolve_dark(settings.theme), settings.accent_hue);
+        cc.egui_ctx.set_pixels_per_point(if settings.font_auto {
+            1.0
+        } else {
+            settings.font_custom_pct as f32 / 100.0
+        });
         if settings.start_maximized {
             cc.egui_ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
         }
@@ -494,6 +548,9 @@ impl App {
             frame_ms_ema: 0.0,
             saved_at: None,
             settings_draft: None,
+            settings_backup: None,
+            settings_return_view: View::Wall,
+            applied_visuals: None,
             applied_font_scale: 1.0,
             candle_in_flight_set: HashSet::new(),
             screenshot_path: env_override("SCREENSHOT"),
@@ -587,6 +644,15 @@ impl App {
                     html_url: String::new(), exe: None, zip: None,
                 })
             } else { UpdateState::Idle },
+            header_menu: match env_override("MENU").as_deref() {
+                Some("market") => Some(1),
+                Some("tf") => Some(2),
+                Some("points") => Some(3),
+                Some("grid") => Some(4),
+                Some("sort") => Some(25),
+                _ => None,
+            },
+            header_menu_anchor: None,
         }
     }
 
@@ -1426,6 +1492,11 @@ impl App {
             return;
         }
         let next = (self.market_state() as i32 + steps).clamp(0, 3) as usize; // 2.9.17 ends stop
+        self.set_market_state(next);
+    }
+
+    /// Pick a market state directly (dropdown list, 2.9.24).
+    fn set_market_state(&mut self, next: usize) {
         match self.view {
             View::Wall => {
                 if next == 3 {
@@ -1778,9 +1849,19 @@ impl App {
 
     fn switch_view(&mut self, target: View) {
         if self.view != target {
+            // Remember where Settings was entered from so the
+            // hold-Back button returns there (2.9.28).
+            if target == View::Settings {
+                self.settings_return_view = self.view;
+            }
             // Leaving Settings discards unconfirmed draft edits
             // (2.9.17 Hold to confirm).
             if target != View::Settings {
+                // Live preview (2.9.27): unconfirmed edits revert
+                // to the confirmed backup on the way out.
+                if let Some(backup) = self.settings_backup.take() {
+                    self.settings.apply_preview_fields(&backup);
+                }
                 self.settings_draft = None;
             }
             self.view = target;
@@ -1811,6 +1892,7 @@ impl App {
     }
 
     fn close_panels(&mut self) {
+        self.header_menu = None;
         self.picker_open = None;
         self.picker_watch = false;
         self.picker_query.clear();
@@ -2352,7 +2434,7 @@ impl eframe::App for App {
     /// showed through the 2px unpainted gap beside the sidebar as a
     /// black strip in light theme.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        let bg = theme::palette(theme::resolve_dark(self.settings.theme), self.settings.accent).bg;
+        let bg = theme::palette(theme::resolve_dark(self.settings.theme), self.settings.accent_hue).bg;
         [
             bg.r() as f32 / 255.0,
             bg.g() as f32 / 255.0,
@@ -2362,15 +2444,11 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Text size: fixed tiers, or Auto = smooth scale with window
-        // width (physical px, so changing ppp does not feed back).
-        let target_scale = match self.settings.font_size {
-            FontSize::Auto => {
-                let width_px = ctx.screen_rect().width() * ctx.pixels_per_point();
-                FontSize::auto_scale(width_px)
-            }
-            fixed => fixed.fixed_scale(),
-        };
+        // Text size (2.9.29): Auto toggle on = smooth scale
+        // with window width (physical px, so changing ppp
+        // does not feed back); off = custom percent slider.
+        let width_px = ctx.screen_rect().width() * ctx.pixels_per_point();
+        let target_scale = self.settings.font_scale_for_width(width_px);
         if (target_scale - self.applied_font_scale).abs() > 0.002 {
             // ease toward the target so resizing does not jump
             self.applied_font_scale += (target_scale - self.applied_font_scale) * 0.25;
@@ -2484,7 +2562,12 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
-        let pal = theme::palette(theme::resolve_dark(self.settings.theme), self.settings.accent);
+        let dark_now = theme::resolve_dark(self.settings.theme);
+        if self.applied_visuals != Some((dark_now, self.settings.accent_hue)) {
+            self.applied_visuals = Some((dark_now, self.settings.accent_hue));
+            theme::apply(ctx, dark_now, self.settings.accent_hue);
+        }
+        let pal = theme::palette(dark_now, self.settings.accent_hue);
         let texts = i18n::t(self.settings.lang);
         let live = self.is_live();
 
@@ -3191,6 +3274,7 @@ impl eframe::App for App {
         // ---- Mini mode (2.8): always-on-top small window, one
         // coin's price / 24h% / sparkline; M or button restores. ----
         if self.mini {
+            self.ui_title_bar(ctx, &pal, true);
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
@@ -3203,7 +3287,10 @@ impl eframe::App for App {
             return;
         }
 
-        // ---- Ticker tape: very top, full width, above sidebar + toolbar ----
+        // App-style title bar (2.9.29), above the ticker.
+        self.ui_title_bar(ctx, &pal, false);
+
+        // ---- Ticker tape: full width, above sidebar + toolbar ----
         if self.settings.ticker_enabled {
             egui::TopBottomPanel::top("ticker")
                 .exact_height(32.0)
@@ -3468,12 +3555,12 @@ impl eframe::App for App {
                         let font = egui::FontId::proportional(13.0);
                         // 2.9.20: label shows current state, no
                         // "· Space"; hint is Space to toggle.
-                        let full = if self.settings.lang == Lang::Zh {
-                            if self.mini { "▣ 迷你模式".to_string() } else { "▣ 最大模式".to_string() }
-                        } else if self.mini {
-                            "▣ Mini Mode".to_string()
+                        // 2.9.29 rename: Mini -> Dock,
+                        // Max -> Dashboard (both languages).
+                        let full = if self.mini {
+                            "▣ Dock".to_string()
                         } else {
-                            "▣ Max Mode".to_string()
+                            "▣ Dashboard".to_string()
                         };
                         let label = full.clone();
                         painter.text(
@@ -3530,8 +3617,11 @@ impl eframe::App for App {
                                 && self.settings.lang != lang
                             {
                                 self.settings.lang = lang;
-                                if let Some(d) = self.settings_draft.as_mut() { d.lang = lang; }
-                                self.settings.save(&self.db);
+                                if let Some(d) = self.settings_draft.as_mut() {
+                                    d.lang = lang; // preview only (2.9.27)
+                                } else {
+                                    self.settings.save(&self.db);
+                                }
                             }
                         }
                     });
@@ -3557,9 +3647,12 @@ impl eframe::App for App {
                             ) && self.settings.theme != mode
                             {
                                 self.settings.theme = mode;
-                                if let Some(d) = self.settings_draft.as_mut() { d.theme = mode; }
-                                self.settings.save(&self.db);
-                                theme::apply(ctx, theme::resolve_dark(self.settings.theme), self.settings.accent);
+                                if let Some(d) = self.settings_draft.as_mut() {
+                                    d.theme = mode; // preview only (2.9.27)
+                                } else {
+                                    self.settings.save(&self.db);
+                                }
+                                theme::apply(ctx, theme::resolve_dark(self.settings.theme), self.settings.accent_hue);
                             }
                         }
                     });
@@ -3769,14 +3862,40 @@ impl eframe::App for App {
                     if !self.status_msg.is_empty() {
                         // Single line, ellipsised: a long message must
                         // never wrap and overlap the frame-time label
-                        // or spill over the content above.
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&self.status_msg).color(pal.muted).size(11.0),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(&self.status_msg);
+                        // or spill over the content above. Width is
+                        // capped so it never runs under the clock.
+                        let reserve = if self.settings.show_clock { self.settings.clock_size * 7.5 + 12.0 } else { 0.0 };
+                        let cap = (ui.available_width() - reserve).max(40.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(cap, 16.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&self.status_msg)
+                                            .color(pal.muted)
+                                            .size(11.0),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&self.status_msg);
+                            },
+                        );
+                    }
+                    // Bottom-right clock (2.9.26), Max mode: right
+                    // end of the status row.
+                    if self.settings.show_clock {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(clock_text(self.settings.clock_tz_min))
+                                        .color(pal.text)
+                                        .size(self.settings.clock_size)
+                                        .strong(),
+                                );
+                            },
+                        );
                     }
                 });
             });
@@ -3797,11 +3916,13 @@ impl eframe::App for App {
                 }
             });
         self.draw_focus_frame(ctx, &pal, &texts);
+        self.ui_header_menu(ctx, &pal, &texts);
         // Coin picker dropdown (1/2/3 or header market buttons)
         if self.picker_open.is_some() {
             self.ui_picker(ctx, &pal, &texts);
         }
         self.ui_cheatsheet(ctx, &pal, &texts);
+        self.ui_resize_handles(ctx);
         let frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         self.frame_ms_ema = if self.frame_ms_ema == 0.0 {
             frame_ms
@@ -3998,6 +4119,144 @@ impl App {
     /// click opens that market's list, same as the digit keys),
     /// TF group with ‹ ›, points ▲▼ (Wall) or shown-candle count
     /// (K-Line), grid mode (Wall) / pause-resume (K-Line).
+
+    /// Toggle a header dropdown list (2.9.24): click opens a
+    /// list to pick from instead of cycling away with no way
+    /// back; clicking the same button again closes it.
+    fn toggle_header_menu(&mut self, kind: u8, anchor: Rect) {
+        if self.header_menu == Some(kind) {
+            self.header_menu = None;
+        } else {
+            self.header_menu = Some(kind);
+            self.header_menu_anchor = Some(anchor);
+            self.panel_opened_at = Instant::now();
+        }
+    }
+
+    /// Header dropdown list (2.9.24): options under the button,
+    /// current one marked; click picks + closes, click outside
+    /// or Esc closes. Hover wheel on the button is unchanged.
+    fn ui_header_menu(&mut self, ctx: &egui::Context, pal: &theme::Palette, texts: &i18n::T) {
+        let Some(kind) = self.header_menu else { return };
+        let Some(anchor) = self.header_menu_anchor else { return };
+        let zh = self.settings.lang == Lang::Zh;
+        // (label, selected, action id)
+        let mut options: Vec<(String, bool, i32)> = Vec::new();
+        match kind {
+            1 => {
+                let cur = self.market_state();
+                for i in 0..3 {
+                    options.push((format!("{} {}", Scope::ALL[i].hotkey_digit(), Scope::ALL[i].label()), cur == i, i as i32));
+                }
+                options.push((format!("4 {}", texts.watchlist), cur == 3, 3));
+            }
+            2 => {
+                for (i, tf) in TIMEFRAMES.iter().enumerate() {
+                    options.push((tf.to_string(), *tf == self.tf, i as i32));
+                }
+            }
+            3 => {
+                let cur = if self.view == View::Focus { clamp_points(self.chart_view.visible) } else { self.settings.points };
+                for v in [60usize, 90, 120, 180] {
+                    options.push((v.to_string(), cur == v, v as i32));
+                }
+                if ![60usize, 90, 120, 180].contains(&cur) {
+                    options.push((format!("{} ({})", cur, if zh { "自定" } else { "custom" }), true, cur as i32));
+                }
+            }
+            4 => {
+                for (i, g) in [GridMode::Wall24, GridMode::Single1, GridMode::Grid2x2, GridMode::Grid2x4].iter().enumerate() {
+                    options.push((format!("{} {}", if zh { "格數" } else { "Grid" }, g.label()), self.effective_grid() == *g, i as i32));
+                }
+            }
+            25 => {
+                let modes: Vec<SortMode> = SortMode::ALL.iter().copied()
+                    .filter(|m| *m != SortMode::Custom || self.list_watch_tab).collect();
+                for (i, m) in modes.iter().enumerate() {
+                    let arrow = if m.is_ascending() { " \u{25b2}" } else if *m == SortMode::Custom { "" } else { " \u{25bc}" };
+                    let base = match m {
+                        SortMode::Volume | SortMode::VolumeAsc => texts.volume24.to_string(),
+                        SortMode::ChangeDesc | SortMode::ChangeAsc => "24h%".to_string(),
+                        SortMode::Price | SortMode::PriceAsc => texts.price.to_string(),
+                        SortMode::Name | SortMode::NameDesc => texts.coin.to_string(),
+                        SortMode::Funding | SortMode::FundingAsc => texts.funding.to_string(),
+                        SortMode::Custom => texts.sort_custom.to_string(),
+                    };
+                    options.push((format!("{base}{arrow}"), self.settings.sort_mode == *m, i as i32));
+                }
+            }
+            _ => { self.header_menu = None; return; }
+        }
+        let width = anchor.width().max(150.0);
+        let mut picked: Option<i32> = None;
+        let area = egui::Area::new(egui::Id::new("header_menu"))
+            .fixed_pos(egui::pos2(anchor.left(), anchor.bottom() + 4.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(pal.cell_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::same(4))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 8.0);
+                        for (label, selected, id) in &options {
+                            let text = if *selected { format!("\u{2713} {label}") } else { format!("   {label}") };
+                            let resp = ui.add(
+                                egui::Button::new(RichText::new(text).size(13.5)
+                                    .color(if *selected { pal.accent } else { pal.text }))
+                                    .min_size(Vec2::new(width - 8.0, 28.0)),
+                            );
+                            if resp.clicked() {
+                                picked = Some(*id);
+                            }
+                        }
+                    });
+            });
+        if let Some(id) = picked {
+            self.header_menu = None;
+            match kind {
+                1 => self.set_market_state(id as usize),
+                2 => { let tf = TIMEFRAMES[id as usize]; self.set_tf(tf); }
+                3 => {
+                    if self.view == View::Focus {
+                        self.chart_view.visible = clamp_points(id as usize);
+                        self.chart_view.offset = 0;
+                    } else {
+                        self.set_points(id as usize);
+                    }
+                }
+                4 => {
+                    self.settings.grid_mode = [GridMode::Wall24, GridMode::Single1, GridMode::Grid2x2, GridMode::Grid2x4][id as usize];
+                    self.settings.save(&self.db);
+                    self.grid_page = 0;
+                    self.page_started = Instant::now();
+                }
+                25 => {
+                    let modes: Vec<SortMode> = SortMode::ALL.iter().copied()
+                        .filter(|m| *m != SortMode::Custom || self.list_watch_tab).collect();
+                    if let Some(m) = modes.get(id as usize) {
+                        self.set_sort_mode(*m);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        // Click outside closes (opening click ignored briefly).
+        if self.panel_opened_at.elapsed() > Duration::from_millis(250) {
+            let outside = ctx.input(|i| {
+                i.pointer.button_pressed(egui::PointerButton::Primary)
+                    && i.pointer.interact_pos()
+                        .map(|pos| !area.response.rect.contains(pos) && !anchor.contains(pos))
+                        .unwrap_or(false)
+            });
+            if outside {
+                self.header_menu = None;
+            }
+        }
+    }
+
     fn ui_header(&mut self, ui: &mut egui::Ui, pal: &theme::Palette, texts: &i18n::T, live: bool) {
         let current = self
             .markets
@@ -4056,18 +4315,14 @@ impl App {
                             let tf = cycle_tf(&self.tf, -1);
                             self.set_tf(tf);
                         }
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(62.0, 38.0),
-                            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                            |ui| {
-                                ui.label(
-                                    RichText::new(&self.tf)
-                                        .strong()
-                                        .size(16.0)
-                                        .color(pal.accent),
-                                );
-                            },
+                        let tf_resp = ui.add(
+                            egui::Button::new(RichText::new(&self.tf).strong().size(16.0).color(pal.accent))
+                                .min_size(Vec2::new(62.0, 38.0)),
                         );
+                        if self.header_menu == Some(2) { self.header_menu_anchor = Some(tf_resp.rect); }
+                        if tf_resp.clicked() {
+                            self.toggle_header_menu(2, tf_resp.rect);
+                        }
                         if ui
                             .add(egui::Button::new("›").min_size(Vec2::new(btn_w, 38.0)))
                             .clicked()
@@ -4134,12 +4389,14 @@ impl App {
                                 let pts = cycle_points(self.settings.points, 1);
                                 self.set_points(pts);
                             }
-                            ui.label(
-                                RichText::new(format!("{}", self.settings.points))
-                                    .strong()
-                                    .size(15.0)
-                                    .color(pal.text),
+                            let pts_resp = ui.add(
+                                egui::Button::new(RichText::new(format!("{}", self.settings.points)).strong().size(15.0).color(pal.text))
+                                    .min_size(Vec2::new(48.0, 38.0)),
                             );
+                            if self.header_menu == Some(3) { self.header_menu_anchor = Some(pts_resp.rect); }
+                            if pts_resp.clicked() {
+                                self.toggle_header_menu(3, pts_resp.rect);
+                            }
                             if ui
                                 .add(egui::Button::new("▼").min_size(Vec2::new(34.0, 38.0)))
                                 .clicked()
@@ -4147,14 +4404,15 @@ impl App {
                                 let pts = cycle_points(self.settings.points, -1);
                                 self.set_points(pts);
                             }
-                            if self.view == View::Wall
-                                && quiet_button(ui, self.effective_grid().label(),
+                            if self.view == View::Wall {
+                                let g_resp = quiet_button(ui, self.effective_grid().label(),
                                         self.effective_grid() != GridMode::Wall24,
                                         Vec2::new(58.0, 38.0), pal)
-                                    .on_hover_text(format!("{} {} (G)", texts.grid_mode, self.effective_grid().cells()))
-                                    .clicked()
-                            {
-                                self.cycle_grid_mode();
+                                    .on_hover_text(format!("{} {} (G)", texts.grid_mode, self.effective_grid().cells()));
+                                if self.header_menu == Some(4) { self.header_menu_anchor = Some(g_resp.rect); }
+                                if g_resp.clicked() {
+                                    self.toggle_header_menu(4, g_resp.rect);
+                                }
                             }
                             let on = self.settings.wall_auto_scroll_on(self.effective_grid());
                             let resp = quiet_button(ui, if on { "⏸" } else { "▶" }, on,
@@ -4397,15 +4655,16 @@ impl App {
                         .min_size(Vec2::new(128.0, 28.0)),
                 )
                 .on_hover_text(if zh {
-                    "撳／滾輪轉市場（1/2/3/4）"
+                    "撳開列表揀市場／滾輪轉市場（1/2/3/4）"
                 } else {
-                    "Click / wheel: market (1/2/3/4)"
+                    "Click: pick market / wheel: market (1/2/3/4)"
                 });
+            if self.header_menu == Some(1) { self.header_menu_anchor = Some(resp.rect); }
             let steps = self.zone_side_wheel(ui, resp.rect, 11, pal);
             if steps != 0 {
                 self.cycle_market_state(steps);
             } else if resp.clicked() {
-                self.cycle_market_state(1);
+                self.toggle_header_menu(1, resp.rect);
             }
             ui.separator();
             // TF: one button, face = current timeframe.
@@ -4417,16 +4676,16 @@ impl App {
                     .min_size(Vec2::new(92.0, 28.0)),
                 )
                 .on_hover_text(if zh {
-                    "撳／滾輪轉 TF（T）"
+                    "撳開列表揀 TF／滾輪轉 TF（T）"
                 } else {
-                    "Click / wheel: timeframe (T)"
+                    "Click: pick timeframe / wheel: timeframe (T)"
                 });
+            if self.header_menu == Some(2) { self.header_menu_anchor = Some(resp.rect); }
             let steps = self.zone_side_wheel(ui, resp.rect, 2, pal);
             if steps != 0 {
                 self.apply_zone_steps(2, steps);
             } else if resp.clicked() {
-                let tf = cycle_tf(&self.tf, 1);
-                self.set_tf(tf);
+                self.toggle_header_menu(2, resp.rect);
             }
             ui.separator();
             if self.view == View::Focus {
@@ -4442,16 +4701,16 @@ impl App {
                         .min_size(Vec2::new(104.0, 28.0)),
                     )
                     .on_hover_text(if zh {
-                        "撳跳檔／滾輪 ±1 支"
+                        "撳開列表揀蠟燭數／滾輪 ±1 支"
                     } else {
-                        "Click: tier / wheel: +-1 candle"
+                        "Click: pick candles / wheel: +-1 candle"
                     });
+                if self.header_menu == Some(3) { self.header_menu_anchor = Some(resp.rect); }
                 let steps = self.zone_side_wheel(ui, resp.rect, 3, pal);
                 if steps != 0 {
                     self.apply_zone_steps(3, steps);
                 } else if resp.clicked() {
-                    self.chart_view.visible = cycle_points(shown, 1);
-                    self.chart_view.offset = 0;
+                    self.toggle_header_menu(3, resp.rect);
                 }
                 ui.separator();
                 if ui
@@ -4481,16 +4740,16 @@ impl App {
                         .min_size(Vec2::new(104.0, 28.0)),
                     )
                     .on_hover_text(if zh {
-                        "撳跳檔／滾輪上−10下+10"
+                        "撳開列表揀折點／滾輪上−10下+10"
                     } else {
-                        "Click: tier / wheel up-10 down+10"
+                        "Click: pick points / wheel up-10 down+10"
                     });
+                if self.header_menu == Some(3) { self.header_menu_anchor = Some(resp.rect); }
                 let steps = self.zone_side_wheel(ui, resp.rect, 3, pal);
                 if steps != 0 {
                     self.apply_zone_steps(3, steps);
                 } else if resp.clicked() {
-                    let pts = cycle_points(self.settings.points, 1);
-                    self.set_points(pts);
+                    self.toggle_header_menu(3, resp.rect);
                 }
                 if self.view == View::Wall {
                     ui.separator();
@@ -4515,11 +4774,12 @@ impl App {
                                 .min_size(Vec2::new(104.0, 28.0)),
                         )
                         .on_hover_text(format!("{} {} (G)", texts.grid_mode, self.effective_grid().cells()));
+                    if self.header_menu == Some(4) { self.header_menu_anchor = Some(resp.rect); }
                     let steps = self.zone_side_wheel(ui, resp.rect, 4, pal);
                     if steps != 0 {
                         self.apply_zone_steps(4, steps);
                     } else if resp.clicked() {
-                        self.cycle_grid_mode();
+                        self.toggle_header_menu(4, resp.rect);
                     }
                     // Auto-scroll toggle (2.9.13): default on for
                     // grid 1/4/8, off for 24; manual choice saved.
@@ -4810,6 +5070,20 @@ impl App {
                 chart_offset: self.chart_view.offset,
                 points: self.settings.points,
             });
+            // Mini shows HL Top 48 only (2.9.25): a focus coin
+            // outside the pool snaps to #1 on entry. The
+            // snapshot above restores the old focus on exit.
+            {
+                let pool = self.mini_pool();
+                let cur = self.pinned_focus_coin.clone()
+                    .or_else(|| self.markets.get(self.focus_idx).map(|m| m.coin.clone()));
+                if let (Some(first), Some(cur)) = (pool.first(), cur) {
+                    if !pool.iter().any(|c| *c == cur) {
+                        self.pinned_focus_coin = Some(first.clone());
+                        self.apply_pinned_focus();
+                    }
+                }
+            }
             self.mini = true;
             self.mini_cycle_at = Instant::now();
             self.mini_wheel_accum = 0.0;
@@ -4822,16 +5096,16 @@ impl App {
                 (Some(o), Some(t)) => mini_aligned_pos(
                     work,
                     380.0,
-                    240.0,
+                    268.0,
                     (o.min.x + t.min.x, o.min.y + t.min.y),
-                    (10.0, 196.0),
+                    (10.0, 224.0),
                 ),
-                _ => mini_bottom_left_pos(work, 380.0, 240.0),
+                _ => mini_bottom_left_pos(work, 380.0, 268.0),
             };
             self.win_anim = Some(WinAnim {
                 started: Instant::now(),
                 from,
-                to: (mx, my, 380.0, 240.0),
+                to: (mx, my, 380.0, 268.0),
                 to_mini: true,
             });
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
@@ -4840,9 +5114,172 @@ impl App {
         ctx.request_repaint();
     }
 
+
+    /// App-style window chrome (2.9.29): the OS decorations
+    /// are off (ViewportBuilder::with_decorations(false)) and
+    /// the app draws its own title bar in both Dashboard and
+    /// Dock — accent logo, name + mode, drag to move,
+    /// double-click toggles maximize (Dashboard), and
+    /// minimize / maximize-restore (Dock: expand) / close
+    /// buttons in the app palette. Limitations vs native
+    /// chrome: no Win11 snap-layout flyout on the maximize
+    /// button, window corners are square, resize is via the
+    /// app's own edge handles (ui_resize_handles).
+    fn ui_title_bar(&mut self, ctx: &egui::Context, pal: &theme::Palette, dock: bool) {
+        let zh = self.settings.lang == Lang::Zh;
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let height = if dock { 30.0 } else { 38.0 };
+        let mut action = 0u8; // 1 min, 2 max/expand, 3 close
+        egui::TopBottomPanel::top(if dock { "title-dock" } else { "title-dash" })
+            .exact_height(height)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(pal.sidebar_bg).inner_margin(egui::Margin::same(0)))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let painter = ui.painter_at(rect);
+                painter.line_segment(
+                    [egui::Pos2::new(rect.left(), rect.bottom() - 0.5),
+                     egui::Pos2::new(rect.right(), rect.bottom() - 0.5)],
+                    egui::Stroke::new(1.0_f32, pal.border),
+                );
+                let btn_w = 46.0;
+                let drag_rect = egui::Rect::from_min_max(
+                    rect.min,
+                    egui::Pos2::new(rect.right() - btn_w * 3.0, rect.bottom()),
+                );
+                let drag = ui.interact(drag_rect, egui::Id::new("title-drag"), egui::Sense::click_and_drag());
+                if drag.dragged() && !maximized {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+                if drag.double_clicked() && !dock {
+                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                }
+                // Logo + name + mode.
+                let logo = egui::Rect::from_center_size(
+                    egui::Pos2::new(rect.left() + 18.0, rect.center().y),
+                    Vec2::splat(14.0),
+                );
+                painter.rect_filled(logo, 4.0, pal.accent);
+                painter.text(
+                    egui::Pos2::new(rect.left() + 32.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "Hyperliquid Terminal",
+                    egui::FontId::proportional(13.0),
+                    pal.text,
+                );
+                let name_w = 132.0;
+                painter.text(
+                    egui::Pos2::new(rect.left() + 32.0 + name_w, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    if dock { "· Dock" } else { "· Dashboard" },
+                    egui::FontId::proportional(12.0),
+                    pal.muted,
+                );
+                // Window buttons, right-aligned, app palette.
+                let tips: [&str; 3] = if zh {
+                    ["最小化", if dock { "返 Dashboard" } else if maximized { "還原" } else { "最大化" }, "關閉"]
+                } else {
+                    ["Minimize", if dock { "Back to Dashboard" } else if maximized { "Restore" } else { "Maximize" }, "Close"]
+                };
+                for i in 0..3u8 {
+                    let br = egui::Rect::from_min_size(
+                        egui::Pos2::new(rect.right() - btn_w * (3 - i) as f32, rect.top()),
+                        Vec2::new(btn_w, height),
+                    );
+                    let resp = ui
+                        .interact(br, egui::Id::new(("title-btn", i)), egui::Sense::click())
+                        .on_hover_text(tips[i as usize]);
+                    if resp.hovered() {
+                        painter.rect_filled(br, 0.0, if i == 2 { pal.down } else { pal.hover_bg });
+                    }
+                    let c = br.center();
+                    let fg = if i == 2 && resp.hovered() { egui::Color32::WHITE } else { pal.text };
+                    let stroke = egui::Stroke::new(1.4_f32, fg);
+                    match i {
+                        0 => {
+                            painter.line_segment(
+                                [egui::Pos2::new(c.x - 5.0, c.y + 3.0), egui::Pos2::new(c.x + 5.0, c.y + 3.0)],
+                                stroke,
+                            );
+                        }
+                        1 if dock => {
+                            // Expand arrows (Dock -> Dashboard).
+                            painter.line_segment([egui::Pos2::new(c.x - 4.0, c.y + 4.0), egui::Pos2::new(c.x + 4.0, c.y - 4.0)], stroke);
+                            painter.line_segment([egui::Pos2::new(c.x - 1.0, c.y - 4.0), egui::Pos2::new(c.x + 4.0, c.y - 4.0)], stroke);
+                            painter.line_segment([egui::Pos2::new(c.x + 4.0, c.y - 4.0), egui::Pos2::new(c.x + 4.0, c.y + 1.0)], stroke);
+                        }
+                        1 if maximized => {
+                            // Restore: two overlapping squares.
+                            let back = egui::Rect::from_min_size(egui::Pos2::new(c.x - 2.0, c.y - 5.0), Vec2::splat(8.0));
+                            let front = egui::Rect::from_min_size(egui::Pos2::new(c.x - 5.0, c.y - 2.0), Vec2::splat(8.0));
+                            painter.rect_stroke(back, 1.0, stroke, egui::StrokeKind::Inside);
+                            painter.rect_filled(front, 1.0, pal.sidebar_bg);
+                            painter.rect_stroke(front, 1.0, stroke, egui::StrokeKind::Inside);
+                        }
+                        1 => {
+                            let sq = egui::Rect::from_center_size(c, Vec2::splat(10.0));
+                            painter.rect_stroke(sq, 1.0, stroke, egui::StrokeKind::Inside);
+                        }
+                        _ => {
+                            painter.line_segment([egui::Pos2::new(c.x - 5.0, c.y - 5.0), egui::Pos2::new(c.x + 5.0, c.y + 5.0)], stroke);
+                            painter.line_segment([egui::Pos2::new(c.x + 5.0, c.y - 5.0), egui::Pos2::new(c.x - 5.0, c.y + 5.0)], stroke);
+                        }
+                    }
+                    if resp.clicked() {
+                        action = i + 1;
+                    }
+                }
+            });
+        match action {
+            1 => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
+            2 if dock => self.toggle_mini(ctx),
+            2 => ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized)),
+            3 => ctx.send_viewport_cmd(ViewportCommand::Close),
+            _ => {}
+        }
+    }
+
+    /// Edge/corner resize for the undecorated Dashboard
+    /// window (2.9.29): hovering within 6px of an edge shows
+    /// the resize cursor; pressing there hands the drag to
+    /// the OS via BeginResize. Dock is fixed-size, maximized
+    /// does not resize.
+    fn ui_resize_handles(&self, ctx: &egui::Context) {
+        if self.mini || ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            return;
+        }
+        let rect = ctx.screen_rect();
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else { return };
+        let e = 6.0;
+        let (l, r, t, b) = (
+            pos.x - rect.left() <= e,
+            rect.right() - pos.x <= e,
+            pos.y - rect.top() <= e,
+            rect.bottom() - pos.y <= e,
+        );
+        use egui::ResizeDirection as D;
+        let dir = match (l, r, t, b) {
+            (true, _, true, _) => Some((D::NorthWest, egui::CursorIcon::ResizeNorthWest)),
+            (_, true, true, _) => Some((D::NorthEast, egui::CursorIcon::ResizeNorthEast)),
+            (true, _, _, true) => Some((D::SouthWest, egui::CursorIcon::ResizeSouthWest)),
+            (_, true, _, true) => Some((D::SouthEast, egui::CursorIcon::ResizeSouthEast)),
+            (true, _, _, _) => Some((D::West, egui::CursorIcon::ResizeWest)),
+            (_, true, _, _) => Some((D::East, egui::CursorIcon::ResizeEast)),
+            (_, _, true, _) => Some((D::North, egui::CursorIcon::ResizeNorth)),
+            (_, _, _, true) => Some((D::South, egui::CursorIcon::ResizeSouth)),
+            _ => None,
+        };
+        if let Some((dir, cursor)) = dir {
+            ctx.set_cursor_icon(cursor);
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+            }
+        }
+    }
+
     fn ui_mini(&mut self, ui: &mut egui::Ui, pal: &theme::Palette, texts: &i18n::T) {
-        // 2.9.15: 10s auto carousel (watchlist first, else wall
-        // ranking); wheel switches coin manually and resets the
+        // 2.9.25: 10s auto carousel over HL Top 48; wheel
+        // switches coin manually and resets the
         // timer. No prev/next/restore buttons: Space/M restores.
         if self.mini_cycle_at.elapsed() >= Duration::from_secs(10) {
             self.mini_cycle_coin(1, true); // auto carousel wraps
@@ -4899,8 +5336,13 @@ impl App {
                 Vec2::new(ui.available_width().max(40.0), 30.0),
                 egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                 |ui| {
+                    let rank = self.all_markets.iter().find(|t| t.market.coin == coin).map(|t| t.rank);
+                    let title = match rank {
+                        Some(r) if r > 0 => format!("#{} {}", r, coin),
+                        _ => coin.clone(),
+                    };
                     ui.add(
-                        egui::Label::new(RichText::new(&coin).strong().size(18.0).color(pal.text))
+                        egui::Label::new(RichText::new(title).strong().size(18.0).color(pal.text))
                             .truncate(),
                     );
                 },
@@ -4970,15 +5412,26 @@ impl App {
         // Hold hint + bottom-left toggle row (2.9.23), same
         // component as the sidebar row: label left, pill right,
         // hold progress fill. Mouse hold or hold Space leaves.
-        ui.allocate_ui_with_layout(
-            Vec2::new(ui.available_width(), 16.0),
-            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-            |ui| {
-                ui.label(RichText::new(
-                    if self.settings.lang == Lang::Zh { "長按空格切換" } else { "Hold Space to toggle" },
-                ).color(pal.muted).size(11.0));
-            },
-        );
+        {
+            let hint_h = (self.settings.clock_size + 6.0).max(16.0);
+            let (hint_rect, _) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), hint_h), egui::Sense::hover());
+            let painter = ui.painter_at(hint_rect);
+            painter.text(
+                hint_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                if self.settings.lang == Lang::Zh { "長按空格切換" } else { "Hold Space to toggle" },
+                egui::FontId::proportional(11.0), pal.muted);
+            // Bottom-right clock (2.9.26), Mini mode: right end
+            // of the hint row, above the bottom toggle row.
+            if self.settings.show_clock {
+                painter.text(
+                    egui::Pos2::new(hint_rect.right(), hint_rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    clock_text(self.settings.clock_tz_min),
+                    egui::FontId::proportional(self.settings.clock_size), pal.text);
+            }
+        }
         ui.add_space(4.0);
         let (rect, resp) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), 34.0), egui::Sense::click());
@@ -4997,7 +5450,7 @@ impl App {
         painter.text(
             egui::Pos2::new(rect.left() + 10.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
-            if self.settings.lang == Lang::Zh { "▣ 迷你模式" } else { "▣ Mini Mode" },
+            "▣ Dock",
             egui::FontId::proportional(13.0), fg);
         let pill = egui::Rect::from_center_size(
             egui::Pos2::new(rect.right() - 26.0, rect.center().y),
@@ -5030,26 +5483,27 @@ impl App {
         }
     }
 
-    fn mini_cycle_coin(&mut self, dir: i32, wrap: bool) {
-        // Cycle through watchlist first, else the wall ranking.
-        let pool: Vec<String> = if !self.settings.watchlist.is_empty() {
-            self.settings.watchlist.clone()
+    /// Mini pool (2.9.25): HL Top 48 by 24h volume — the
+    /// combined ranking, never the watchlist. Falls back to
+    /// the current ranking before the first full payload.
+    fn mini_pool(&self) -> Vec<String> {
+        if !self.all_markets.is_empty() {
+            self.all_markets.iter().take(MINI_POOL).map(|t| t.market.coin.clone()).collect()
         } else {
-            self.markets.iter().take(WALL_COUNT).map(|m| m.coin.clone()).collect()
-        };
-        if pool.is_empty() {
-            return;
+            self.markets.iter().take(MINI_POOL).map(|m| m.coin.clone()).collect()
         }
+    }
+
+    fn mini_cycle_coin(&mut self, dir: i32, wrap: bool) {
+        let pool = self.mini_pool();
         let cur = self
             .pinned_focus_coin
             .clone()
             .or_else(|| self.markets.get(self.focus_idx).map(|m| m.coin.clone()))
             .unwrap_or_default();
-        let idx = pool.iter().position(|c| *c == cur).unwrap_or(0) as i32;
-        let n = pool.len() as i32;
-        let ni = if wrap { (idx + dir).rem_euclid(n) } else { (idx + dir).clamp(0, n - 1) };
-        let next = pool[ni as usize].clone();
-        self.pinned_focus_coin = Some(next);
+        let idx = pool.iter().position(|c| *c == cur);
+        let Some(ni) = mini_next_idx(idx, pool.len(), dir, wrap) else { return };
+        self.pinned_focus_coin = Some(pool[ni].clone());
         self.apply_pinned_focus();
     }
 
@@ -5137,7 +5591,7 @@ impl App {
             ("1/2/3/4", "牆直接切市場/自選；列表轉清單；單圖開選幣", "Wall switch / List tabs / Single picker"),
             ("打字母", "搜尋；功能鍵連打第二字搜尋", "Search; 2nd letter searches"),
             ("L / P", "多圖牆↔列表 / 暫停", "Wall/List / pause"),
-            ("Space / M", "迷你／完整", "Mini / full"),
+            ("Space / M", "Dock／Dashboard", "Dock / Dashboard"),
             ("Tab / Shift+Tab", "直接切側欄頁面／反向", "Cycle sidebar pages / back"),
             ("長按 Esc", "入設定頁", "Hold: Settings"),
             ("F1–F4", "多圖牆/列表/單圖/設定", "Wall/List/Single/Settings"),
@@ -5555,6 +6009,7 @@ impl App {
                     &self.tf.clone(),
                     self.settings.points,
                     self.settings.show_volume,
+                    self.settings.clock_tz_min,
                     starred,
                     pal,
                     texts,
@@ -5769,18 +6224,16 @@ impl App {
                     .min_size(Vec2::new(150.0, 28.0)),
                 )
                 .on_hover_text(if zh {
-                    "撳／滾輪轉排序"
+                    "撳開列表揀排序／滾輪轉排序"
                 } else {
-                    "Click / wheel: sort"
+                    "Click: pick sort / wheel: sort"
                 });
+            if self.header_menu == Some(25) { self.header_menu_anchor = Some(resp.rect); }
             let steps = self.zone_side_wheel(ui, resp.rect, 25, pal);
-            let rotate = if steps != 0 {
-                steps
-            } else if resp.clicked() {
-                1
-            } else {
-                0
-            };
+            if steps == 0 && resp.clicked() {
+                self.toggle_header_menu(25, resp.rect);
+            }
+            let rotate = steps;
             if rotate != 0 {
                 let modes: Vec<SortMode> = SortMode::ALL
                     .iter()
@@ -6047,20 +6500,28 @@ impl App {
         let old_points = self.settings.points;
         let old_scope = self.settings.default_scope;
         let old_tf = self.settings.default_tf.clone();
-        // Draft staging (2.9.17): page edits land in the draft;
-        // only Hold to confirm applies + saves them.
+        // Draft + live preview (2.9.27): edits preview on the
+        // page immediately (visual fields), Hold to confirm
+        // saves everything, leaving unconfirmed reverts.
         if self.settings_draft.is_none() {
             self.settings_draft = Some(self.settings.clone());
+            self.settings_backup = Some(self.settings.clone());
         }
-        let applied = self.settings.clone();
+        let applied = self.settings_backup.clone().unwrap_or_else(|| self.settings.clone());
         let draft = self.settings_draft.as_mut().unwrap();
-        let (_edited, confirmed, action) =
+        let (edited, confirmed, action) =
             settings_ui::draw(ui, &applied, draft, texts, &db_path, rows, db_size);
-        if confirmed && self.settings.page_draft_dirty(draft) {
+        if edited {
+            let draft_now = self.settings_draft.clone().unwrap();
+            self.settings.apply_preview_fields(&draft_now);
+        }
+        if confirmed && applied.page_draft_dirty(self.settings_draft.as_ref().unwrap()) {
+            let draft = self.settings_draft.clone().unwrap();
+            let draft = &draft;
             self.settings.apply_page_draft(draft);
             self.settings.save(&self.db);
             self.saved_at = Some(Instant::now());
-            theme::apply(ctx, theme::resolve_dark(self.settings.theme), self.settings.accent);
+            theme::apply(ctx, theme::resolve_dark(self.settings.theme), self.settings.accent_hue);
             // font size eases toward its target in update()
             // points change applies immediately: slice from DB / refetch
             if self.settings.points != old_points {
@@ -6077,6 +6538,7 @@ impl App {
                 self.tf = self.settings.default_tf.clone();
                 self.on_scope_or_tf_changed();
             }
+            self.settings_backup = Some(self.settings.clone());
         }
         match action {
             SettingsAction::ClearData => {
@@ -6090,6 +6552,11 @@ impl App {
                 self.last_meta_at = None;
             }
             SettingsAction::ExportCsv => self.export_csv(),
+            SettingsAction::Back => {
+                // switch_view reverts the unconfirmed preview.
+                let target = self.settings_return_view;
+                self.switch_view(target);
+            }
             SettingsAction::None => {}
         }
     }
@@ -6153,6 +6620,7 @@ fn main() -> eframe::Result<()> {
     };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Hyperliquid Terminal")
+        .with_decorations(false)
         .with_inner_size(dev_size.unwrap_or(win_size))
         .with_min_inner_size(min_size);
     if let Some(pos) = win_pos {
@@ -6182,6 +6650,7 @@ fn main() -> eframe::Result<()> {
         // retry once on the OpenGL (glow) renderer.
         let mut viewport2 = egui::ViewportBuilder::default()
             .with_title("Hyperliquid Terminal")
+        .with_decorations(false)
             .with_inner_size(dev_size.unwrap_or(win_size))
             .with_min_inner_size(min_size);
         if let Some(pos) = win_pos {

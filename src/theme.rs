@@ -1,5 +1,5 @@
 use egui::{Color32, Pos2, Rect, Stroke, Vec2, Visuals};
-use hyperliquid_terminal::settings::{AccentColor, ThemeMode};
+use hyperliquid_terminal::settings::{accent_rgb_for_hue, ThemeMode};
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -23,13 +23,10 @@ fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
-pub fn palette(dark: bool, accent: AccentColor) -> Palette {
-    let (dark_rgb, light_rgb) = accent.rgb();
-    let accent_col = if dark {
-        Color32::from_rgb(dark_rgb.0, dark_rgb.1, dark_rgb.2)
-    } else {
-        Color32::from_rgb(light_rgb.0, light_rgb.1, light_rgb.2)
-    };
+/// Palette from the custom accent hue (2.9.29 slider).
+pub fn palette(dark: bool, accent_hue: i64) -> Palette {
+    let rgb = accent_rgb_for_hue(accent_hue, dark);
+    let accent_col = Color32::from_rgb(rgb.0, rgb.1, rgb.2);
     if dark {
         Palette {
             dark: true,
@@ -95,8 +92,8 @@ fn system_is_dark() -> bool {
     true
 }
 
-pub fn apply(ctx: &egui::Context, dark: bool, accent: AccentColor) {
-    let p = palette(dark, accent);
+pub fn apply(ctx: &egui::Context, dark: bool, accent_hue: i64) {
+    let p = palette(dark, accent_hue);
     let mut v = if dark { Visuals::dark() } else { Visuals::light() };
     v.panel_fill = p.bg;
     v.window_fill = p.cell_bg;

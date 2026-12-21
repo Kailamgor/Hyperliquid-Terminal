@@ -13,7 +13,7 @@ use crate::theme;
 use egui::{Color32, Pos2, Rect, RichText, Sense, Ui, Vec2};
 use hyperliquid_terminal::model::{Scope, TIMEFRAMES};
 use hyperliquid_terminal::settings::{
-    AccentColor, FontSize, Lang, Settings, ThemeMode, POINT_CHOICES,
+    Lang, Settings, ThemeMode,
 };
 
 #[derive(PartialEq)]
@@ -21,6 +21,9 @@ pub enum SettingsAction {
     None,
     ClearData,
     ExportCsv,
+    /// Hold-Back completed (2.9.28): leave the settings page
+    /// (unconfirmed preview reverts on the way out).
+    Back,
 }
 
 const SEG_H: f32 = 30.0;
@@ -243,67 +246,6 @@ fn segmented_theme(
     changed
 }
 
-/// Accent colour picker: row of colour dots, active one ringed.
-/// Hover shows the colour name. Returns true if changed.
-fn accent_dots(
-    ui: &mut Ui,
-    pal: &theme::Palette,
-    current: &mut AccentColor,
-    lang: Lang,
-    width: f32,
-) -> bool {
-    let names_zh = ["綠", "藍", "紫", "橙", "粉紅", "青", "金黃"];
-    let names_en = ["Green", "Blue", "Purple", "Orange", "Pink", "Cyan", "Gold"];
-    let names = if lang == Lang::Zh { names_zh } else { names_en };
-    let mut changed = false;
-    let n = AccentColor::ALL.len() as f32;
-    // Clamp to the real available width FIRST, then size slots
-    // from it (2.9.7): sizing from the unclamped column width
-    // pushed the row past the card edge on narrow/DPI-scaled
-    // windows and the rightmost dot + selection ring clipped.
-    let width = width.min(ui.available_width()).max(0.0);
-    // Reserve ring margin both sides so the active ring
-    // (r 13 + 4 + stroke) always fits inside the rect.
-    // Dots share the whole control column equally (2.9.16),
-    // each centred in its slot; ring fits inside the slot.
-    let slot = width / n;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::hover());
-    let painter = ui.painter_at(rect);
-    let start_x = rect.left();
-    for (i, accent) in AccentColor::ALL.iter().enumerate() {
-        let center = Pos2::new(start_x + slot * (i as f32 + 0.5), rect.center().y);
-        let hit = Rect::from_center_size(center, Vec2::new(slot, 36.0));
-        let resp = ui
-            .interact(hit, ui.id().with(("accent", i)), Sense::click())
-            .on_hover_text(names[i]);
-        let (dark_rgb, light_rgb) = accent.rgb();
-        let rgb = if pal.dark { dark_rgb } else { light_rgb };
-        let col = Color32::from_rgb(rgb.0, rgb.1, rgb.2);
-        let active = *current == *accent;
-        let r = if resp.hovered() || active { 13.0 } else { 11.0 };
-        painter.circle_filled(center, r, col);
-        painter.circle_stroke(center, r, egui::Stroke::new(1.0_f32, pal.border));
-        if active {
-            // ring around the active dot
-            painter.circle_stroke(center, r + 4.0, egui::Stroke::new(2.0_f32, pal.text));
-        }
-        if resp.clicked() && !active {
-            *current = *accent;
-            changed = true;
-        }
-    }
-    let steps = wheel_steps(ui, rect, "accent");
-    if steps != 0 {
-        let idx = AccentColor::ALL.iter().position(|a| a == current).unwrap_or(0);
-        let next = (idx as i32 - steps).clamp(0, AccentColor::ALL.len() as i32 - 1) as usize; // 2.9.17 ends stop
-        if AccentColor::ALL[next] != *current {
-            *current = AccentColor::ALL[next];
-            changed = true;
-        }
-    }
-    changed
-}
-
 /// Pill switch for on/off settings, right-aligned in its column.
 /// Returns true if toggled.
 fn switch(ui: &mut Ui, pal: &theme::Palette, salt: &str, on: &mut bool, width: f32) -> bool {
@@ -364,99 +306,293 @@ fn switch_inner(ui: &mut Ui, pal: &theme::Palette, salt: &str, on: &mut bool, wi
     resp.clicked()
 }
 
-/// Preset buttons + custom value (2.9.16): preset segments and
-/// a final custom segment share the whole control width; the
-/// custom segment shows the current value when it is not a
-/// preset. Hovering anywhere on the control and wheeling
-/// adjusts the value by `step` (wheel up = -, down = +),
-/// clamped to min..=max. Clicking a preset sets it exactly.
+/// Value slider (2.9.27): drag the knob, click the track, or
+/// hover + wheel (up = increase, numeric-cell direction).
+/// Geometry is distortion-proof by construction: the control
+/// allocates one exact rect, the track is derived from that
+/// rect only, the knob is a true circle whose radius comes
+/// from a constant (never from layout width/height), and the
+/// knob centre is pixel-snapped — resizing the window, font
+/// scaling or wheeling can move the knob along the track but
+/// can never stretch it into an ellipse or skew the track.
+/// (rustyflie/rustyfiles source could not be located; this
+/// follows the same fixed-geometry approach as the pill
+/// switch knob in this file.)
 #[allow(clippy::too_many_arguments)]
-fn preset_wheel(
+fn value_slider(
     ui: &mut Ui,
     pal: &theme::Palette,
     salt: &str,
     value: &mut i64,
-    presets: &[i64],
     min: i64,
     max: i64,
-    step: i64,
+    drag_step: i64,
+    wheel_step: i64,
     unit: &str,
-    custom_label: &str,
     width: f32,
+    enabled: bool,
 ) -> bool {
-    let mut changed = false;
     let total_w = width.min(ui.available_width()).max(0.0);
-    let n = presets.len() + 1;
-    // Gap between the fixed preset blocks and the custom
-    // block (2.9.17, user-set): custom stands apart visually.
-    const CUSTOM_GAP: f32 = 10.0;
-    let seg_w = ((total_w - CUSTOM_GAP) / n as f32).max(0.0);
-    let (rect, _resp) = ui.allocate_exact_size(Vec2::new(total_w, SEG_H), Sense::hover());
-    let painter = ui.painter_at(rect);
-    // Two tracks: presets together, custom separated by the gap.
-    let preset_track = Rect::from_min_size(
-        rect.min,
-        Vec2::new(seg_w * presets.len() as f32, SEG_H),
+    let value_w = 76.0_f32.min(total_w * 0.3);
+    // Disabled (2.9.29, font Auto on): greyed, no drag, no
+    // wheel cell registered so the page still scrolls over it.
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(total_w, SEG_H),
+        if enabled { Sense::click_and_drag() } else { Sense::hover() },
     );
-    let custom_track = Rect::from_min_size(
-        Pos2::new(rect.left() + seg_w * presets.len() as f32 + CUSTOM_GAP, rect.top()),
-        Vec2::new(seg_w, SEG_H),
+    let knob_r = 9.0_f32;
+    let track = Rect::from_min_max(
+        Pos2::new(rect.left() + knob_r + 2.0, rect.center().y - 3.0),
+        Pos2::new((rect.right() - value_w - knob_r - 6.0).max(rect.left() + knob_r + 2.0), rect.center().y + 3.0),
     );
-    for track in [preset_track, custom_track] {
-        painter.rect_filled(track, 8.0, pal.hover_bg);
-        painter.rect_stroke(track, 8.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
-    }
-    let is_preset = presets.contains(value);
-    for i in 0..n {
-        let x = if i < presets.len() {
-            rect.left() + seg_w * i as f32
-        } else {
-            custom_track.left()
-        };
-        let seg = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(seg_w, SEG_H));
-        let seg_resp = ui.interact(seg, ui.id().with(("preset", salt, i)), Sense::click());
-        let active = if i < presets.len() {
-            *value == presets[i]
-        } else {
-            !is_preset
-        };
-        if active {
-            painter.rect_filled(seg.shrink(2.0), 6.0, pal.accent);
-        } else if seg_resp.hovered() {
-            painter.rect_filled(seg.shrink(2.0), 6.0, pal.active_bg);
-        }
-        let label = if i < presets.len() {
-            format!("{}{}", presets[i], unit)
-        } else {
-            format!("{} {}{}", custom_label, value, unit)
-        };
-        let color = if active {
-            if pal.dark { Color32::from_rgb(6, 24, 22) } else { Color32::WHITE }
-        } else {
-            pal.text
-        };
-        painter.text(
-            seg.center(),
-            egui::Align2::CENTER_CENTER,
-            label,
-            egui::FontId::proportional(if seg_w < 72.0 { 11.5 } else { 13.0 }),
-            color,
-        );
-        if seg_resp.clicked() && i < presets.len() && *value != presets[i] {
-            *value = presets[i];
-            changed = true;
+    let mut changed = false;
+    if enabled && (resp.dragged() || resp.clicked()) && track.width() > 0.0 {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let frac = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
+            let raw = min as f32 + frac * (max - min) as f32;
+            let stepped = (raw / drag_step as f32).round() as i64 * drag_step;
+            let next = stepped.clamp(min, max);
+            if next != *value {
+                *value = next;
+                changed = true;
+            }
         }
     }
-    // Hover + wheel adjusts the custom value (cell style,
-    // same segmented look as every other settings cell).
-    let steps = wheel_steps(ui, rect, salt) as i64;
+    // Hover wheel: numeric direction, up = increase.
+    let steps = if enabled { -(wheel_steps(ui, rect, salt) as i64) } else { 0 };
     if steps != 0 {
-        let next = (*value + steps * step).clamp(min, max);
+        let next = (*value + steps * wheel_step).clamp(min, max);
         if next != *value {
             *value = next;
             changed = true;
         }
     }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(track, 3.0, pal.hover_bg);
+    painter.rect_stroke(track, 3.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    let frac = if max > min {
+        ((*value - min) as f32 / (max - min) as f32).clamp(0.0, 1.0)
+    } else { 0.0 };
+    let ppp = ui.ctx().pixels_per_point().max(0.5);
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let knob_c = Pos2::new(
+        snap(track.left() + frac * track.width()),
+        snap(rect.center().y),
+    );
+    if frac > 0.0 {
+        let fill = Rect::from_min_max(track.min, Pos2::new(knob_c.x, track.bottom()));
+        painter.rect_filled(fill, 3.0, if enabled { pal.accent } else { pal.muted });
+    }
+    painter.circle_filled(knob_c, knob_r, if enabled { Color32::WHITE } else { pal.hover_bg });
+    painter.circle_stroke(
+        knob_c,
+        knob_r,
+        egui::Stroke::new(if enabled && (resp.hovered() || resp.dragged()) { 2.0_f32 } else { 1.0_f32 },
+            if enabled && (resp.hovered() || resp.dragged()) { pal.accent } else if enabled { pal.border } else { pal.muted }),
+    );
+    // Value pill at the right, fixed width so digits never
+    // push the track around.
+    let pill = Rect::from_min_size(
+        Pos2::new(rect.right() - value_w, rect.top()),
+        Vec2::new(value_w, SEG_H),
+    );
+    painter.rect_filled(pill, 8.0, pal.hover_bg);
+    painter.rect_stroke(pill, 8.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    painter.text(
+        pill.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("{}{}", value, unit),
+        egui::FontId::proportional(13.0),
+        if enabled { pal.text } else { pal.muted },
+    );
+    changed
+}
+
+
+/// Hue slider (2.9.29): custom accent colour. Rainbow track
+/// (gradient segments from the same HSL the palette uses),
+/// drag / click / hover-wheel (up = +1 degree... wheel step
+/// 5), knob is a true circle, value pill shows degrees with
+/// a colour swatch. Wraps at 0/360 like a colour wheel.
+fn hue_slider(ui: &mut Ui, pal: &theme::Palette, hue: &mut i64, width: f32) -> bool {
+    use hyperliquid_terminal::settings::{accent_rgb_for_hue, clamp_hue, hsl_to_rgb};
+    let total_w = width.min(ui.available_width()).max(0.0);
+    let value_w = 76.0_f32.min(total_w * 0.3);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, SEG_H), Sense::click_and_drag());
+    let knob_r = 9.0_f32;
+    let track = Rect::from_min_max(
+        Pos2::new(rect.left() + knob_r + 2.0, rect.center().y - 5.0),
+        Pos2::new((rect.right() - value_w - knob_r - 6.0).max(rect.left() + knob_r + 2.0), rect.center().y + 5.0),
+    );
+    let mut changed = false;
+    if (resp.dragged() || resp.clicked()) && track.width() > 0.0 {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let frac = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
+            let next = clamp_hue((frac * 359.0).round() as i64);
+            if next != *hue { *hue = next; changed = true; }
+        }
+    }
+    let steps = -(wheel_steps(ui, rect, "accent_hue") as i64);
+    if steps != 0 {
+        *hue = clamp_hue(*hue + steps * 5);
+        changed = true;
+    }
+    let painter = ui.painter_at(rect);
+    // Rainbow gradient: 72 segments, same S/L family as accent.
+    let segs = 72;
+    for i in 0..segs {
+        let x0 = track.left() + track.width() * i as f32 / segs as f32;
+        let x1 = track.left() + track.width() * (i + 1) as f32 / segs as f32;
+        let rgb = hsl_to_rgb(i * 360 / segs, 0.65, 0.55);
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(x0, track.top()), Pos2::new(x1 + 0.5, track.bottom())),
+            0.0,
+            Color32::from_rgb(rgb.0, rgb.1, rgb.2),
+        );
+    }
+    painter.rect_stroke(track, 5.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    let frac = clamp_hue(*hue) as f32 / 359.0;
+    let ppp = ui.ctx().pixels_per_point().max(0.5);
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let knob_c = Pos2::new(snap(track.left() + frac * track.width()), snap(rect.center().y));
+    let rgb = accent_rgb_for_hue(*hue, pal.dark);
+    let col = Color32::from_rgb(rgb.0, rgb.1, rgb.2);
+    painter.circle_filled(knob_c, knob_r, col);
+    painter.circle_stroke(knob_c, knob_r, egui::Stroke::new(2.0_f32, Color32::WHITE));
+    painter.circle_stroke(knob_c, knob_r + 1.0, egui::Stroke::new(1.0_f32, pal.border));
+    // Value pill: swatch + degrees.
+    let pill = Rect::from_min_size(Pos2::new(rect.right() - value_w, rect.top()), Vec2::new(value_w, SEG_H));
+    painter.rect_filled(pill, 8.0, pal.hover_bg);
+    painter.rect_stroke(pill, 8.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    painter.circle_filled(Pos2::new(pill.left() + 14.0, pill.center().y), 7.0, col);
+    painter.text(
+        Pos2::new(pill.center().x + 8.0, pill.center().y),
+        egui::Align2::CENTER_CENTER,
+        format!("{}°", clamp_hue(*hue)),
+        egui::FontId::proportional(13.0),
+        pal.text,
+    );
+    changed
+}
+
+/// Dropdown select (2.9.29, clock timezone): one full-width
+/// button showing the current value; click opens the option
+/// list under it (radius 8 grey frame, current = check +
+/// accent), click an option to pick and close, click the
+/// button again or outside to close. Hover + wheel moves
+/// the selection clamped at both ends, like segmented.
+fn dropdown(
+    ui: &mut Ui,
+    pal: &theme::Palette,
+    salt: &str,
+    current: &mut i32,
+    options: &[(i32, &str)],
+    width: f32,
+) -> bool {
+    let mut changed = false;
+    let total_w = width.min(ui.available_width()).max(0.0);
+    let open_id = ui.id().with(("dropdown-open", salt));
+    let rect_id = ui.id().with(("dropdown-rect", salt));
+    let mut open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+    // Click outside last frame's button+list closes it.
+    if open {
+        let prev: Option<Rect> = ui.data(|d| d.get_temp(rect_id));
+        let clicked_out = ui.ctx().input(|i| {
+            i.pointer.primary_clicked()
+                && i.pointer
+                    .interact_pos()
+                    .map(|pos| prev.map(|r| !r.contains(pos)).unwrap_or(false))
+                    .unwrap_or(false)
+        });
+        if clicked_out {
+            open = false;
+        }
+    }
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, SEG_H), Sense::click());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 8.0, pal.hover_bg);
+    painter.rect_stroke(rect, 8.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    let cur_label = options
+        .iter()
+        .find(|(v, _)| v == current)
+        .map(|(_, l)| *l)
+        .unwrap_or("");
+    painter.text(
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        cur_label,
+        egui::FontId::proportional(13.0),
+        pal.text,
+    );
+    // Chevron drawn, not a glyph (font coverage): down when
+    // closed, up when open.
+    let cx = rect.right() - 16.0;
+    let cy = rect.center().y;
+    let (y0, y1) = if open { (cy + 3.0, cy - 3.0) } else { (cy - 3.0, cy + 3.0) };
+    let stroke = egui::Stroke::new(1.8_f32, pal.muted);
+    painter.line_segment([Pos2::new(cx - 5.0, y0), Pos2::new(cx, y1)], stroke);
+    painter.line_segment([Pos2::new(cx, y1), Pos2::new(cx + 5.0, y0)], stroke);
+    if resp.clicked() {
+        open = !open;
+    }
+    // Hover wheel on the button (settings direction, clamped).
+    let steps = wheel_steps(ui, rect, salt);
+    if steps != 0 && !options.is_empty() {
+        let idx = options.iter().position(|(v, _)| v == current).unwrap_or(0);
+        let next = (idx as i32 - steps).clamp(0, options.len() as i32 - 1) as usize;
+        if options[next].0 != *current {
+            *current = options[next].0;
+            changed = true;
+        }
+    }
+    let mut union = rect;
+    if open {
+        ui.add_space(4.0);
+        let list_h = SEG_H * options.len() as f32;
+        let (list, _) = ui.allocate_exact_size(Vec2::new(total_w, list_h), Sense::hover());
+        let painter = ui.painter_at(list);
+        painter.rect_filled(list, 8.0, pal.cell_bg);
+        painter.rect_stroke(list, 8.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+        for (i, (value, label)) in options.iter().enumerate() {
+            let row_r = Rect::from_min_size(
+                Pos2::new(list.left(), list.top() + SEG_H * i as f32),
+                Vec2::new(total_w, SEG_H),
+            );
+            let r = ui.interact(row_r, ui.id().with(("dropdown-opt", salt, i)), Sense::click());
+            let active = *current == *value;
+            if r.hovered() {
+                painter.rect_filled(row_r.shrink(2.0), 6.0, pal.active_bg);
+            }
+            if active {
+                painter.text(
+                    Pos2::new(row_r.left() + 12.0, row_r.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "✓",
+                    egui::FontId::proportional(13.0),
+                    pal.accent,
+                );
+            }
+            painter.text(
+                Pos2::new(row_r.left() + 32.0, row_r.center().y),
+                egui::Align2::LEFT_CENTER,
+                *label,
+                egui::FontId::proportional(13.0),
+                if active { pal.accent } else { pal.text },
+            );
+            if r.clicked() {
+                if !active {
+                    *current = *value;
+                    changed = true;
+                }
+                open = false;
+            }
+        }
+        union = rect.union(list);
+    }
+    ui.data_mut(|d| {
+        d.insert_temp(open_id, open);
+        d.insert_temp(rect_id, union);
+    });
     changed
 }
 
@@ -483,31 +619,28 @@ fn group(ui: &mut Ui, pal: &theme::Palette, title: &str, body: impl FnOnce(&mut 
     ui.add_space(14.0);
 }
 
-/// Hold-to-confirm button (2.9.17), fixed top-right of the
-/// settings page. Edits are staged in a draft; only holding
-/// this button for HOLD_CONFIRM_SECS applies them. A plain
-/// click does nothing. Returns true on the frame the hold
-/// completes (fires once per press).
-fn hold_confirm_button(
+/// Hold-to-act button (2.9.17 confirm; 2.9.28 all three
+/// settings actions): only holding for HOLD_CONFIRM_SECS
+/// fires, a plain click does nothing. Progress fill shows
+/// the hold; fires once per press. Disabled = muted, no fire.
+fn hold_action_button(
     ui: &mut Ui,
     pal: &theme::Palette,
-    dirty: bool,
-    lang: Lang,
+    id_str: &str,
+    label: &str,
+    hint: &str,
+    enabled: bool,
+    accent_border: bool,
+    width: f32,
 ) -> bool {
-    let (label, hint) = match (lang, dirty) {
-        (Lang::Zh, true) => ("長按確認", "未確認嘅改動唔生效"),
-        (Lang::Zh, false) => ("已套用", "冇未確認改動"),
-        (Lang::En, true) => ("Hold to confirm", "Unconfirmed changes do not apply"),
-        (Lang::En, false) => ("Applied", "No unconfirmed changes"),
-    };
-    let size = Vec2::new(190.0, 38.0);
+    let size = Vec2::new(width.max(0.0), 38.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     let now = ui.ctx().input(|i| i.time);
-    let id = egui::Id::new("settings-hold-confirm");
+    let id = egui::Id::new(id_str);
     let mut state: (Option<f64>, bool) = ui.data(|d| d.get_temp(id).unwrap_or((None, false)));
     let mut fired = false;
-    if dirty && resp.is_pointer_button_down_on() {
+    if enabled && resp.is_pointer_button_down_on() {
         let start = *state.0.get_or_insert(now);
         if hyperliquid_terminal::settings::hold_progress(start, now) >= 1.0 && !state.1 {
             fired = true;
@@ -534,10 +667,10 @@ fn hold_confirm_button(
     painter.rect_stroke(
         rect,
         8.0,
-        egui::Stroke::new(1.0_f32, if dirty { pal.accent } else { pal.border }),
+        egui::Stroke::new(1.0_f32, if accent_border { pal.accent } else { pal.border }),
         egui::StrokeKind::Inside,
     );
-    let color = if dirty { pal.text } else { pal.muted };
+    let color = if enabled { pal.text } else { pal.muted };
     painter.text(
         Pos2::new(rect.center().x, rect.center().y - 7.0),
         egui::Align2::CENTER_CENTER,
@@ -570,7 +703,7 @@ pub fn draw(
 ) -> (bool, bool, SettingsAction) {
     let mut changed = false;
     let mut action = SettingsAction::None;
-    let pal = theme::palette(theme::resolve_dark(applied.theme), applied.accent);
+    let pal = theme::palette(theme::resolve_dark(s.theme), s.accent_hue); // draft = live preview (2.9.27)
     // Cell rects from last frame decide whether the page may
     // scroll (2.9.17): pointer over a settings cell = wheel
     // adjusts that cell only, whole menu does not scroll.
@@ -582,28 +715,49 @@ pub fn draw(
     let over_cell = pointer
         .map(|pos| prev_cells.iter().any(|r| r.contains(pos)))
         .unwrap_or(false);
-    // Fixed header (not scrolled): title left, Hold to confirm
-    // top-right, always reachable.
+    // Fixed title (not scrolled); Back / Restore / Confirm
+    // sit in a fixed row at the BOTTOM (2.9.29, moved from
+    // under the title), all hold-to-act, always reachable
+    // while the cards above scroll.
     let dirty = applied.page_draft_dirty(s);
     let mut confirmed = false;
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.heading(texts.settings);
-            ui.label(
-                RichText::new(format!(
-                    "Hyperliquid Terminal v{}",
-                    env!("CARGO_PKG_VERSION")
-                ))
-                .small()
-                .weak(),
-            );
-        });
-        let spacer = (ui.available_width() - 190.0 - 28.0).max(0.0);
-        ui.add_space(spacer);
-        confirmed = hold_confirm_button(ui, &pal, dirty, applied.lang);
-    });
-    ui.add_space(10.0);
+    ui.heading(texts.settings);
+    ui.label(
+        RichText::new(format!(
+            "Hyperliquid Terminal v{}",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .small()
+        .weak(),
+    );
+    ui.add_space(8.0);
+    let (back, restore, confirm) = match (s.lang, dirty) {
+        (Lang::Zh, true) => (
+            ("返回", "長按返回，未確認會還原"),
+            ("復原", "長按復原未確認改動"),
+            ("長按確認保存", "預覽中，離開唔保存會還原"),
+        ),
+        (Lang::Zh, false) => (
+            ("返回", "長按返回"),
+            ("復原", "冇未確認改動"),
+            ("已套用", "冇未確認改動"),
+        ),
+        (Lang::En, true) => (
+            ("Back", "Hold to go back; edits revert"),
+            ("Restore", "Hold to restore edits"),
+            ("Hold to confirm", "Previewing; leaving reverts"),
+        ),
+        (Lang::En, false) => (
+            ("Back", "Hold to go back"),
+            ("Restore", "No unconfirmed changes"),
+            ("Applied", "No unconfirmed changes"),
+        ),
+    };
+    // Reserve the fixed bottom action row (38 + gaps) so the
+    // cards scroll above it and never slide underneath.
+    let scroll_h = (ui.available_height() - 56.0).max(120.0);
     egui::ScrollArea::vertical()
+        .max_height(scroll_h)
         .auto_shrink([false, false])
         .enable_scrolling(!over_cell)
         .show(ui, |ui| {
@@ -638,24 +792,32 @@ pub fn draw(
                 }
             });
             row(ui, texts.accent, texts.desc_accent, |ui, w| {
-                if accent_dots(ui, &pal, &mut s.accent, applied.lang, w) {
+                // 2.9.29: hue slider custom colour, live preview.
+                if hue_slider(ui, &pal, &mut s.accent_hue, w) {
+                    s.accent = hyperliquid_terminal::settings::AccentColor::nearest_hue(s.accent_hue);
                     changed = true;
                 }
             });
             row(ui, texts.font_size, texts.desc_font, |ui, w| {
-                if segmented(
-                    ui,
-                    &pal,
-                    "font",
-                    &mut s.font_size,
-                    &[
-                        (FontSize::Auto, texts.font_auto),
-                        (FontSize::Small, texts.font_small),
-                        (FontSize::Medium, texts.font_medium),
-                        (FontSize::Large, texts.font_large),
-                    ],
-                    w,
-                ) {
+                // 2.9.29: Auto toggle + custom percent slider.
+                // Auto on = slider greyed and inert; off = the
+                // slider sets the size (80-140%).
+                let mut font_changed = false;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.label(RichText::new(texts.font_auto).size(13.0));
+                    if switch(ui, &pal, "font_auto", &mut s.font_auto, (w - 64.0).max(52.0)) {
+                        font_changed = true;
+                    }
+                });
+                ui.add_space(6.0);
+                let mut pct = s.font_custom_pct;
+                if value_slider(ui, &pal, "font_pct", &mut pct, 80, 140, 5, 5, "%", w, !s.font_auto) {
+                    s.font_custom_pct = pct;
+                    font_changed = true;
+                }
+                if font_changed {
+                    s.sync_font_tier();
                     changed = true;
                 }
             });
@@ -669,11 +831,36 @@ pub fn draw(
                     changed = true;
                 }
             });
+            row(ui, texts.clock, texts.desc_clock, |ui, w| {
+                if switch(ui, &pal, "show_clock", &mut s.show_clock, w) {
+                    changed = true;
+                }
+            });
+            row(ui, texts.clock_size, texts.desc_clock_size, |ui, w| {
+                let mut size = s.clock_size.round() as i64;
+                if value_slider(ui, &pal, "clock_size", &mut size, 10, 22, 1, 1, " pt", w, true) {
+                    s.clock_size = size as f32;
+                    changed = true;
+                }
+            });
+            row(ui, texts.clock_tz, texts.desc_clock_tz, |ui, w| {
+                // -9999 sentinel = system local time.
+                let mut tz = s.clock_tz_min.unwrap_or(-9999);
+                let opts: Vec<(i32, &str)> = if s.lang == Lang::Zh {
+                    vec![(-9999, "本地時間"), (480, "香港 UTC+8"), (540, "東京 UTC+9"), (0, "UTC"), (-300, "紐約 UTC-5")]
+                } else {
+                    vec![(-9999, "Local time"), (480, "Hong Kong UTC+8"), (540, "Tokyo UTC+9"), (0, "UTC"), (-300, "New York UTC-5")]
+                };
+                // 2.9.29: dropdown select, not segmented.
+                if dropdown(ui, &pal, "clock_tz", &mut tz, &opts, w) {
+                    s.clock_tz_min = if tz == -9999 { None } else { Some(tz) };
+                    changed = true;
+                }
+            });
             row(ui, texts.ticker_speed, texts.desc_ticker_speed, |ui, w| {
+                // 2.9.29: slider-only custom speed (presets gone).
                 let mut speed = s.ticker_speed as i64;
-                let custom = if applied.lang == Lang::Zh { "自定" } else { "Custom" };
-                if preset_wheel(ui, &pal, "ticker_speed", &mut speed,
-                        &[30, 60, 90, 120, 180], 10, 240, 10, " px/s", custom, w) {
+                if value_slider(ui, &pal, "ticker_speed", &mut speed, 10, 240, 5, 10, " px/s", w, true) {
                     s.ticker_speed = speed as u64;
                     changed = true;
                 }
@@ -683,31 +870,28 @@ pub fn draw(
         // ---- Chart ----
         group(ui, &pal, texts.group_chart, |ui| {
             row(ui, texts.default_scope, texts.desc_scope, |ui, w| {
-                let opts: Vec<(Scope, &str)> =
-                    Scope::ALL.iter().map(|sc| (*sc, sc.label())).collect();
-                if segmented(ui, &pal, "scope", &mut s.default_scope, &opts, w) {
+                let opts: Vec<(i32, &str)> = vec![(0, "1 HL"), (1, "2 Crypto"), (2, "3 xyz")];
+                let mut idx = Scope::ALL.iter().position(|sc| *sc == s.default_scope).unwrap_or(0) as i32;
+                if dropdown(ui, &pal, "scope", &mut idx, &opts, w) {
+                    s.default_scope = Scope::ALL[idx.clamp(0, 2) as usize];
                     changed = true;
                 }
             });
             row(ui, texts.default_tf, texts.desc_tf, |ui, w| {
-                // TF segmented needs owned labels; TIMEFRAMES are &'static
-                let opts: Vec<(usize, &str)> =
-                    TIMEFRAMES.iter().enumerate().map(|(i, tf)| (i, *tf)).collect();
-                let mut idx = TIMEFRAMES.iter().position(|tf| *tf == s.default_tf).unwrap_or(3);
-                if segmented(ui, &pal, "tf", &mut idx, &opts, w) {
-                    s.default_tf = TIMEFRAMES[idx].to_string();
+                let opts: Vec<(i32, &str)> =
+                    TIMEFRAMES.iter().enumerate().map(|(i, tf)| (i as i32, *tf)).collect();
+                let mut idx = TIMEFRAMES.iter().position(|tf| *tf == s.default_tf).unwrap_or(3) as i32;
+                if dropdown(ui, &pal, "tf", &mut idx, &opts, w) {
+                    s.default_tf = TIMEFRAMES[idx.clamp(0, TIMEFRAMES.len() as i32 - 1) as usize].to_string();
                     changed = true;
                 }
             });
             // 2.9.13: wall columns preset removed — always auto by window width.
             row(ui, texts.points, texts.desc_points, |ui, w| {
-                let opts: Vec<(usize, &str)> =
-                    POINT_CHOICES.iter().map(|p| (*p, ["60", "90", "180"][match p {
-                        60 => 0,
-                        90 => 1,
-                        _ => 2,
-                    }])).collect();
-                if segmented(ui, &pal, "points", &mut s.points, &opts, w) {
+                // Slider only 60-180 (2.9.29 unification).
+                let mut pts = s.points as i64;
+                if value_slider(ui, &pal, "points-slider", &mut pts, 60, 180, 1, 10, "", w, true) {
+                    s.points = pts as usize;
                     changed = true;
                 }
             });
@@ -723,33 +907,26 @@ pub fn draw(
         // ---- Data ----
         group(ui, &pal, texts.group_data, |ui| {
             row(ui, texts.refresh_secs, texts.desc_refresh, |ui, w| {
+                // Slider only (2.9.29 unification).
                 let mut secs = s.refresh_secs as i64;
-                let custom = if applied.lang == Lang::Zh { "自定" } else { "Custom" };
-                if preset_wheel(ui, &pal, "refresh_secs", &mut secs,
-                        &[5, 10, 20, 30, 60], 5, 300, 5, texts.seconds_unit, custom, w) {
+                if value_slider(ui, &pal, "refresh_secs", &mut secs, 5, 300, 5, 5, texts.seconds_unit, w, true) {
                     s.refresh_secs = secs as u64;
                     changed = true;
                 }
             });
             row(ui, texts.retention_days, texts.desc_retention, |ui, w| {
-                let (l30, l90, l180, linf) = if applied.lang == Lang::Zh {
+                let (l30, l90, l180, linf) = if s.lang == Lang::Zh {
                     ("30 日", "90 日", "180 日", "無限")
                 } else {
-                    ("30d", "90d", "180d", "Unlimited")
+                    ("30 days", "90 days", "180 days", "Unlimited")
                 };
-                let opts: Vec<(i64, &str)> =
-                    vec![(30, l30), (90, l90), (180, l180), (0, linf)];
-                // snap a legacy/custom value to the nearest choice for display
+                let opts: Vec<(i32, &str)> = vec![(30, l30), (90, l90), (180, l180), (0, linf)];
                 if ![30, 90, 180, 0].contains(&s.retention_days) {
-                    s.retention_days = if s.retention_days < 60 {
-                        30
-                    } else if s.retention_days < 135 {
-                        90
-                    } else {
-                        180
-                    };
+                    s.retention_days = if s.retention_days < 60 { 30 } else if s.retention_days < 135 { 90 } else { 180 };
                 }
-                if segmented(ui, &pal, "retention", &mut s.retention_days, &opts, w) {
+                let mut days = s.retention_days as i32;
+                if dropdown(ui, &pal, "retention", &mut days, &opts, w) {
+                    s.retention_days = days as i64;
                     changed = true;
                 }
             });
@@ -782,45 +959,12 @@ pub fn draw(
             ui.label(format!("{}: {}", texts.db_size, size_fmt));
             ui.add_space(10.0);
             row(ui, texts.clear_data, texts.desc_clear, |ui, w| {
-                // two-step confirmation for the destructive action
-                let confirm_id = egui::Id::new("hlwall-clear-confirm");
-                let confirming = ui.data(|d| d.get_temp::<bool>(confirm_id).unwrap_or(false));
-                if confirming {
-                    // right-aligned: label, danger, cancel
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(texts.confirm_clear)
-                                .color(ui.visuals().error_fg_color),
-                        );
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let half = ((w - 8.0) / 2.0).max(0.0);
-                            let danger = egui::Button::new(
-                                RichText::new(texts.clear_data).color(Color32::WHITE),
-                            )
-                            .fill(pal.down);
-                            if ui.add_sized([half, SEG_H], danger).clicked() {
-                                action = SettingsAction::ClearData;
-                                ui.data_mut(|d| d.insert_temp(confirm_id, false));
-                            }
-                            if ui
-                                .add_sized([half, SEG_H], egui::Button::new(texts.cancel))
-                                .clicked()
-                            {
-                                ui.data_mut(|d| d.insert_temp(confirm_id, false));
-                            }
-                        });
-                    });
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        let danger = egui::Button::new(
-                            RichText::new(texts.clear_data).color(pal.down),
-                        );
-                        if ui.add_sized([w, SEG_H], danger).clicked() {
-                            ui.data_mut(|d| d.insert_temp(confirm_id, true));
-                        }
-                    });
+                // Hold to confirm (2.9.29): destructive action
+                // uses the same hold language as Back/Restore/
+                // Confirm; a plain click does nothing.
+                let hint = if s.lang == Lang::Zh { "長按清除，唔可以復原" } else { "Hold to clear; cannot undo" };
+                if hold_action_button(ui, &pal, "settings-hold-clear", texts.clear_data, hint, true, false, w) {
+                    action = SettingsAction::ClearData;
                 }
             });
             row(ui, texts.export_csv, texts.desc_export, |ui, w| {
@@ -852,6 +996,27 @@ pub fn draw(
         // Bottom breathing room: last card never touches / hides
         // under the status bar when scrolled to the end.
         ui.add_space(16.0);
+    });
+    ui.add_space(10.0);
+    // Same right edge as the cards below (scrollbar reserve).
+    let bar_w = (ui.available_width() - 28.0).max(0.0);
+    let btn_w = ((bar_w - 16.0) / 3.0).max(0.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if hold_action_button(ui, &pal, "settings-hold-back", back.0, back.1, true, false, btn_w) {
+            action = SettingsAction::Back;
+        }
+        if hold_action_button(
+            ui, &pal, "settings-hold-restore", restore.0, restore.1, dirty, false, btn_w,
+        ) {
+            // Discard the draft back to the confirmed snapshot;
+            // `changed` makes the caller revert the live preview.
+            *s = applied.clone();
+            changed = true;
+        }
+        confirmed = hold_action_button(
+            ui, &pal, "settings-hold-confirm", confirm.0, confirm.1, dirty, dirty, btn_w,
+        );
     });
     (changed, confirmed, action)
 }

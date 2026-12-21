@@ -302,6 +302,24 @@ pub fn all_markets(crypto: Vec<Market>, xyz: Vec<Market>) -> Vec<TickerItem> {
     all
 }
 
+/// Mini mode pool size (2.9.25): HL Top 48 by 24h volume.
+pub const MINI_POOL: usize = 48;
+
+/// Next index in the mini Top-48 pool. `cur` is None when the
+/// current coin sits outside the pool: stepping forward lands
+/// on #1, backward on #48. Auto carousel wraps; wheel stops
+/// at both ends.
+pub fn mini_next_idx(cur: Option<usize>, len: usize, dir: i32, wrap: bool) -> Option<usize> {
+    if len == 0 { return None; }
+    let n = len as i32;
+    Some(match cur {
+        Some(i) if wrap => (i as i32 + dir).rem_euclid(n) as usize,
+        Some(i) => (i as i32 + dir).clamp(0, n - 1) as usize,
+        None if dir >= 0 => 0,
+        None => len - 1,
+    })
+}
+
 /// Full-market search (2.7): case-insensitive match across BOTH
 /// dexes (xyz coins keep their `xyz:` prefix), ranked by relevance
 /// — exact name, then prefix, then substring — and by 24h volume
@@ -843,6 +861,21 @@ pub fn auto_scroll_wheel_on(steps: i32) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+#[test]
+    fn mini_pool_top48() {
+        assert_eq!(MINI_POOL, 48);
+        // Auto carousel wraps inside Top 48.
+        assert_eq!(mini_next_idx(Some(47), 48, 1, true), Some(0));
+        assert_eq!(mini_next_idx(Some(0), 48, -1, true), Some(47));
+        // Wheel stops at both ends.
+        assert_eq!(mini_next_idx(Some(47), 48, 1, false), Some(47));
+        assert_eq!(mini_next_idx(Some(0), 48, -1, false), Some(0));
+        // Coin outside pool snaps to #1 forward, #48 backward.
+        assert_eq!(mini_next_idx(None, 48, 1, true), Some(0));
+        assert_eq!(mini_next_idx(None, 48, -1, false), Some(47));
+        assert_eq!(mini_next_idx(Some(3), 0, 1, true), None);
+    }
 
     #[test]
     fn full_rank_wheel_loops() {

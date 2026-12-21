@@ -28,6 +28,7 @@ pub fn draw_cell(
     tf: &str,
     points: usize,
     show_volume: bool,
+    tz_min: Option<i32>,
     starred: bool,
     pal: &Palette,
     texts: &T,
@@ -128,12 +129,66 @@ pub fn draw_cell(
         );
     }
 
-    // footer: 24h Vol $841.4M (hidden on very short cells)
-    if rect.height() >= 105.0 {
+    // Footer time axis (2.9.27), adaptive by cell size:
+    //   wide   start · mid ............ 24h Vol
+    //   medium start · mid
+    //   narrow start only
+    // Times use the clock timezone setting. Format follows
+    // the window span: >= 2 days (or 1d TF) shows dates,
+    // otherwise clock times. Hidden on very short cells.
+    if rect.height() >= 105.0 && candles.len() >= 2 {
+        let first = candles.first().unwrap();
+        let mid = &candles[candles.len() / 2];
+        let span_ms = candles.last().unwrap().ts - first.ts;
+        let fmt = if tf == "1d" {
+            "%m-%d"
+        } else if span_ms >= 2 * 24 * 3600 * 1000 {
+            "%m-%d %H:%M"
+        } else {
+            "%H:%M"
+        };
+        let start_s = crate::fmt_ts_tz(first.ts, tz_min, fmt);
+        let mid_s = crate::fmt_ts_tz(mid.ts, tz_min, fmt);
+        let painter = ui.painter_at(rect);
+        let y = inner.bottom() - 7.0 * sc;
+        let font = egui::FontId::proportional(10.5 * sc);
+        if inner.width() >= 300.0 {
+            painter.text(
+                Pos2::new(inner.left(), y),
+                egui::Align2::LEFT_CENTER,
+                format!("{start_s} · {mid_s}"),
+                font.clone(),
+                pal.muted,
+            );
+            painter.text(
+                Pos2::new(inner.right(), y),
+                egui::Align2::RIGHT_CENTER,
+                format!("{} {}", texts.vol24, fmt_usd(market.day_volume)),
+                font,
+                pal.muted,
+            );
+        } else if inner.width() >= 165.0 {
+            painter.text(
+                Pos2::new(inner.left(), y),
+                egui::Align2::LEFT_CENTER,
+                format!("{start_s} · {mid_s}"),
+                font,
+                pal.muted,
+            );
+        } else {
+            painter.text(
+                Pos2::new(inner.left(), y),
+                egui::Align2::LEFT_CENTER,
+                start_s,
+                font,
+                pal.muted,
+            );
+        }
+    } else if rect.height() >= 105.0 {
         ui.painter_at(rect).text(
-        Pos2::new(inner.left(), inner.bottom() - 7.0 * sc),
-        egui::Align2::LEFT_CENTER,
-        format!("{} {}", texts.vol24, fmt_usd(market.day_volume)),
+            Pos2::new(inner.left(), inner.bottom() - 7.0 * sc),
+            egui::Align2::LEFT_CENTER,
+            format!("{} {}", texts.vol24, fmt_usd(market.day_volume)),
             egui::FontId::proportional(11.0 * sc),
             pal.muted,
         );
