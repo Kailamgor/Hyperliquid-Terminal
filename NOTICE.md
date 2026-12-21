@@ -13,6 +13,7 @@ only architecture concepts were studied and re-implemented from scratch.
 | userFRM/egui-charts | Apache-2.0 | Evaluated as chart renderer — **not adopted**: current line needs egui 0.37 (stable 0.2.0 needs egui 0.33.3), this app is on egui 0.32; upgrading the whole GUI stack for it was judged too risky. Its interaction model (crosshair snap, clamped pan, zoom controls) was re-implemented in `src/chart.rs` | No |
 | SacredWizard/luxel | Apache-2.0 (as reported) | Evaluated — newer/less mature; not adopted, same reasoning as above | No |
 | sinklon/depth | GPL-3.0 | Dense trading-terminal sidebar layout concept only | **No — GPL, nothing copied**; layout re-implemented from scratch |
+| fathah/hermes-desktop (Hermes One) | MIT | Settings page layout (2.9.39): centred narrow column (their settings modal caps at 1000px, container padding 24/32px), section cards (padding 20px, 12px uppercase muted section titles), settings rows as left label/hint + right-aligned control with hairline row dividers. Layout values adapted and re-implemented in egui (`src/settings_ui.rs`); no React/CSS code copied. Copyright (c) 2026 github.com/fathah |
 | LuxAlgo Vela | Apache-2.0 (TypeScript/WebGL) | Evaluated earlier; not used — web library, would need a WebView frontend, contradicting the pure-Rust design | No |
 
 All chart geometry (mesh-batched candles/lines/volume), SQLite storage,

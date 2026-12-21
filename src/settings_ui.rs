@@ -30,11 +30,19 @@ const SEG_H: f32 = 30.0;
 /// Below this card-inner width the label stacks above the control
 /// instead of squeezing both columns.
 const STACK_BELOW: f32 = 620.0;
+/// Settings control column cap (2.9.39): wide enough for a
+/// slider + value pill, narrow enough to sit next to its label.
+const CONTROL_MAX_W: f32 = 460.0;
 
-/// One settings row: label + description left (~40%), control right
-/// (~60%, right-aligned to the card edge). The control closure gets
-/// the exact control-column width so segmented controls can fill it.
-/// Narrow windows stack label above a full-width control.
+/// One settings row: label + description left, control in a
+/// capped column right after it (2.9.39: controls used to span
+/// ~60% of a wide card, so the eye had to travel far from the
+/// label to its control; now the label column is capped, the
+/// control column is capped at CONTROL_MAX_W, and every control
+/// shares the same left and right edges — one straight scan
+/// column paired with the labels, leftover card width stays
+/// empty on the right). Narrow windows stack label above the
+/// (still capped) control.
 fn row<R>(
     ui: &mut Ui,
     label: &str,
@@ -48,10 +56,10 @@ fn row<R>(
         ui.label(RichText::new(label).strong());
         ui.label(RichText::new(desc).small().weak());
         ui.add_space(6.0);
-        control(ui, total)
+        control(ui, total.min(CONTROL_MAX_W))
     } else {
-        let label_w = (total * 0.40).min(460.0);
-        let control_w = (total - label_w - 12.0).max(0.0);
+        let label_w = (total * 0.34).clamp(240.0, 380.0);
+        let control_w = (total - label_w - 24.0).clamp(0.0, CONTROL_MAX_W);
         let mut out = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -64,7 +72,7 @@ fn row<R>(
                     ui.label(RichText::new(desc).small().weak());
                 },
             );
-            ui.add_space(12.0);
+            ui.add_space(24.0);
             ui.allocate_ui_with_layout(
                 Vec2::new(control_w, 0.0),
                 egui::Layout::top_down(egui::Align::Min),
@@ -76,52 +84,26 @@ fn row<R>(
         });
         out.unwrap()
     };
+    // Hermes row divider: hairline between rows pairs each
+    // label with its control while scanning down the card.
+    ui.add_space(6.0);
+    let (line_rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().line_segment(
+        [line_rect.left_center(), line_rect.right_center()],
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(128, 140, 155, 36)),
+    );
     ui.add_space(10.0);
     out
 }
 
-/// Hover wheel for a settings cell (2.9.16): every settings
-/// control adjusts on hover + wheel. Returns signed steps
-/// (2.9.22 reversed per owner: wheel up = -, down = +, one
-/// notch = one step, every settings cell consistent) and eats the
-/// scroll delta so the settings page does not scroll while
-/// hovering a cell; off the cells the page scrolls as usual.
-/// Each cell rect is registered (2.9.17) so `draw` can disable
-/// the whole-page ScrollArea while the pointer is over a cell
-/// — eating the delta here was too late, the ScrollArea had
-/// already consumed it and the whole menu scrolled.
-fn wheel_steps(ui: &Ui, rect: Rect, salt: &str) -> i32 {
-    ui.ctx().data_mut(|d| {
-        let id = egui::Id::new("settings-cell-rects");
-        let mut rects: Vec<Rect> = d.get_temp(id).unwrap_or_default();
-        rects.push(rect);
-        d.insert_temp(id, rects);
-    });
-    let hovered = ui
-        .ctx()
-        .input(|i| i.pointer.hover_pos())
-        .map(|pos| rect.contains(pos))
-        .unwrap_or(false);
-    if !hovered {
-        return 0;
-    }
-    let raw_y = ui.ctx().input(|i| i.raw_scroll_delta.y);
-    if raw_y == 0.0 {
-        return 0;
-    }
-    ui.ctx().input_mut(|i| {
-        i.raw_scroll_delta = Vec2::ZERO;
-        i.smooth_scroll_delta = Vec2::ZERO;
-    });
-    let acc_id = ui.id().with(("cell-wheel", salt));
-    let mut acc = ui.data(|d| d.get_temp::<f32>(acc_id).unwrap_or(0.0));
-    acc -= raw_y; // 2.9.22: settings wheel direction reversed
-    let steps = (acc / 40.0).trunc() as i32;
-    if steps != 0 {
-        acc -= steps as f32 * 40.0;
-    }
-    ui.data_mut(|d| d.insert_temp(acc_id, acc));
-    steps
+/// Settings cells do NOT adjust on hover + wheel (2.9.39,
+/// owner: "setting \u{9801}\u{4e0d}\u{8981}\u{6efe}\u{8f2a}"): controls change by
+/// click / drag / dropdown only, and the wheel scrolls the
+/// settings page as usual everywhere. Kept as a stub so
+/// every control call site stays uniform.
+fn wheel_steps(_ui: &Ui, _rect: Rect, _salt: &str) -> i32 {
+    0
 }
 
 /// Segmented control: all options visible, active one highlighted
@@ -619,15 +601,15 @@ fn group(ui: &mut Ui, pal: &theme::Palette, title: &str, body: impl FnOnce(&mut 
         .fill(pal.cell_bg)
         .stroke(egui::Stroke::new(1.0_f32, pal.border))
         .rounding(8.0)
-        .inner_margin(egui::Margin::same(14))
+        .inner_margin(egui::Margin::same(20))
         .show(ui, |ui| {
             // inner margin is 14 each side; pin content to fill
             // and cap it, so long labels/controls can never push
             // the card past the window edge at any DPI (2.9.6).
-            let inner_w = (outer_w - 28.0).max(0.0);
+            let inner_w = (outer_w - 40.0).max(0.0);
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
-            ui.label(RichText::new(title).size(15.0).strong());
+            ui.label(RichText::new(title.to_uppercase()).size(12.0).strong().color(pal.muted));
             ui.add_space(10.0);
             body(ui);
         });
@@ -716,20 +698,47 @@ pub fn draw(
     db_rows: i64,
     db_size: u64,
 ) -> (bool, bool, SettingsAction) {
+    // Hermes-style centred narrow column (2.9.39, layout
+    // adapted from fathah/hermes-desktop settings, MIT — see
+    // NOTICE.md): the whole settings page — title, group
+    // cards, bottom action row — sits in one centred column
+    // capped at 920pt (their settings modal caps at 1000px
+    // with 32px container padding), instead of stretching
+    // across a wide window. Card groups with small uppercase
+    // section titles, rows are left label/hint + right
+    // control with a divider between rows.
+    let avail_rect = ui.available_rect_before_wrap();
+    let col_w = avail_rect.width().min(920.0);
+    let col_rect = Rect::from_min_size(
+        Pos2::new(
+            avail_rect.left() + (avail_rect.width() - col_w) / 2.0,
+            avail_rect.top(),
+        ),
+        Vec2::new(col_w, avail_rect.height()),
+    );
+    let mut out = (false, false, SettingsAction::None);
+    ui.allocate_ui_at_rect(col_rect, |ui| {
+        ui.set_width(col_w);
+        ui.set_max_width(col_w);
+        out = draw_column(ui, applied, s, texts, db_path, db_rows, db_size);
+    });
+    out
+}
+
+fn draw_column(
+    ui: &mut Ui,
+    applied: &Settings,
+    s: &mut Settings,
+    texts: &T,
+    db_path: &str,
+    db_rows: i64,
+    db_size: u64,
+) -> (bool, bool, SettingsAction) {
     let mut changed = false;
     let mut action = SettingsAction::None;
     let pal = theme::palette(theme::resolve_dark(s.theme), s.accent_hue); // draft = live preview (2.9.27)
-    // Cell rects from last frame decide whether the page may
-    // scroll (2.9.17): pointer over a settings cell = wheel
-    // adjusts that cell only, whole menu does not scroll.
-    let prev_cells: Vec<Rect> = ui
-        .ctx()
-        .data_mut(|d| d.remove_temp(egui::Id::new("settings-cell-rects")))
-        .unwrap_or_default();
-    let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
-    let over_cell = pointer
-        .map(|pos| prev_cells.iter().any(|r| r.contains(pos)))
-        .unwrap_or(false);
+    // 2.9.39: no cell hover wheel; the wheel scrolls the
+    // settings page normally over every cell.
     // Fixed title (not scrolled); Back / Restore / Confirm
     // sit in a fixed row at the BOTTOM (2.9.29, moved from
     // under the title), all hold-to-act, always reachable
@@ -774,7 +783,6 @@ pub fn draw(
     egui::ScrollArea::vertical()
         .max_height(scroll_h)
         .auto_shrink([false, false])
-        .enable_scrolling(!over_cell)
         .show(ui, |ui| {
         // Full content width minus scrollbar + safety margin
         // (2.9.6): raw available width put cards/toggles under
@@ -1021,11 +1029,16 @@ pub fn draw(
         ui.add_space(16.0);
     });
     ui.add_space(10.0);
-    // Same right edge as the cards below (scrollbar reserve).
+    // Bottom action row follows the centred column (2.9.39):
+    // three capped buttons grouped in the middle of the
+    // column instead of stretching edge to edge, same
+    // scrollbar reserve as the cards above.
     let bar_w = (ui.available_width() - 28.0).max(0.0);
-    let btn_w = ((bar_w - 16.0) / 3.0).max(0.0);
+    let btn_w = ((bar_w - 16.0) / 3.0).clamp(0.0, 200.0);
+    let group_w = btn_w * 3.0 + 16.0;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
+        ui.add_space(((bar_w - group_w) / 2.0).max(0.0));
         if hold_action_button(ui, &pal, "settings-hold-back", back.0, back.1, true, false, btn_w) {
             action = SettingsAction::Back;
         }

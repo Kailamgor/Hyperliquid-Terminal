@@ -45,17 +45,17 @@ pub fn palette(dark: bool, accent_hue: i64) -> Palette {
     } else {
         Palette {
             dark: false,
-            bg: Color32::from_rgb(246, 248, 250),
-            cell_bg: Color32::from_rgb(255, 255, 255),
-            border: Color32::from_rgb(208, 215, 222),
+            bg: Color32::from_rgb(226, 230, 234), // light grey, no white (2.9.39)
+            cell_bg: Color32::from_rgb(236, 238, 241),
+            border: Color32::from_rgb(196, 204, 212),
             text: Color32::from_rgb(31, 35, 40),
             muted: Color32::from_rgb(101, 109, 118),
             up: Color32::from_rgb(0, 150, 94), // vivid green on light
             down: Color32::from_rgb(211, 47, 47), // vivid red on light
             accent: accent_col,
-            sidebar_bg: Color32::from_rgb(234, 238, 242),
-            hover_bg: Color32::from_rgb(221, 228, 235),
-            active_bg: blend(accent_col, Color32::from_rgb(255, 255, 255), 0.82),
+            sidebar_bg: Color32::from_rgb(216, 221, 226),
+            hover_bg: Color32::from_rgb(206, 213, 220),
+            active_bg: blend(accent_col, Color32::from_rgb(236, 238, 241), 0.82),
         }
     }
 }

@@ -305,15 +305,16 @@ pub fn all_markets(crypto: Vec<Market>, xyz: Vec<Market>) -> Vec<TickerItem> {
 /// Mini mode pool size (2.9.25): HL Top 48 by 24h volume.
 pub const MINI_POOL: usize = 48;
 
-/// Dock window size (2.9.38): enlarged 1.25x overall from
-/// 380x282 at the user's request, content scaled by the same
-/// factor (geometry + fonts in ui_mini / Dock title bar), so
-/// the whole Dock reads bigger, not just emptier. Landing is
-/// unchanged: top-right of the rightmost monitor, computed
-/// backwards from that corner (dock_top_right_pos_exact).
+/// Dock window size: enlarged 1.25x overall in 2.9.38
+/// (475x353, content geometry + fonts scaled by DOCK_SCALE),
+/// then widened to a 2.39:1 cinematic ratio in 2.9.39
+/// (717x300) at the user's request — wider chart and ticker
+/// cells, slightly shorter. Landing is unchanged: top-right
+/// of the rightmost monitor, computed backwards from that
+/// corner (dock_top_right_pos_exact).
 pub const DOCK_SCALE: f32 = 1.25;
-pub const DOCK_W: f32 = 475.0; // 380 * 1.25
-pub const DOCK_H: f32 = 353.0; // 282 * 1.25 = 352.5, rounded
+pub const DOCK_W: f32 = 717.0; // 2.39 * DOCK_H
+pub const DOCK_H: f32 = 300.0;
 
 /// Next index in the mini Top-48 pool. `cur` is None when the
 /// current coin sits outside the pool: stepping forward lands
@@ -1145,9 +1146,9 @@ mod tests {
 #[test]
     fn mini_pool_top48() {
         assert_eq!(MINI_POOL, 48);
-        // Dock enlarged 1.25x (2.9.38), aspect preserved.
-        assert_eq!(DOCK_W, 380.0 * DOCK_SCALE);
-        assert!((DOCK_H - 282.0 * DOCK_SCALE).abs() <= 0.5);
+        // Dock 2.39:1 cinematic ratio (2.9.39), wider overall.
+        assert!((DOCK_W / DOCK_H - 2.39).abs() < 0.001);
+        assert_eq!(DOCK_SCALE, 1.25);
         // Checking dot rides the rounded border smoothly
         // (2.9.38): consecutive arc-length steps never jump,
         // and corner points sit on the radius-8 arc (inside

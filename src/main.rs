@@ -692,17 +692,17 @@ impl App {
                 // screenshots (2.9.38: every version-button
                 // state, so label fit can be eyeballed).
                 Some("available") => UpdateState::Available(Release {
-                    version: "2.9.38".into(), tag: "v2.9.38".into(),
+                    version: "2.9.39".into(), tag: "v2.9.39".into(),
                     html_url: String::new(), exe: None, zip: None,
                 }),
                 Some("checking") => UpdateState::Checking,
                 Some("uptodate") => UpdateState::UpToDate,
                 Some("downloading") => UpdateState::Downloading(Release {
-                    version: "2.9.38".into(), tag: "v2.9.38".into(),
+                    version: "2.9.39".into(), tag: "v2.9.39".into(),
                     html_url: String::new(), exe: None, zip: None,
                 }, 100, 100),
                 Some("restart") => UpdateState::ReadyToRestart(
-                    "2.9.38".into(), std::path::PathBuf::new()),
+                    "2.9.39".into(), std::path::PathBuf::new()),
                 Some("zip") => UpdateState::ZipDownloaded(
                     std::path::PathBuf::new()),
                 Some("failed") => UpdateState::Failed(
@@ -5956,19 +5956,26 @@ impl App {
             self.mini_cycle_at = Instant::now();
         }
         let (raw_x, raw_y) = ui.ctx().input(|i| (i.raw_scroll_delta.x, i.raw_scroll_delta.y));
-        // Hovering the top-right market button: wheel switches
-        // market there (handled below), not the coin.
-        let over_market_btn = ui.ctx().input(|i| i.pointer.hover_pos())
-            .map(|pos| {
-                let full = ui.max_rect();
-                Rect::from_min_size(
-                    egui::Pos2::new(full.right() - 86.0 * s, full.top()),
-                    Vec2::new(86.0 * s, 24.0 * s),
-                )
-                .contains(pos)
-            })
-            .unwrap_or(false);
-        let delta = if over_market_btn {
+        // 2.9.39: Market / TF / Points buttons live at the
+        // Dock top-right and only show on hover over that
+        // corner; hidden otherwise so the Dock stays clean.
+        // Hovering them: wheel drives the hovered button
+        // (handled below), not the coin carousel.
+        // HLTERMINAL_DOCK_HOVER=1 forces them visible for
+        // preview screenshots.
+        let ctrl_w = (86.0 + 6.0 + 64.0 + 6.0 + 72.0) * s;
+        let hover_zone = {
+            let full = ui.max_rect();
+            Rect::from_min_size(
+                egui::Pos2::new(full.right() - ctrl_w, full.top()),
+                Vec2::new(ctrl_w, 26.0 * s),
+            )
+        };
+        let show_controls = env_override("DOCK_HOVER").as_deref() == Some("1")
+            || ui.ctx().input(|i| i.pointer.hover_pos())
+                .map(|pos| hover_zone.contains(pos))
+                .unwrap_or(false);
+        let delta = if show_controls {
             0.0
         } else if raw_y != 0.0 {
             raw_y
@@ -6016,14 +6023,7 @@ impl App {
             let on_toggle = ui
                 .ctx()
                 .input(|i| i.pointer.press_origin())
-                .map(|pos| {
-                    toggle_rect.contains(pos)
-                        || Rect::from_min_size(
-                            egui::Pos2::new(full.right() - 86.0 * s, full.top()),
-                            Vec2::new(86.0 * s, 24.0 * s),
-                        )
-                        .contains(pos)
-                })
+                .map(|pos| toggle_rect.contains(pos) || hover_zone.contains(pos))
                 .unwrap_or(false);
             if !on_toggle {
                 ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
@@ -6051,78 +6051,135 @@ impl App {
             egui::Pos2::new(right.left(), right.top() + 11.0 * s),
             egui::Align2::LEFT_CENTER, title,
             egui::FontId::proportional(17.0 * s), pal.text);
-        painter.text(
-            egui::Pos2::new(right.right() - 92.0 * s, right.top() + 11.0 * s),
-            egui::Align2::RIGHT_CENTER, self.tf.clone(),
-            egui::FontId::proportional(11.0 * s), pal.muted);
-        // Market button, Dock top-right (2.9.34): one button
-        // showing the current market, click cycles
-        // HL -> Crypto -> xyz, hover wheel steps (ends stop).
-        // Carousel/ticker pool follows the chosen market.
-        let mkt_rect = Rect::from_min_size(
-            egui::Pos2::new(right.right() - 86.0 * s, right.top()),
-            Vec2::new(86.0 * s, 22.0 * s),
-        );
-        let mkt_resp = ui.interact(
-            mkt_rect,
-            ui.id().with("dock_market"),
-            egui::Sense::click(),
-        );
-        let mp = ui.painter_at(mkt_rect);
-        mp.rect_filled(mkt_rect, 8.0, pal.cell_bg);
-        mp.rect_stroke(
-            mkt_rect,
-            8.0,
-            egui::Stroke::new(
-                1.0_f32,
-                if mkt_resp.hovered() { pal.accent } else { pal.border },
-            ),
-            egui::StrokeKind::Inside,
-        );
-        mp.text(
-            mkt_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            format!(
-                "{} {} \u{25bc}",
-                self.dock_scope.hotkey_digit(),
-                self.dock_scope.label()
-            ),
-            egui::FontId::proportional(12.0 * s),
-            pal.text,
-        );
-        let mkt_resp = mkt_resp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(if self.settings.lang == Lang::Zh {
-                "市場：撳切換 HL／Crypto／xyz，hover 滾輪轉"
-            } else {
-                "Market: click to switch HL/Crypto/xyz, hover wheel steps"
-            });
-        let mut dock_scope_step: Option<i32> = None;
-        if mkt_resp.clicked() {
-            dock_scope_step = Some(1); // click cycles the three
-        } else if mkt_resp.hovered() && raw_y != 0.0 {
-            dock_scope_step = Some(if raw_y > 0.0 { -1 } else { 1 });
-        }
-        if let Some(step) = dock_scope_step {
-            let cur = self.dock_scope.index() as i32;
-            let next = if step > 0 && mkt_resp.clicked() {
-                (cur + 1).rem_euclid(3)
-            } else {
-                (cur + step).clamp(0, 2)
+        // Market / TF / Points buttons, Dock top-right
+        // (2.9.39): hidden until hover over the top-right
+        // corner. Market (2.9.34) click cycles
+        // HL -> Crypto -> xyz, hover wheel steps (ends stop);
+        // carousel/ticker pool follows the chosen market.
+        // TF click cycles wrapping (like T), wheel steps
+        // clamped. Points click jumps tiers 60/90/180
+        // wrapping, wheel +-10 clamped (Wall direction:
+        // up -10, down +10).
+        if show_controls {
+            let zh = self.settings.lang == Lang::Zh;
+            let btn = |ui: &mut egui::Ui, rect: Rect, id: &str, label: String, tip: &str| {
+                let resp = ui.interact(rect, ui.id().with(id), egui::Sense::click());
+                let bp = ui.painter_at(rect);
+                bp.rect_filled(rect, 8.0, pal.cell_bg);
+                bp.rect_stroke(
+                    rect,
+                    8.0,
+                    egui::Stroke::new(
+                        1.0_f32,
+                        if resp.hovered() { pal.accent } else { pal.border },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                bp.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    egui::FontId::proportional(12.0 * s),
+                    pal.text,
+                );
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(tip.to_string())
             };
-            if next != cur {
-                self.dock_scope = Scope::ALL[next as usize];
-                self.db.set_setting("dock_scope", self.dock_scope.key());
-                // Jump to the new market's #1 if the showing
-                // coin is not in its Top 48; reset the timer.
-                let pool = self.mini_pool();
-                if !pool.iter().any(|c| *c == coin) {
-                    if let Some(first) = pool.first() {
-                        self.pinned_focus_coin = Some(first.clone());
-                        self.apply_pinned_focus();
+            let y = right.top();
+            let pt_rect = Rect::from_min_size(
+                egui::Pos2::new(right.right() - 72.0 * s, y),
+                Vec2::new(72.0 * s, 22.0 * s),
+            );
+            let tf_rect = Rect::from_min_size(
+                egui::Pos2::new(pt_rect.left() - 6.0 * s - 64.0 * s, y),
+                Vec2::new(64.0 * s, 22.0 * s),
+            );
+            let mkt_rect = Rect::from_min_size(
+                egui::Pos2::new(tf_rect.left() - 6.0 * s - 86.0 * s, y),
+                Vec2::new(86.0 * s, 22.0 * s),
+            );
+            let mkt_resp = btn(
+                ui,
+                mkt_rect,
+                "dock_market",
+                format!(
+                    "{} {} \u{25bc}",
+                    self.dock_scope.hotkey_digit(),
+                    self.dock_scope.label()
+                ),
+                if zh {
+                    "市場：撳切換 HL／Crypto／xyz，hover 滾輪轉"
+                } else {
+                    "Market: click to switch HL/Crypto/xyz, hover wheel steps"
+                },
+            );
+            let tf_resp = btn(
+                ui,
+                tf_rect,
+                "dock_tf",
+                format!("TF {} \u{25bc}", self.tf),
+                if zh {
+                    "TF：撳切換，hover 滾輪轉"
+                } else {
+                    "TF: click to switch, hover wheel steps"
+                },
+            );
+            let pt_resp = btn(
+                ui,
+                pt_rect,
+                "dock_points",
+                format!("Pt {} \u{25bc}", self.settings.points),
+                if zh {
+                    "折點：撳跳 60／90／180，hover 滾輪 ±10"
+                } else {
+                    "Points: click jumps 60/90/180, hover wheel +-10"
+                },
+            );
+            let mut dock_scope_step: Option<i32> = None;
+            if mkt_resp.clicked() {
+                dock_scope_step = Some(1); // click cycles the three
+            } else if mkt_resp.hovered() && raw_y != 0.0 {
+                dock_scope_step = Some(if raw_y > 0.0 { -1 } else { 1 });
+            }
+            if let Some(step) = dock_scope_step {
+                let cur = self.dock_scope.index() as i32;
+                let next = if step > 0 && mkt_resp.clicked() {
+                    (cur + 1).rem_euclid(3)
+                } else {
+                    (cur + step).clamp(0, 2)
+                };
+                if next != cur {
+                    self.dock_scope = Scope::ALL[next as usize];
+                    self.db.set_setting("dock_scope", self.dock_scope.key());
+                    // Jump to the new market's #1 if the showing
+                    // coin is not in its Top 48; reset the timer.
+                    let pool = self.mini_pool();
+                    if !pool.iter().any(|c| *c == coin) {
+                        if let Some(first) = pool.first() {
+                            self.pinned_focus_coin = Some(first.clone());
+                            self.apply_pinned_focus();
+                        }
                     }
+                    self.mini_cycle_at = Instant::now();
                 }
-                self.mini_cycle_at = Instant::now();
+            }
+            if tf_resp.clicked() {
+                let tf = cycle_tf_wrap(&self.tf, 1);
+                self.set_tf(tf);
+            } else if tf_resp.hovered() && raw_y != 0.0 {
+                let tf = cycle_tf(&self.tf, if raw_y > 0.0 { -1 } else { 1 });
+                self.set_tf(tf);
+            }
+            if pt_resp.clicked() {
+                let next = cycle_points(self.settings.points, 1);
+                let next = if next == self.settings.points { 60 } else { next };
+                self.set_points(next);
+            } else if pt_resp.hovered() && raw_y != 0.0 {
+                let dir = if raw_y > 0.0 { -10 } else { 10 };
+                let pts = clamp_points(
+                    (self.settings.points as i32 + dir).max(0) as usize,
+                );
+                self.wheel_set_points(pts);
             }
         }
         if let Some(item) = &item {
@@ -6137,9 +6194,16 @@ impl App {
                 egui::Align2::RIGHT_CENTER, format!("24h {}", fmt_pct(ch)),
                 egui::FontId::proportional(13.0 * s),
                 if ch >= 0.0 { pal.up } else { pal.down });
-            if !self.candles.contains_key(&coin) {
+            if self.candles.get(&coin).map(|c| c.len()).unwrap_or(0)
+                < self.settings.points
+            {
+                // Missing or short (e.g. Points just raised
+                // from the Dock hover button): top up from
+                // DB, then queue the rest.
                 let cs = self.db.load_candles(&coin, &self.tf.clone(), self.settings.points);
-                if !cs.is_empty() {
+                if cs.len()
+                    > self.candles.get(&coin).map(|c| c.len()).unwrap_or(0)
+                {
                     self.candles.insert(coin.clone(), cs);
                 }
                 self.queue_candles(&coin, self.settings.points, false);
@@ -6174,7 +6238,10 @@ impl App {
         let frac = (self.mini_cycle_at.elapsed().as_secs_f32() / 10.0).clamp(0.0, 1.0);
         let mut clicked_coin: Option<String> = None;
         if !window.is_empty() {
-            let gap = 4.0 * s;
+            // 2.9.39: narrower gaps = wider cells, and the
+            // label font auto-fits below so long names
+            // (e.g. #3 xyz:XYZ100) never truncate.
+            let gap = 2.0 * s;
             let cell_w = (strip.width() - gap * (window.len() as f32 - 1.0))
                 / window.len() as f32;
             for (slot, &idx) in window.iter().enumerate() {
@@ -6281,11 +6348,33 @@ impl App {
                     egui::Stroke::new(if is_cur { 2.0_f32 } else { 1.0_f32 },
                         if is_cur { pal.accent } else { pal.border }),
                     egui::StrokeKind::Inside);
+                // Auto-fit label font (2.9.39): shrink until
+                // the whole "#N coin" fits the cell width,
+                // so nothing is clipped at the cell edge.
+                let label = format!("#{} {}", rank, row_coin);
+                let base = if is_cur { 11.0 * s } else { 10.5 * s };
+                let avail_w = (rect.width() - 6.0 * s).max(10.0);
+                let mut font_pt = base;
+                loop {
+                    let w = ui.fonts(|f| {
+                        f.layout_no_wrap(
+                            label.clone(),
+                            egui::FontId::proportional(font_pt),
+                            pal.text,
+                        )
+                        .size()
+                        .x
+                    });
+                    if w <= avail_w || font_pt <= 7.5 * s {
+                        break;
+                    }
+                    font_pt *= (avail_w / w).clamp(0.8, 0.98);
+                }
                 painter.text(
                     egui::Pos2::new(rect.center().x, rect.top() + 9.0 * s),
                     egui::Align2::CENTER_CENTER,
-                    format!("#{} {}", rank, row_coin),
-                    egui::FontId::proportional(if is_cur { 11.0 * s } else { 10.5 * s }),
+                    label,
+                    egui::FontId::proportional(font_pt),
                     if is_cur { pal.text } else { pal.muted });
                 painter.text(
                     egui::Pos2::new(rect.center().x, rect.top() + 20.5 * s),
