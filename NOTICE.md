@@ -14,6 +14,8 @@ only architecture concepts were studied and re-implemented from scratch.
 | SacredWizard/luxel | Apache-2.0 (as reported) | Evaluated — newer/less mature; not adopted, same reasoning as above | No |
 | sinklon/depth | GPL-3.0 | Dense trading-terminal sidebar layout concept only | **No — GPL, nothing copied**; layout re-implemented from scratch |
 | fathah/hermes-desktop (Hermes One) | MIT | Settings page layout (2.9.39): centred narrow column (their settings modal caps at 1000px, container padding 24/32px), section cards (padding 20px, 12px uppercase muted section titles), settings rows as left label/hint + right-aligned control with hairline row dividers. Layout values adapted and re-implemented in egui (`src/settings_ui.rs`); no React/CSS code copied. Copyright (c) 2026 github.com/fathah |
+| egui_animate / egui_animation | MIT OR Apache-2.0 | Animation architecture reference (2.9.48): normalized 0..1 progress driving scoped painter, easing helpers. Evaluated as dependency — egui_animate 0.2 matches egui 0.32 but only transitions Ui state (no hold/particle/glow primitives), so patterns were re-implemented in `src/anim.rs`; no code copied |
+| halilozel1903/ConfettiKit | MIT | Particle pattern reference (2.9.48): rectangle-perimeter emitter, seeded deterministic particles, closed-form gravity/drag/fade. SwiftUI library, not usable as Rust dependency; border-firework re-implemented in `src/anim.rs`; no code copied |
 | LuxAlgo Vela | Apache-2.0 (TypeScript/WebGL) | Evaluated earlier; not used — web library, would need a WebView frontend, contradicting the pure-Rust design | No |
 
 All chart geometry (mesh-batched candles/lines/volume), SQLite storage,

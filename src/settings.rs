@@ -349,7 +349,7 @@ pub fn hold_progress(start: f64, now: f64) -> f32 {
     if now <= start {
         return 0.0;
     }
-    ((now - start) / HOLD_CONFIRM_SECS).clamp(0.0, 1.0) as f32
+    crate::model::hold_frac((now - start) as f32, HOLD_CONFIRM_SECS as f32)
 }
 
 /// All user settings, persisted in the SQLite `settings` table.

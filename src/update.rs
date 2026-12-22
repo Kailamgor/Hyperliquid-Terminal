@@ -108,8 +108,8 @@ pub fn version_button_label(zh: bool, cur: &str, state: VersionButtonState) -> S
 pub fn version_button_tooltip(zh: bool, cur: &str, state: VersionButtonState) -> String {
     match state {
         VersionButtonState::Idle => {
-            if zh { format!("v{cur} · 撳一下檢查更新") }
-            else { format!("v{cur} · Click to check for updates") }
+            if zh { format!("v{cur} · 長按檢查更新") }
+            else { format!("v{cur} · Hold to check for updates") }
         }
         VersionButtonState::Checking => {
             if zh { format!("v{cur} · 檢查更新中…") }
@@ -137,7 +137,7 @@ pub fn version_button_tooltip(zh: bool, cur: &str, state: VersionButtonState) ->
         }
         VersionButtonState::Failed => {
             if zh { format!("v{cur} · 更新檢查失敗，撳一下重試") }
-            else { format!("v{cur} · Update check failed — click to retry") }
+            else { format!("v{cur} · Update check failed — hold to retry") }
         }
     }
 }
@@ -441,7 +441,7 @@ mod tests {
         );
         assert_eq!(
             version_button_tooltip(false, "2.9.37", Failed),
-            "v2.9.37 · Update check failed — click to retry"
+            "v2.9.37 · Update check failed — hold to retry"
         );
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "hyperliquid-terminal"
-version = "2.9.47"
+version = "2.9.48"
 edition = "2021"
 description = "Hyperliquid Terminal — Top-24 multi-chart wall + Top-48 picker for Windows 11 (Rust + egui/wgpu + SQLite)"
 license = "MIT"

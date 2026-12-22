@@ -842,6 +842,23 @@ pub fn rounded_rect_perimeter(w: f32, h: f32, r: f32) -> f32 {
 
 /// Ease-out cubic for the mini/max window shrink-grow animation
 /// (2.9.23): fast start, soft landing on the toggle.
+/// Smoothstep 0..1 (2.9.48): soft alpha falloff for glow/wave.
+/// Hold durations (2.9.48 fork audit): one definition for
+/// every hold-to-change surface.
+pub const HOLD_TOGGLE_SECS: f32 = 0.4;
+pub const HOLD_CONFIRM_SECS_F: f32 = 0.8;
+
+/// Linear hold progress 0..1 (old animation, all surfaces).
+pub fn hold_frac(elapsed_secs: f32, total_secs: f32) -> f32 {
+    if total_secs <= 0.0 { return 1.0; }
+    (elapsed_secs / total_secs).clamp(0.0, 1.0)
+}
+
+pub fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 pub fn ease_out_cubic(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
@@ -1326,6 +1343,9 @@ mod tests {
         assert_eq!(ease_out_cubic(0.0), 0.0);
         assert_eq!(ease_out_cubic(1.0), 1.0);
         assert!(ease_out_cubic(0.5) > 0.5);
+        assert_eq!(smoothstep(0.0), 0.0);
+        assert_eq!(smoothstep(1.0), 1.0);
+        assert!((smoothstep(0.5) - 0.5).abs() < 1e-6);
         let from = (0.0, 0.0, 1920.0, 1040.0);
         let to = (0.0, 656.0, 380.0, 240.0);
         assert_eq!(lerp_rect(from, to, 0.0), from);

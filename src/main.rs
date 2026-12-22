@@ -6,6 +6,7 @@
 //! Pure Rust: egui + eframe (wgpu GPU renderer), rusqlite (bundled SQLite),
 //! ureq -> Hyperliquid public read-only API. Single exe, no runtime install.
 
+mod anim;
 mod chart;
 mod i18n;
 mod settings_ui;
@@ -17,7 +18,7 @@ use hyperliquid_terminal::api;
 use hyperliquid_terminal::update::{self, Release, VersionButtonState};
 use hyperliquid_terminal::db::{default_db_path, Db};
 use hyperliquid_terminal::model::{
-    clamp_window, cycle_tf, ease_out_cubic, cycle_tf_wrap, dock_anchor_pos_exact, dock_window_indices, pick_dock_monitor, mini_next_idx, MINI_POOL, DOCK_W, DOCK_H, lerp_rect, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
+    clamp_window, cycle_tf, hold_frac, HOLD_TOGGLE_SECS, ease_out_cubic, cycle_tf_wrap, dock_anchor_pos_exact, dock_window_indices, pick_dock_monitor, mini_next_idx, MINI_POOL, DOCK_W, DOCK_H, lerp_rect, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
     MIN_WINDOW_H, MIN_WINDOW_W,
     classify_first_letter, classify_tab, move_sidebar_item, move_wall_cursor, move_watchlist, wall_cell_at,
     resolve_pending_letter, search_markets, secs_to_next_funding, sort_items, tf_millis,
@@ -65,65 +66,6 @@ const ANIM_BASE_SECS: f32 = 0.34;
 static RENDERER_GLOW: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Small completion firework (2.9.40): 18 sparks, 450ms,
-/// ~34px radius, ease-out expansion + fade. A finishing
-/// touch at the control that completed — never a show.
-fn draw_firework(painter: &egui::Painter, center: egui::Pos2, frac: f32, pal: &theme::Palette) {
-    let f = frac.clamp(0.0, 1.0);
-    let expand = ease_out_cubic(f);
-    let alpha = ((1.0 - f) * 235.0) as u8;
-    let colors = [
-        pal.accent,
-        pal.up,
-        egui::Color32::from_rgb(245, 197, 66),
-        egui::Color32::WHITE,
-    ];
-    for i in 0..18 {
-        let ang = std::f32::consts::TAU * i as f32 / 18.0 + 0.35;
-        let dist = (10.0 + (i % 3) as f32 * 7.0) * expand + 4.0;
-        let pos = egui::Pos2::new(
-            center.x + dist * ang.cos(),
-            center.y + dist * ang.sin() + 9.0 * f * f,
-        );
-        let c = colors[i % colors.len()];
-        painter.circle_filled(
-            pos,
-            1.9 - 0.9 * f,
-            egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha),
-        );
-        let tail = egui::Pos2::new(
-            center.x + (dist - 5.0).max(0.0) * ang.cos(),
-            center.y + (dist - 5.0).max(0.0) * ang.sin() + 9.0 * f * f,
-        );
-        painter.line_segment(
-            [tail, pos],
-            egui::Stroke::new(
-                1.2_f32,
-                egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha / 2),
-            ),
-        );
-    }
-}
-
-/// Press-and-hold hint icon (2.9.40): a fingertip dot inside
-/// a ring; the accent arc sweeps with hold progress so the
-/// gesture reads at a glance without a long sentence.
-fn draw_hold_icon(painter: &egui::Painter, center: egui::Pos2, r: f32, frac: f32, pal: &theme::Palette) {
-    painter.circle_stroke(center, r, egui::Stroke::new(1.4_f32, pal.muted));
-    painter.circle_filled(center, r * 0.34, pal.accent);
-    let sweep = if frac > 0.0 { frac } else { 0.22 };
-    let steps = 28;
-    let mut prev: Option<egui::Pos2> = None;
-    for i in 0..=steps {
-        let a = -std::f32::consts::FRAC_PI_2
-            + std::f32::consts::TAU * sweep * i as f32 / steps as f32;
-        let pos = egui::Pos2::new(center.x + r * a.cos(), center.y + r * a.sin());
-        if let Some(p) = prev {
-            painter.line_segment([p, pos], egui::Stroke::new(2.0_f32, pal.accent));
-        }
-        prev = Some(pos);
-    }
-}
 
 /// Shared Dock/Dashboard mode toggle (2.9.40): quiet cell
 /// surface with an accent tint + border instead of a solid
@@ -138,38 +80,7 @@ fn draw_mode_toggle(
     _ppp: f32,
     pal: &theme::Palette,
 ) {
-    painter.rect_filled(rect, 8.0, pal.raised_bg);
-    let a = pal.accent;
-    painter.rect_filled(
-        rect,
-        8.0,
-        egui::Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), if on { 34 } else { 16 }),
-    );
-    if hold_frac > 0.0 {
-        let mut fill = rect;
-        fill.set_width(rect.width() * hold_frac);
-        painter.rect_filled(
-            fill,
-            8.0,
-            egui::Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 72),
-        );
-        painter.line_segment(
-            [
-                egui::Pos2::new(fill.right() - 1.0, rect.top() + 4.0),
-                egui::Pos2::new(fill.right() - 1.0, rect.bottom() - 4.0),
-            ],
-            egui::Stroke::new(2.0_f32, pal.accent),
-        );
-    }
-    painter.rect_stroke(
-        rect,
-        8.0,
-        egui::Stroke::new(
-            if on || hold_frac > 0.0 { 1.5_f32 } else { 1.0_f32 },
-            if on || hold_frac > 0.0 { pal.accent } else { pal.border },
-        ),
-        egui::StrokeKind::Inside,
-    );
+    anim::hold_surface(painter, rect, hold_frac, on, pal);
     // Mode glyph: window outline with a filled corner block.
     let glyph = Rect::from_center_size(
         egui::Pos2::new(rect.left() + 17.0, rect.center().y),
@@ -247,7 +158,6 @@ enum Msg {
         history: bool,
         result: Result<Vec<Candle>, String>,
     },
-    Daily { coin: String, high: f64, low: f64 },
     /// Self-update (2.9.19): GitHub Releases check result.
     UpdateCheck(Result<Release, String>),
     UpdateProgress(u64, u64),
@@ -535,6 +445,9 @@ struct App {
     // 100% while items are still queued).
     prefetch_total: usize,
     prefetch_done: usize,
+    /// Coins awaiting daily high/low via the unified history
+    /// queue (2.9.48; was a direct fetch bypassing budget/DB).
+    daily_pending: HashSet<String>,
     last_prefetch_at: Option<Instant>,
     mini_snapshot: Option<MiniSnapshot>,
     /// 2.9.15 mini carousel: last auto/manual coin switch.
@@ -553,6 +466,9 @@ struct App {
     /// frame): the mini window aligns its own toggle row here.
     sidebar_toggle_rect: Option<Rect>,
     version_rect: Option<Rect>,
+    /// Version hold-to-check (2.9.48).
+    version_hold_at: Option<Instant>,
+    version_hold_fired: bool,
     /// 2.9.23 hold-to-toggle: when the current hold started,
     /// source (1 = Space key, 2 = mouse on toggle), and whether
     /// it already fired (one toggle per hold).
@@ -561,7 +477,7 @@ struct App {
     hold_toggle_fired: bool,
     update_state: UpdateState,
     /// Completion firework (2.9.40): started + centre point.
-    firework: Option<(Instant, egui::Pos2)>,
+    firework: Option<(Instant, Rect)>,
     /// True once this Dock entry has been corrected onto
     /// the anchor spot (2.9.44); reset on every toggle.
     dock_landed: bool,
@@ -822,6 +738,7 @@ impl App {
             list_scroll_to_sel: false,
             prefetch_total: 0,
             prefetch_done: 0,
+            daily_pending: HashSet::new(),
             last_prefetch_at: None,
             mini_snapshot: None,
             mini_cycle_at: Instant::now(),
@@ -833,6 +750,8 @@ impl App {
             pending_maximize: if start_maximized { Some(Instant::now()) } else { None },
             sidebar_toggle_rect: None,
             version_rect: None,
+            version_hold_at: None,
+            version_hold_fired: false,
             hold_toggle_at: None,
             hold_toggle_source: 0,
             hold_toggle_fired: false,
@@ -1030,6 +949,25 @@ impl App {
         }
     }
 
+    /// Single history-enqueue path (2.9.48): backfill and
+    /// predictive prefetch both come through here — same
+    /// freshness check, same incremental fetch sizing, same
+    /// dedup/budget/DB-write trunk as visible requests.
+    fn queue_history_if_stale(&mut self, coin: &str, tf: &str, pts: usize) {
+        let (covered, last_ts) = self.db.candle_coverage(coin, tf, pts * 9 / 10);
+        let fresh = covered && last_ts > now_ms() - tf_millis(tf) * 2;
+        if !fresh {
+            let fetch = history_fetch_points(
+                covered,
+                (last_ts > 0).then_some(last_ts),
+                pts,
+                tf,
+                now_ms(),
+            );
+            self.queue_candles_fetch(coin, tf, pts, fetch, false, true);
+        }
+    }
+
     /// Full-wiring DB prefetch (2.9.6): queue EVERY coin in the
     /// full market (Crypto + xyz, ~393) x every TF into the
     /// history queue, so all wired data eventually lands in
@@ -1081,20 +1019,7 @@ impl App {
         };
         let mut queue_if_stale = |app: &mut App, coin: &str, tf: &str| {
             let pts = pts_for(tf);
-            let (covered, last_ts) = app.db.candle_coverage(coin, tf, pts * 9 / 10);
-            let fresh = covered && last_ts > now_ms() - tf_millis(tf) * 2;
-            if !fresh {
-                // Covered-but-stale series fetch only the stale
-                // gap (2.9.36); uncovered fetch the full window.
-                let fetch = history_fetch_points(
-                    covered,
-                    (last_ts > 0).then_some(last_ts),
-                    pts,
-                    tf,
-                    now_ms(),
-                );
-                app.queue_candles_fetch(coin, tf, pts, fetch, false, true);
-            }
+            app.queue_history_if_stale(coin, tf, pts);
         };
         // 1) Nearby 300 at current TF. 2) Nearby 300 other TFs.
         // 3) Rest at current TF. 4) Rest other TFs.
@@ -1197,18 +1122,7 @@ impl App {
             targets.push((coin, tf.clone(), points));
         }
         for (coin, t, pts) in targets {
-            let (covered, last_ts) = self.db.candle_coverage(&coin, &t, pts * 9 / 10);
-            let fresh = covered && last_ts > now_ms() - tf_millis(&t) * 2;
-            if !fresh {
-                let fetch = history_fetch_points(
-                    covered,
-                    (last_ts > 0).then_some(last_ts),
-                    pts,
-                    &t,
-                    now_ms(),
-                );
-                self.queue_candles_fetch(&coin, &t, pts, fetch, false, true);
-            }
+            self.queue_history_if_stale(&coin, &t, pts);
         }
     }
 
@@ -1296,8 +1210,10 @@ impl App {
             // (504 weight of the 1200/min IP budget) measured
             // 1.81s vs 2.72s at 8-wide/50ms and ~3.2s for the
             // old 3-wide/120ms. History flies
-            // 3-wide at 150ms spacing, but only once nothing
-            // visible is queued OR in flight and only down to
+            // 3-wide at 150ms spacing, interleaved whenever
+            // token surplus allows (2.9.48: requiring a fully
+            // idle visible lane starved prefetch at 0% under
+            // steady refresh), only down to
             // the 1% token reserve (2.9.37: 99% of the
             // 1200/min budget, rendering filled first, the
             // rest silently behind). Visible requests always dispatch
@@ -1326,9 +1242,7 @@ impl App {
                 self.last_visible_start = Some(Instant::now());
                 self.visible_in_flight += 1;
                 req
-            } else if self.candle_queue.is_empty()
-                && self.visible_in_flight == 0
-                && !self.history_queue.is_empty()
+            } else if !self.history_queue.is_empty()
                 && self.history_in_flight < HISTORY_CANDLE_CONCURRENCY
                 && self.candle_in_flight < TOTAL_CANDLE_CONCURRENCY
                 && since_history >= Duration::from_millis(HISTORY_CANDLE_START_MS)
@@ -1364,18 +1278,23 @@ impl App {
     }
 
     fn request_daily(&mut self, coin: &str) {
-        if self.daily_hl.contains_key(coin) {
+        if self.daily_hl.contains_key(coin) || self.daily_pending.contains(coin) {
             return;
         }
-        let tx = self.tx.clone();
-        let coin = coin.to_string();
-        std::thread::spawn(move || {
-            if let Ok(cs) = api::fetch_candles(&coin, "1d", 2) {
-                if let Some(last) = cs.last() {
-                    let _ = tx.send(Msg::Daily { coin, high: last.high, low: last.low });
-                }
+        // DB first (same trunk): a fresh 1d series already in
+        // SQLite answers without any network request.
+        let cached = self.db.load_candles(coin, "1d", 2);
+        if let Some(last) = cached.last() {
+            if last.ts > now_ms() - tf_millis("1d") * 2 {
+                self.daily_hl.insert(coin.to_string(), (last.high, last.low));
+                return;
             }
-        });
+        }
+        // Otherwise ride the unified history queue (budget,
+        // dedup, DB write); result lands via Msg::Candles.
+        self.daily_pending.insert(coin.to_string());
+        let pts = api::history_points("1d");
+        self.queue_history_if_stale(coin, "1d", pts);
     }
 
     /// Switch timeframe (toolbar buttons, ‹ ›, Q–I, Wall ←/→).
@@ -2072,6 +1991,14 @@ impl App {
                     }
                     if history {
                         self.prefetch_done += 1;
+                        if tf == "1d" && self.daily_pending.remove(&coin) {
+                            if let Ok(cs) = &result {
+                                if let Some(last) = cs.last() {
+                                    self.daily_hl
+                                        .insert(coin.clone(), (last.high, last.low));
+                                }
+                            }
+                        }
                         // Cache fill only: always store, never disturb
                         // the visible wall (even after scope/TF switches).
                         // Incremental rows merge into SQLite by PK.
@@ -2116,9 +2043,6 @@ impl App {
                         }
                     }
                 }
-                Msg::Daily { coin, high, low } => {
-                    self.daily_hl.insert(coin, (high, low));
-                }
                 Msg::UpdateCheck(result) => {
                     let next = match result {
                         Ok(rel) if update::is_newer(&rel.version, env!("CARGO_PKG_VERSION")) => {
@@ -2135,9 +2059,10 @@ impl App {
                         // version button (kept, 2.9.40).
                         self.firework = Some((
                             Instant::now(),
-                            self.version_rect
-                                .map(|r| r.center())
-                                .unwrap_or(egui::Pos2::new(98.0, 700.0)),
+                            self.version_rect.unwrap_or(Rect::from_min_size(
+                                egui::Pos2::new(12.0, 686.0),
+                                Vec2::new(172.0, 30.0),
+                            )),
                         ));
                     }
                 }
@@ -2918,22 +2843,19 @@ impl eframe::App for App {
                 egui::Id::new("firework"),
             ));
             if env_override("FIREWORK").as_deref() == Some("1") {
-                // Preview hook: frozen mid-burst at the toggle.
-                let screen = ctx.screen_rect();
-                let centre = if self.mini {
-                    egui::Pos2::new(96.0, screen.bottom() - 26.0)
-                } else {
-                    self.sidebar_toggle_rect
-                        .map(|r| r.center())
-                        .unwrap_or(egui::Pos2::new(98.0, screen.bottom() - 210.0))
-                };
-                draw_firework(&painter, centre, 0.55, &pal_fw);
-            } else if let Some((started, centre)) = self.firework {
-                let frac = started.elapsed().as_secs_f32() / 0.45;
+                // Preview hook: frozen mid-burst from the
+                // version button frame (2.9.48).
+                let rect = self.version_rect.unwrap_or(Rect::from_min_size(
+                    egui::Pos2::new(12.0, ctx.screen_rect().bottom() - 60.0),
+                    Vec2::new(172.0, 30.0),
+                ));
+                anim::border_firework(&painter, rect, 0.45, &pal_fw);
+            } else if let Some((started, rect)) = self.firework {
+                let frac = started.elapsed().as_secs_f32() / 0.55;
                 if frac >= 1.0 {
                     self.firework = None;
                 } else {
-                    draw_firework(&painter, centre, frac, &pal_fw);
+                    anim::border_firework(&painter, rect, frac, &pal_fw);
                     ctx.request_repaint();
                 }
             }
@@ -4191,58 +4113,30 @@ impl eframe::App for App {
                     // (still inside the 30px row) as the last
                     // resort. No state truncates at the edge.
                     let text_color = if hot { pal.accent } else { pal.muted };
-                    let max_text_w = (avail_w - 24.0).max(40.0);
-                    let measure = |ui: &egui::Ui, t: &str, size: f32| {
-                        ui.fonts(|f| {
-                            f.layout_no_wrap(
-                                t.to_string(),
-                                egui::FontId::proportional(size),
-                                text_color,
-                            )
-                            .size()
-                            .x
-                        })
-                    };
-                    let mut font_size = 12.5f32;
-                    while font_size > 10.0
-                        && measure(ui, &label, font_size) > max_text_w
-                    {
-                        font_size -= 0.5;
-                    }
-                    let lines: Vec<String> =
-                        if measure(ui, &label, font_size) <= max_text_w {
-                            vec![label.clone()]
-                        } else {
-                            // Split at the space nearest the middle.
-                            let mid = label.len() / 2;
-                            let split = label
-                                .char_indices()
-                                .filter(|(_, c)| *c == ' ')
-                                .min_by_key(|(i, _)| i.abs_diff(mid))
-                                .map(|(i, _)| i);
-                            match split {
-                                Some(i) => vec![
-                                    label[..i].to_string(),
-                                    label[i + 1..].to_string(),
-                                ],
-                                None => vec![label.clone()],
-                            }
-                        };
-                    while font_size > 8.5
-                        && lines.iter().any(|l| measure(ui, l, font_size) > max_text_w)
-                    {
-                        font_size -= 0.5;
-                    }
+                    // Fixed font size every state (2.9.48): the
+                    // old auto-shrink made the label jump size
+                    // between states. 10.5pt fits the longest
+                    // short label in the 148px text area.
+                    let font_size = 10.5f32;
+                    let lines = vec![label.clone()];
                     let (vrect, resp) = ui.allocate_exact_size(
-                        Vec2::new(avail_w, 30.0), egui::Sense::click());
+                        Vec2::new(avail_w, 30.0), egui::Sense::click_and_drag());
                     self.version_rect = Some(vrect);
                     let vp = ui.painter_at(vrect);
-                    if resp.hovered() || resp.is_pointer_button_down_on() {
-                        vp.rect_filled(vrect, 8.0, pal.hover_bg);
+                    // Hold-to-check (2.9.48): same dark surface
+                    // + dark overlay as every hold button.
+                    let hold_frac = if matches!(act, Act::Check) {
+                        self.version_hold_at
+                            .map(|t| hold_frac(t.elapsed().as_secs_f32(), HOLD_TOGGLE_SECS))
+                            .unwrap_or(0.0)
+                    } else { 0.0 };
+                    anim::hold_surface(&vp, vrect, hold_frac, hot, &pal);
+                    if matches!(self.update_state, UpdateState::Checking) {
+                        // Checking: button wave (2.9.48), then
+                        // border firework on completion.
+                        anim::checking_wave(&vp, vrect, ui.ctx().input(|i| i.time), &pal);
+                        ui.ctx().request_repaint();
                     }
-                    vp.rect_stroke(vrect, 8.0,
-                        egui::Stroke::new(1.0_f32, pal.border),
-                        egui::StrokeKind::Inside);
                     if lines.len() == 1 {
                         vp.text(
                             egui::Pos2::new(vrect.left() + 12.0, vrect.center().y),
@@ -4272,9 +4166,22 @@ impl eframe::App for App {
                     } else {
                         resp.on_hover_text(tooltip)
                     };
+                    if matches!(act, Act::Check) && resp.is_pointer_button_down_on() {
+                        let start = *self.version_hold_at.get_or_insert_with(Instant::now);
+                        ui.ctx().request_repaint();
+                        if !self.version_hold_fired
+                            && start.elapsed().as_secs_f32() >= HOLD_TOGGLE_SECS
+                        {
+                            self.version_hold_fired = true;
+                            self.start_update_check();
+                        }
+                    } else if !resp.is_pointer_button_down_on() {
+                        self.version_hold_at = None;
+                        self.version_hold_fired = false;
+                    }
                     if resp.clicked() {
                         match act {
-                            Act::Check => self.start_update_check(),
+                            Act::Check => {}
                             Act::Download => {
                                 if let UpdateState::Available(rel) =
                                     std::mem::replace(&mut self.update_state,
@@ -4758,32 +4665,63 @@ impl App {
             }
             _ => { self.header_menu = None; return; }
         }
-        let width = anchor.width().max(150.0);
+        // Pixel-reverse geometry (2.9.48): menu width is
+        // derived, never guessed — max(anchor width, longest
+        // label + check slot 20 + pads 12+12), snapped to whole
+        // points; left edge = anchor left, flipping to anchor
+        // right when it would leave the screen; top = anchor
+        // bottom + 4, flipping above when short of room.
+        // Rows are exactly 32px, inset 4, check at +12, label
+        // at +32 — identical to the settings dropdown.
+        let label_w = options.iter().map(|(l, _, _)| {
+            ctx.fonts(|f| f.layout_no_wrap(l.clone(), egui::FontId::proportional(13.5), pal.text).size().x)
+        }).fold(0.0f32, f32::max);
+        let width = (anchor.width().max(label_w + 44.0)).round();
+        let row_h = 32.0;
+        let height = 8.0 + row_h * options.len() as f32;
+        let screen = ctx.screen_rect();
+        let mut x = anchor.left().round();
+        if x + width > screen.right() - 8.0 {
+            x = (anchor.right() - width).round();
+        }
+        x = x.clamp(screen.left() + 8.0, (screen.right() - 8.0 - width).max(screen.left() + 8.0));
+        let mut y = (anchor.bottom() + 4.0).round();
+        if y + height > screen.bottom() - 8.0 {
+            y = (anchor.top() - 4.0 - height).round();
+        }
         let mut picked: Option<i32> = None;
         let area = egui::Area::new(egui::Id::new("header_menu"))
-            .fixed_pos(egui::pos2(anchor.left(), anchor.bottom() + 4.0))
+            .fixed_pos(egui::pos2(x, y))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(pal.raised_bg)
-                    .stroke(egui::Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(8.0)
-                    .inner_margin(egui::Margin::same(6))
-                    .show(ui, |ui| {
-                        ui.style_mut().spacing.button_padding.x = 10.0;
-                        ui.set_width(width - 12.0);
-                        for (label, selected, id) in &options {
-                            let text = if *selected { format!("\u{2713} {label}") } else { format!("   {label}") };
-                            let resp = ui.add(
-                                egui::Button::new(RichText::new(text).size(13.5)
-                                    .color(if *selected { pal.accent } else { pal.text }))
-                                    .min_size(Vec2::new(width - 12.0, 32.0)),
-                            );
-                            if resp.clicked() {
-                                picked = Some(*id);
-                            }
-                        }
-                    });
+                let (menu, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+                let painter = ui.painter_at(menu);
+                painter.rect_filled(menu, 8.0, pal.raised_bg);
+                painter.rect_stroke(menu, 8.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+                for (i, (label, selected, id)) in options.iter().enumerate() {
+                    let row = Rect::from_min_size(
+                        egui::Pos2::new(menu.left() + 4.0, menu.top() + 4.0 + row_h * i as f32),
+                        Vec2::new(width - 8.0, row_h),
+                    );
+                    let resp = ui.interact(row, ui.id().with(("header-menu-opt", kind, i)), egui::Sense::click());
+                    if resp.hovered() {
+                        painter.rect_filled(row, 6.0, pal.active_bg);
+                    }
+                    if *selected {
+                        painter.text(
+                            egui::Pos2::new(row.left() + 8.0, row.center().y),
+                            egui::Align2::LEFT_CENTER, "\u{2713}",
+                            egui::FontId::proportional(13.5), pal.accent);
+                    }
+                    painter.text(
+                        egui::Pos2::new(row.left() + 28.0, row.center().y),
+                        egui::Align2::LEFT_CENTER, label,
+                        egui::FontId::proportional(13.5),
+                        if *selected { pal.accent } else { pal.text });
+                    if resp.clicked() {
+                        picked = Some(*id);
+                    }
+                }
             });
         if let Some(id) = picked {
             self.header_menu = None;
@@ -5762,7 +5700,7 @@ impl App {
     fn hold_toggle_progress(&self) -> f32 {
         match self.hold_toggle_at {
             Some(at) if !self.hold_toggle_fired => {
-                (at.elapsed().as_secs_f32() / 0.4).clamp(0.0, 1.0)
+                hold_frac(at.elapsed().as_secs_f32(), HOLD_TOGGLE_SECS)
             }
             _ => 0.0,
         }
@@ -5801,16 +5739,7 @@ impl App {
         )));
         let to_mini = anim.to_mini;
         self.win_anim = None;
-        // Small firework where the toggle landed (2.9.40).
-        let screen = ctx.screen_rect();
-        let centre = if to_mini {
-            egui::Pos2::new(96.0, screen.bottom() - 26.0)
-        } else {
-            self.sidebar_toggle_rect
-                .map(|r| r.center())
-                .unwrap_or(egui::Pos2::new(98.0, screen.bottom() - 210.0))
-        };
-        self.firework = Some((Instant::now(), centre));
+        // Mode button: no firework (2.9.48).
         if to_mini {
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
             self.applied_on_top = true;
@@ -6497,94 +6426,13 @@ impl App {
                 if resp.clicked() && !is_cur {
                     clicked_coin = Some(row_coin.clone());
                 }
-                if is_cur {
-                    // Button glow (2.9.36): soft halo around the
-                    // showing button; the progress itself is the
-                    // left-to-right light fill drawn inside the
-                    // button below. Layered accent strokes on
-                    // the unclipped painter so the halo shows
-                    // around the button.
-                    let a = pal.accent;
-                    let glow = ui.painter();
-                    let strength = 0.55 + 0.45 * ease_out_cubic(frac);
-                    for (expand, alpha, width) in
-                        [(3.5_f32, 36.0_f32, 3.0_f32), (2.0, 72.0, 2.5), (0.75, 130.0, 2.0)]
-                    {
-                        let expand = expand + 1.5 * ease_out_cubic(frac);
-                        glow.rect_stroke(
-                            rect.expand(expand),
-                            8.0 + expand,
-                            egui::Stroke::new(
-                                width,
-                                egui::Color32::from_rgba_unmultiplied(
-                                    a.r(),
-                                    a.g(),
-                                    a.b(),
-                                    (alpha * strength) as u8,
-                                ),
-                            ),
-                            egui::StrokeKind::Middle,
-                        );
-                    }
-                }
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 8.0, if is_cur { pal.active_bg } else { pal.cell_bg });
                 if is_cur {
-                    // Left-to-right glowing progress (2.9.36):
-                    // light fills the button from the left edge
-                    // across, width = 10s progress, with a
-                    // bright leading edge — the original sweep,
-                    // not just halo strength. Faint tint marks
-                    // the unfilled remainder.
-                    let a = pal.accent;
-                    painter.rect_filled(
-                        rect,
-                        8.0,
-                        egui::Color32::from_rgba_unmultiplied(
-                            a.r(), a.g(), a.b(), 14,
-                        ),
-                    );
-                    let fill_w = (rect.width() * frac).max(10.0).min(rect.width());
-                    let mut sweep = rect;
-                    sweep.set_width(fill_w);
-                    // Soft body of the light, then a brighter
-                    // core inset from top/bottom.
-                    painter.rect_filled(
-                        sweep,
-                        8.0,
-                        egui::Color32::from_rgba_unmultiplied(
-                            a.r(), a.g(), a.b(), 58,
-                        ),
-                    );
-                    let core = Rect::from_min_max(
-                        egui::Pos2::new(sweep.left() + 1.0, sweep.top() + 3.0),
-                        egui::Pos2::new(sweep.right(), sweep.bottom() - 3.0),
-                    );
-                    painter.rect_filled(
-                        core,
-                        5.0,
-                        egui::Color32::from_rgba_unmultiplied(
-                            a.r(), a.g(), a.b(), 46,
-                        ),
-                    );
-                    // Bright leading edge with soft falloff.
-                    let edge_x = sweep.right() - 1.5;
-                    for (width, alpha) in
-                        [(11.0_f32, 26.0_f32), (7.0, 54.0), (3.0, 225.0)]
-                    {
-                        painter.line_segment(
-                            [
-                                egui::Pos2::new(edge_x, rect.top() + 4.0),
-                                egui::Pos2::new(edge_x, rect.bottom() - 4.0),
-                            ],
-                            egui::Stroke::new(
-                                width,
-                                egui::Color32::from_rgba_unmultiplied(
-                                    a.r(), a.g(), a.b(), alpha as u8,
-                                ),
-                            ),
-                        );
-                    }
+                    // Refined glow progress (2.9.48): layered
+                    // gaussian halo + gradient body, width
+                    // linear in the 10s cycle.
+                    anim::glow_progress(&ui.painter(), rect, frac, pal);
                 }
                 painter.rect_stroke(rect, 8.0,
                     egui::Stroke::new(if is_cur { 1.5_f32 } else { 1.0_f32 },
@@ -7755,6 +7603,12 @@ impl App {
             self.settings.apply_preview_fields(&draft_now);
         }
         if confirmed && applied.page_draft_dirty(self.settings_draft.as_ref().unwrap()) {
+            // Border firework from the confirm button (2.9.48).
+            if let Some(r) = ui.ctx().data(|d| {
+                d.get_temp::<Rect>(egui::Id::new("settings-hold-confirm-rect"))
+            }) {
+                self.firework = Some((Instant::now(), r));
+            }
             let draft = self.settings_draft.clone().unwrap();
             let draft = &draft;
             self.settings.apply_page_draft(draft);

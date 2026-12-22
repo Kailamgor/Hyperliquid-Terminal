@@ -1,18 +1,15 @@
-# Hyperliquid Terminal 2.9.47
+# Hyperliquid Terminal 2.9.48
 
 Hyperliquid 多圖牆桌面終端（Rust egui + wgpu，單一 exe，Windows 11 x64）。
 雙擊 `HyperliquidTerminal.exe` 就開，唔使安裝 runtime。未簽名，SmartScreen 彈提示時撳「其他資訊 → 仍要執行」。
 
-## 今版更新（2.9.47）
+## 今版更新（2.9.48）
 
-- **量柱平方根縮放**：Wall 量柱高度 = √(成交量 ÷ 窗口最大成交量) × 1000；設定「量柱顏色」可揀跟紅綠／跟紅藍／跟主題色。
-- **所有 hold-to-change 還原舊動畫**：線性填充；底部三掣 Back／Restore／Applied 舊樣式。
-- **統一 Icon**：全 mode 左上（Dock／Dashboard 標題列、側欄品牌位）直接用 exe icon A 版本身像素，唔係另畫近似版。
-- **Dock 跑馬燈上下居中**：五格 ticker 喺圖表同底部行之間上下居中，上下間距均勻（各 6px），唔再貼住底部行。
-- **icon 圓點縮細**：exe icon 同標題 logo 折線右上圓環半徑改 A 版（512 圖 r22），多尺寸 ico 重新嵌入。
-- **整體新界面**：全 app 一套設計語言——同一條表面階梯（底／側欄／卡／浮起／凹槽）、同一種 hairline、圓角 8、同一套字體層次（幣名／價／百分比／標籤），標題列、跑馬燈、側欄、頂部控制、Wall 卡、List、Single、設定、Dock、選單、狀態列全部跟同一規矩，光暗兩色一致。強調色只用喺焦點／選中／即時，唔再有大嚿實色 teal：設定 segmented／toggle、側欄選中、語言／主題選中全部改做淡染底加強調邊加強調字。
-- **icon 全面轉新**：Dashboard 同 Dock 標題列、側欄品牌位，全部用 exe icon 折線量柱設計（深色 tile、折線 ring 端點、紅綠量柱），標題列放大到睇得清（22px／Dock 20px），模式改做小 pill；舊實色方塊全 app 冇晒，Wall／List／Single／設定每一頁都係同一粒。
-- 其餘照舊：Dock 螢幕同六個位置自己揀、Dashboard 喺 Dock 螢幕最大化、Dock 版面（頂部資訊一行含窗口%、全闊 16:9 圖表、五格 ticker）、hover Market／TF／Points、hold to change、唔要光點、右鍵圖標選單、填充唔穿模、設定 Hermes 置中四種控件、亮色淺灰、weight 預算 99%、增量攞蠟燭。
+- **動畫風格統一整理**：所有 hold-to-change 同一深色底掣＋深色 overlay 左到右線性掃過（舊動畫）；mode 按鈕唔放煙花，煙花改由按鈕框邊爆出（設定確認、version checking 完成）；version 掣長按檢查、固定字體唔跳動，checking 掣面波浪動畫；Dock showing 發光精修（多層柔光暈＋漸變，唔再粗糙色帶）。
+- **Dropdown 像素反推**：選單闊度由掣闊同最長標籤量度反推、左右邊對齊掣、超出螢幕自動翻邊，行高 32px、✓ 槽同標籤位全 app 一致。
+- **數據路徑統一**：DB 預載、預測預載、日高低全部同一條隊列／預算／DB 寫入主幹，冇分叉直連；預載唔再俾畫面刷新餓死（有預算盈餘就交錯補）。
+- 開源動畫架構參考 egui_animate／egui_animation（MIT OR Apache-2.0）同 ConfettiKit（MIT）模式自寫，見 NOTICE。
+
 
 ## 功能
 

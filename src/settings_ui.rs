@@ -9,6 +9,7 @@
 //! caller, which shows a small "saved" hint.
 
 use crate::i18n::T;
+use crate::anim;
 use crate::theme;
 use egui::{Color32, Pos2, Rect, RichText, Sense, Ui, Vec2};
 use hyperliquid_terminal::model::{Scope, TIMEFRAMES};
@@ -571,24 +572,26 @@ fn dropdown(
     let mut union = rect;
     if open {
         ui.add_space(4.0);
-        let list_h = SEG_H * options.len() as f32;
+        // Same pixel-reverse geometry as header dropdown
+        // (2.9.48): 32px rows inset 4, check +12, label +32.
+        let list_h = 8.0 + 32.0 * options.len() as f32;
         let (list, _) = ui.allocate_exact_size(Vec2::new(total_w, list_h), Sense::hover());
         let painter = ui.painter_at(list);
         painter.rect_filled(list, 8.0, pal.raised_bg);
         painter.rect_stroke(list, 8.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
         for (i, (value, label)) in options.iter().enumerate() {
             let row_r = Rect::from_min_size(
-                Pos2::new(list.left(), list.top() + SEG_H * i as f32),
-                Vec2::new(total_w, SEG_H),
+                Pos2::new(list.left() + 4.0, list.top() + 4.0 + 32.0 * i as f32),
+                Vec2::new(total_w - 8.0, 32.0),
             );
             let r = ui.interact(row_r, ui.id().with(("dropdown-opt", salt, i)), Sense::click());
             let active = *current == *value;
             if r.hovered() {
-                painter.rect_filled(row_r.shrink(2.0), 6.0, pal.active_bg);
+                painter.rect_filled(row_r, 6.0, pal.active_bg);
             }
             if active {
                 painter.text(
-                    Pos2::new(row_r.left() + 12.0, row_r.center().y),
+                    Pos2::new(row_r.left() + 8.0, row_r.center().y),
                     egui::Align2::LEFT_CENTER,
                     "✓",
                     egui::FontId::proportional(13.0),
@@ -596,7 +599,7 @@ fn dropdown(
                 );
             }
             painter.text(
-                Pos2::new(row_r.left() + 32.0, row_r.center().y),
+                Pos2::new(row_r.left() + 28.0, row_r.center().y),
                 egui::Align2::LEFT_CENTER,
                 *label,
                 egui::FontId::proportional(13.0),
@@ -678,21 +681,10 @@ fn hold_action_button(
         .0
         .map(|start| hyperliquid_terminal::settings::hold_progress(start, now))
         .unwrap_or(0.0);
-    // Track + progress fill, radius 8 like every other frame.
-    painter.rect_filled(rect, 8.0, pal.hover_bg);
-    if progress > 0.0 {
-        let fill = Rect::from_min_size(
-            rect.min,
-            Vec2::new(rect.width() * progress, rect.height()),
-        );
-        painter.rect_filled(fill, 8.0, pal.accent);
-    }
-    painter.rect_stroke(
-        rect,
-        8.0,
-        egui::Stroke::new(1.0_f32, if accent_border { pal.accent } else { pal.border }),
-        egui::StrokeKind::Inside,
-    );
+    // Unified hold surface (2.9.48): dark base, dark overlay
+    // sweep, same as mode/version buttons.
+    anim::hold_surface(&painter, rect, progress, accent_border, pal);
+    ui.data_mut(|d| d.insert_temp(egui::Id::new(format!("{id_str}-rect")), rect));
     let color = if enabled { pal.text } else { pal.muted };
     painter.text(
         Pos2::new(rect.center().x, rect.center().y - 7.0),
