@@ -245,12 +245,13 @@ impl eframe::App for App {
             if right { self.settings_return_sel_right = true; }
             if esc {
                 self.settings_return_popup = false;
+                self.settings_popup_restore = false;
             } else if enter {
-                self.settings_return_popup = false;
-                if !self.settings_return_sel_right {
-                    let target = self.settings_return_view;
-                    self.settings_exit_armed = true;
-                    self.switch_view(target);
+                if self.settings_return_sel_right {
+                    self.settings_return_popup = false;
+                    self.settings_popup_restore = false;
+                } else {
+                    self.confirm_settings_popup();
                 }
             }
             ctx.input_mut(|i| {
@@ -259,6 +260,74 @@ impl eframe::App for App {
                         | egui::Key::ArrowRight | egui::Key::Enter
                         | egui::Key::Escape, .. }));
             });
+        }
+        // Settings shortcut stop (2.10.3): inside Settings
+        // every shortcut is dead and any leave attempt pops
+        // the return popup immediately — Tab key (press, not
+        // hold), F1-F4 (F4 included), Esc, Space, letters,
+        // digits, +/-, mouse back/forward. The attempt's
+        // destination is kept for the popup confirm.
+        if self.view == View::Settings && !self.settings_return_popup && !self.mini {
+            let (tab_p, f1, f2, f3, f4, esc_p, space_p, digit_p, pm_p, typed_p, back_p, fwd_p, shift_p) =
+                ctx.input(|i| (
+                    i.key_pressed(egui::Key::Tab),
+                    i.key_pressed(egui::Key::F1),
+                    i.key_pressed(egui::Key::F2),
+                    i.key_pressed(egui::Key::F3),
+                    i.key_pressed(egui::Key::F4),
+                    i.key_pressed(egui::Key::Escape),
+                    i.key_pressed(egui::Key::Space),
+                    [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4]
+                        .iter().any(|k| i.key_pressed(*k)),
+                    i.key_pressed(egui::Key::Plus)
+                        || i.key_pressed(egui::Key::Equals)
+                        || i.key_pressed(egui::Key::Minus),
+                    i.events.iter().any(|e| matches!(e,
+                        egui::Event::Text(s) if s.chars().any(|c| c.is_ascii_alphanumeric()))),
+                    i.pointer.button_clicked(egui::PointerButton::Extra1),
+                    i.pointer.button_clicked(egui::PointerButton::Extra2),
+                    i.modifiers.shift,
+                ));
+            if tab_p || f1 || f2 || f3 || f4 || esc_p || space_p
+                || digit_p || pm_p || typed_p || back_p || fwd_p
+            {
+                let target = if f1 {
+                    View::Wall
+                } else if f2 {
+                    View::List
+                } else if f3 {
+                    View::Focus
+                } else if tab_p {
+                    match tab_cycle_page(
+                        &self.settings.sidebar_order,
+                        TabPage::Settings,
+                        if shift_p { -1 } else { 1 },
+                    ) {
+                        TabPage::Wall => View::Wall,
+                        TabPage::List => View::List,
+                        TabPage::Single => View::Focus,
+                        TabPage::Settings => self.settings_return_view,
+                    }
+                } else {
+                    self.settings_return_view
+                };
+                self.open_settings_return_popup(target);
+                self.tab_down_at = None;
+                self.esc_down_at = None;
+                self.last_esc_at = None;
+                self.hold_toggle_at = None;
+                self.hold_toggle_source = 0;
+                self.hold_toggle_fired = false;
+                ctx.input_mut(|i| {
+                    i.events.retain(|e| !matches!(e,
+                        egui::Event::Key { .. }
+                        | egui::Event::Text(_)
+                        | egui::Event::PointerButton {
+                            button: egui::PointerButton::Extra1
+                                | egui::PointerButton::Extra2, ..
+                        }));
+                });
+            }
         }
         // Esc gesture (2.9.3): short tap unwinds one layer on
         // release, Esc Esc (two short taps within 600ms) lands
@@ -453,12 +522,11 @@ impl eframe::App for App {
                     match classify_tab(held, !tab_down) {
                         TabGesture::LongPress => {
                             if self.view == View::Settings {
-                                // Hold Tab in Settings = go-back
-                                // popup (2.10.1), default left
-                                // 返回; cheatsheet elsewhere.
+                                // Tab in Settings = return popup
+                                // at once (2.10.3); no cheatsheet.
                                 if tab_down && !self.settings_return_popup {
-                                    self.settings_return_popup = true;
-                                    self.settings_return_sel_right = false;
+                                    let target = self.settings_return_view;
+                                    self.open_settings_return_popup(target);
                                 }
                                 self.cheatsheet = false;
                             } else {
@@ -475,7 +543,10 @@ impl eframe::App for App {
                             // skipped); Shift+Tab backwards.
                             // One tap switches page at once —
                             // no sidebar-focus/Enter step.
-                            if !self.mini {
+                            if self.view == View::Settings {
+                                let target = self.settings_return_view;
+                                self.open_settings_return_popup(target);
+                            } else if !self.mini {
                                 let cur = match self.view {
                                     View::Wall => TabPage::Wall,
                                     View::List => TabPage::List,
@@ -947,10 +1018,21 @@ impl eframe::App for App {
                     let painter = ui.painter_at(rect);
                     // Bottom toggle row, same look as Dock/sidebar.
                     let row_h = 36.0;
+                    // Mini row = Dock mode cell (2.10.2):
+                    // same width as a ticker cell and same
+                    // 16px side margin as the Dock content,
+                    // so the toggle does not jump on landing.
                     let row = egui::Rect::from_min_size(
-                        egui::Pos2::new(rect.left(), rect.bottom() - row_h),
+                        egui::Pos2::new(
+                            rect.left() + if self.mini { 6.0 } else { 0.0 },
+                            rect.bottom() - row_h,
+                        ),
                         Vec2::new(
-                            if self.mini { 172.0 } else { rect.width().min(196.0) },
+                            if self.mini {
+                                (DOCK_W - 32.0 - 24.0) / 5.0
+                            } else {
+                                rect.width().min(196.0)
+                            },
                             row_h,
                         ),
                     );
@@ -994,55 +1076,7 @@ impl eframe::App for App {
                 .show(ctx, |ui| self.ui_mini(ui, &pal, &texts));
             self.ui_cheatsheet(ctx, &pal, &texts);
             self.record_frame(frame_start);
-            if self.settings_return_popup {
-            let zh = self.settings.lang == Lang::Zh;
-            let mut choice: Option<bool> = None; // false=返回 true=留低
-            egui::Window::new(if zh { "離開設定" } else { "Leave Settings" })
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.label(if zh {
-                        "未確認改動會還原。"
-                    } else {
-                        "Unconfirmed changes will revert."
-                    });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        for (right, label) in [
-                            (false, if zh { "返回" } else { "Back" }),
-                            (true, if zh { "留低" } else { "Stay" }),
-                        ] {
-                            let selected =
-                                self.settings_return_sel_right == right;
-                            let btn = egui::Button::new(
-                                RichText::new(label).strong().size(13.5))
-                                .min_size(Vec2::new(110.0, 34.0))
-                                .stroke(if selected {
-                                    egui::Stroke::new(2.0, pal.accent)
-                                } else {
-                                    egui::Stroke::new(1.0, pal.border)
-                                });
-                            if ui.add(btn).clicked() {
-                                choice = Some(right);
-                            }
-                        }
-                    });
-                    ui.label(RichText::new(if zh {
-                        "←→ 選擇 · Enter 確認"
-                    } else {
-                        "Left/Right select · Enter confirm"
-                    }).color(pal.muted).size(11.0));
-                });
-            if let Some(right) = choice {
-                self.settings_return_popup = false;
-                if !right {
-                    let target = self.settings_return_view;
-                    self.settings_exit_armed = true;
-                    self.switch_view(target);
-                }
-            }
-        }
+            self.ui_settings_return_popup(ctx, &pal);
         self.screenshot_hook(ctx, live);
             return;
         }
@@ -1115,14 +1149,18 @@ impl eframe::App for App {
                                 };
                                 let next = tab_step_page(
                                     &self.settings.sidebar_order, cur, dir);
-                                // Sidebar wheel out of Settings
-                                // pops the return popup (2.10.1)
+                                // Sidebar wheel in Settings pops
+                                // the return popup at once
+                                // (2.10.3), either direction,
                                 // instead of switching.
-                                if self.view == View::Settings
-                                    && next != TabPage::Settings
-                                {
-                                    self.settings_return_popup = true;
-                                    self.settings_return_sel_right = false;
+                                if self.view == View::Settings {
+                                    let target = match next {
+                                        TabPage::Wall => View::Wall,
+                                        TabPage::List => View::List,
+                                        TabPage::Single => View::Focus,
+                                        TabPage::Settings => self.settings_return_view,
+                                    };
+                                    self.open_settings_return_popup(target);
                                     break;
                                 }
                                 self.focus_zone = None;
@@ -1339,6 +1377,13 @@ impl eframe::App for App {
                         // Mouse hold-to-toggle (2.9.23): press
                         // and hold the row 400ms; a click alone
                         // does nothing.
+                        if self.view == View::Settings
+                            && resp.is_pointer_button_down_on()
+                            && !self.settings_return_popup
+                        {
+                            let target = self.settings_return_view;
+                            self.open_settings_return_popup(target);
+                        }
                         if resp.is_pointer_button_down_on() {
                             if self.hold_toggle_source == 0 {
                                 self.hold_toggle_at = Some(Instant::now());
@@ -1613,9 +1658,9 @@ impl eframe::App for App {
                                 "Up/Down · Enter · +/- points · Tab page · L Wall"
                             },
                             View::Settings => if zh {
-                                "Tab 切頁 · F1-F4 模式 · Esc Esc 多圖牆"
+                                "快捷鍵已停 · 離開會彈窗確認 · ←→＋Enter"
                             } else {
-                                "Tab page · F1-F4 modes · Esc Esc Wall"
+                                "Shortcuts off · leaving asks first · Left/Right + Enter"
                             },
                         }
                     };
@@ -1765,6 +1810,7 @@ impl eframe::App for App {
             self.ui_picker(ctx, &pal, &texts);
         }
         self.ui_cheatsheet(ctx, &pal, &texts);
+        self.ui_settings_return_popup(ctx, &pal);
         self.ui_resize_handles(ctx);
         self.record_frame(frame_start);
 

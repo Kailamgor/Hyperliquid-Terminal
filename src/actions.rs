@@ -805,23 +805,58 @@ impl App {
         }
     }
 
+    /// Open the Settings return popup (2.10.3): every leave
+    /// attempt lands here immediately — Back click, other
+    /// sidebar items, Tab, sidebar wheel, F1-F4, Esc, mouse
+    /// back. Default selection is the left 返回; confirming
+    /// goes to `target` (the entry page when the attempt had
+    /// no destination of its own).
+    pub(crate) fn open_settings_return_popup(&mut self, target: View) {
+        self.settings_return_target = if target == View::Settings {
+            self.settings_return_view
+        } else {
+            target
+        };
+        self.settings_return_sel_right = false;
+        self.settings_popup_restore = false;
+        self.settings_return_popup = true;
+        self.cheatsheet = false;
+        self.pending_letter = None;
+        self.focus_zone = None;
+    }
+
+    /// Confirm the Settings popup (left choice): Restore
+    /// discards the draft and reverts the preview; otherwise
+    /// leave to the popup target, arming the one-shot gate
+    /// so switch_view reverts unconfirmed edits on the way.
+    pub(crate) fn confirm_settings_popup(&mut self) {
+        self.settings_return_popup = false;
+        if self.settings_popup_restore {
+            self.settings_popup_restore = false;
+            if let Some(backup) = self.settings_backup.clone() {
+                self.settings_draft = Some(backup.clone());
+                self.settings.apply_preview_fields(&backup);
+            }
+        } else {
+            let target = self.settings_return_target;
+            self.settings_exit_armed = true;
+            self.switch_view(target);
+        }
+    }
+
     pub(crate) fn switch_view(&mut self, target: View) {
-        // Settings lock (2.10.1): once inside Settings, the
-        // only way out is hold-Back (which arms the exit).
-        // Tab loop, F1-F4, Esc-Esc and sidebar buttons all
-        // funnel through here and are sealed.
+        // Settings lock (2.10.3): shortcuts stop inside
+        // Settings; any leave attempt (Tab loop, F1-F3,
+        // Esc-Esc, sidebar buttons, L) funnels through here
+        // and pops the return popup at once instead of
+        // switching or only hinting in the status bar.
         if self.view == View::Settings && target != View::Settings {
             if !self.settings_exit_armed {
-                self.status_msg = if self.settings.lang
-                    == hyperliquid_terminal::settings::Lang::Zh
-                {
-                    "長按返回或長按 Tab 離開設定".to_string()
-                } else {
-                    "Hold Back or hold Tab to leave Settings".to_string()
-                };
+                self.open_settings_return_popup(target);
                 return;
             }
             self.settings_exit_armed = false;
+            self.settings_return_popup = false;
         }
         if self.view != target {
             // Remember where Settings was entered from so the

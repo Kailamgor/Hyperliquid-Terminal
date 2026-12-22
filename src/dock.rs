@@ -84,9 +84,13 @@ impl App {
         // is short (148px, 2.9.31) — hint and clock share the
         // rest of the row instead of one full-width toggle.
         let full = ui.max_rect();
+        // Mode cell width == first ticker cell width
+        // (2.10.2): five cells, 6px gaps, full content
+        // width -- one formula for both rows.
+        let cell_w = (full.width() - 6.0 * 4.0) / 5.0;
         let toggle_rect = Rect::from_min_size(
             egui::Pos2::new(full.left(), full.bottom() - 34.0),
-            Vec2::new(172.0, 34.0),
+            Vec2::new(cell_w, 34.0),
         );
         let drag = ui.interact(full, ui.id().with("mini_drag"), egui::Sense::drag());
         if drag.drag_started() {
@@ -109,7 +113,16 @@ impl App {
         // = 515.
         let info_h = 27.0;
         let chart_w = full.width().max(160.0);
-        let chart_h = chart_w * 9.0 / 16.0;
+        // Two gaps around the ticker cut ~75% (2.10.2):
+        // was ~10.4px each (42px band, 30px strip centred),
+        // now 2.6px each; the freed height goes to the
+        // chart, pulled down to fill. Reverse-derived:
+        // chart_h = content - info - 6 - gap - strip
+        // - gap - bottom row.
+        let ticker_gap = 2.6;
+        let strip_h = 30.0;
+        let chart_h = (full.height() - info_h - 6.0 - ticker_gap - strip_h - ticker_gap - 34.0)
+            .max(120.0);
         let chart_x = full.left();
         let chart_y = full.top() + info_h + 6.0;
         // ---- Showing coin, price, chart ----
@@ -332,17 +345,10 @@ impl App {
         // line each: -1, showing, +1, +2, +3 left to
         // right; showing always slot two. 2.9.36:
         // progress is the original left-to-right glow.
-        // 2.9.47: ticker centred vertically between the
-        // chart and the bottom row (Yip: too close to the
-        // bottom row, blank pixels above). Strip back to
-        // 30px; the 42px band between chart bottom and
-        // bottom-row top splits into equal 6px gaps above
-        // and below at design size, computed from the
-        // actual rects so it stays centred at any scale.
-        let strip_h = 30.0;
-        let band_top = chart_y + chart_h;
-        let band_bottom = full.bottom() - 34.0;
-        let strip_top = band_top + ((band_bottom - band_top) - strip_h) / 2.0;
+        // 2.10.2: gaps above/below the strip cut ~75%
+        // (2.6px each), chart pulled down into the freed
+        // height; strip bottom + gap = bottom row top.
+        let strip_top = chart_y + chart_h + ticker_gap;
         let strip = Rect::from_min_size(
             egui::Pos2::new(full.left(), strip_top),
             Vec2::new(full.width(), strip_h),
@@ -356,8 +362,10 @@ impl App {
             // frame; single-line label auto-fits below so
             // long names never truncate.
             let gap = 6.0;
-            let cell_w = (strip.width() - gap * (window.len() as f32 - 1.0))
-                / window.len() as f32;
+            // Same cell_w as the mode cell (2.10.2); with a
+            // short pool the cells keep that width instead
+            // of stretching.
+            let cell_w = cell_w;
             let cell_h = strip.height();
             for (slot, &idx) in window.iter().enumerate() {
                 let (rank, row_coin, pct) = &pool_rows[idx];
@@ -436,7 +444,7 @@ impl App {
         let rect = Rect::from_min_size(
             egui::Pos2::new(full.left(), full.bottom() - 34.0),
             Vec2::new(full.width(), 34.0));
-        let toggle = Rect::from_min_size(rect.min, Vec2::new(172.0, 34.0));
+        let toggle = Rect::from_min_size(rect.min, Vec2::new(cell_w, 34.0));
         let resp = ui.interact(toggle, ui.id().with("dock_toggle"), egui::Sense::click());
         let painter = ui.painter_at(rect);
         let hold_frac = self.hold_toggle_progress();

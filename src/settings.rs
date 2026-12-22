@@ -415,21 +415,18 @@ pub struct Settings {
     /// Dock monitor (2.9.44): stored work-rect key "l,t,r,b"
     /// physical px; empty = rightmost (old default).
     pub dock_monitor: String,
-    /// Dock anchor corner (2.10.0, four corners only):
-    /// 0 top-left, 2 top-right, 3 bottom-left, 5 bottom-right
-    /// (legacy centre values 1/4 migrate to the right corner).
-    /// Default 2 (top-right).
+    /// Dock anchor (2.10.2, right side only): 2 top-right,
+    /// 5 bottom-right. Legacy left/centre values migrate to
+    /// the right corner on the same row. Default 2.
     pub dock_anchor: i64,
 }
 
-/// Four corners only (2.10.0): legacy centre anchors
-/// (1 top-centre, 4 bottom-centre) migrate to the right
-/// corner on the same row; anything else clamps to corners.
+/// Right side only (2.10.2): top-right (2) / bottom-right
+/// (5). Legacy left and centre anchors migrate to the
+/// right corner on the same row.
 pub fn normalize_dock_anchor(v: i64) -> i64 {
     match v {
-        0 => 0,
-        3 => 3,
-        5 => 5,
+        3 | 4 | 5 => 5,
         _ => 2,
     }
 }

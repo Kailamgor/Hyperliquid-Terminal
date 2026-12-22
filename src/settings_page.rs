@@ -93,12 +93,17 @@ impl App {
             }
             SettingsAction::ExportCsv => self.export_csv(),
             SettingsAction::Back => {
-                // Hold-Back is the only Settings exit (2.10.1):
-                // arm the one-shot gate, then switch_view
-                // reverts the unconfirmed preview.
+                // Back click (2.10.3): popup first, confirm
+                // leaves to the entry page.
                 let target = self.settings_return_view;
-                self.settings_exit_armed = true;
-                self.switch_view(target);
+                self.open_settings_return_popup(target);
+            }
+            SettingsAction::Restore => {
+                // Restore click (2.10.3): same popup, restore
+                // flavour; confirm discards the draft.
+                self.settings_popup_restore = true;
+                self.settings_return_sel_right = false;
+                self.settings_return_popup = true;
             }
             SettingsAction::None => {}
         }

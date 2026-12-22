@@ -13,9 +13,26 @@ pub(crate) fn draw_mode_toggle(
     pal: &theme::Palette,
 ) {
     anim::hold_surface(painter, rect, hold_frac, on, pal);
+    // Narrow cell (Dock mode cell = ticker cell, 2.10.2):
+    // glyph and label shrink to fit, never overflow.
+    let narrow = rect.width() < 150.0;
+    let glyph_x = if narrow { 13.0 } else { 17.0 };
+    let label_x = if narrow { 24.0 } else { 30.0 };
+    let mut font_pt = 13.0;
+    let avail = (rect.width() - label_x - 6.0).max(20.0);
+    loop {
+        let w = painter
+            .layout_no_wrap(label.to_string(), egui::FontId::proportional(font_pt), pal.text)
+            .size()
+            .x;
+        if w <= avail || font_pt <= 9.0 {
+            break;
+        }
+        font_pt *= (avail / w).clamp(0.85, 0.98);
+    }
     // Mode glyph: window outline with a filled corner block.
     let glyph = Rect::from_center_size(
-        egui::Pos2::new(rect.left() + 17.0, rect.center().y),
+        egui::Pos2::new(rect.left() + glyph_x, rect.center().y),
         Vec2::splat(13.0),
     );
     painter.rect_stroke(glyph, 3.0, egui::Stroke::new(1.4_f32, pal.accent), egui::StrokeKind::Inside);
@@ -25,10 +42,10 @@ pub(crate) fn draw_mode_toggle(
     );
     painter.rect_filled(block, 1.5, pal.accent);
     painter.text(
-        egui::Pos2::new(rect.left() + 30.0, rect.center().y),
+        egui::Pos2::new(rect.left() + label_x, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        egui::FontId::proportional(13.0),
+        egui::FontId::proportional(font_pt),
         pal.text,
     );
 }

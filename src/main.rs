@@ -1,6 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-//! Hyperliquid Terminal 2.10.1 — Wall / List / Single modes,
+//! Hyperliquid Terminal 2.10.3 — Wall / List / Single modes,
 //! watchlist, full-market search, sorting, funding/OI, mini mode,
 //! layout memory, RPG keyboard loop. (Formerly HLWall.)
 //! Pure Rust: egui + eframe (wgpu GPU renderer), rusqlite (bundled SQLite),
@@ -33,7 +33,7 @@ use hyperliquid_terminal::api;
 use hyperliquid_terminal::update::{self, Release, VersionButtonState};
 use hyperliquid_terminal::db::{default_db_path, Db};
 use hyperliquid_terminal::model::{
-    clamp_window, cycle_tf, hold_frac, HOLD_TOGGLE_SECS, ease_out_cubic, cycle_tf_wrap, dock_anchor_pos_exact, dock_window_indices, pick_dock_monitor, mini_next_idx, MINI_POOL, DOCK_W, DOCK_H, lerp_rect, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
+    clamp_window, cycle_tf, hold_frac, HOLD_TOGGLE_SECS, ease_out_cubic, cycle_tf_wrap, dock_anchor_phys, dock_anchor_pos_exact, dock_window_indices, pick_dock_monitor, mini_next_idx, MINI_POOL, DOCK_W, DOCK_H, lerp_rect, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
     MIN_WINDOW_H, MIN_WINDOW_W,
     classify_first_letter, classify_tab, move_sidebar_item, move_wall_cursor, move_watchlist, wall_cell_at,
     resolve_pending_letter, search_markets, secs_to_next_funding, sort_items, tf_millis,
@@ -167,6 +167,14 @@ pub(crate) struct App {
     /// Left/Right select, Enter confirms, Esc stays.
     pub(crate) settings_return_popup: bool,
     pub(crate) settings_return_sel_right: bool,
+    /// Destination confirmed from the return popup (2.10.3):
+    /// the page the leave attempt aimed at (sidebar item,
+    /// Tab next page, F1-F3), or the entry page for Back /
+    /// Tab / F4 / wheel attempts with no other target.
+    pub(crate) settings_return_target: View,
+    /// Same popup, Restore flavour (2.10.3): confirming
+    /// discards the draft instead of leaving the page.
+    pub(crate) settings_popup_restore: bool,
     /// Last theme/accent pushed into egui visuals, so preview
     /// and revert both re-apply without explicit call sites.
     pub(crate) applied_visuals: Option<(bool, i64)>,
@@ -314,6 +322,10 @@ pub(crate) struct App {
     /// True once this Dock entry has been corrected onto
     /// the anchor spot (2.9.44); reset on every toggle.
     pub(crate) dock_landed: bool,
+    /// Landing correction attempts this Dock entry (2.10.2):
+    /// pin_dock keeps correcting until size+position verify
+    /// on the anchor, capped so an OS clamp cannot loop.
+    pub(crate) dock_pin_tries: u8,
     /// 2.9.24 header dropdown list: kind (1 market, 2 TF,
     /// 3 points/candles, 4 grid, 25 sort) + anchor button rect.
     /// Click opens the list to pick from; hover wheel unchanged.

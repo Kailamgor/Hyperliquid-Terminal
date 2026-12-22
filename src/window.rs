@@ -353,31 +353,63 @@ impl App {
         }
     }
 
-    /// Dock landing correction (2.9.44): once per entry,
-    /// after the shrink animation, if the window settled
-    /// off the authoritative anchor spot (DPI rescale while
-    /// crossing monitors), nudge it exactly onto the spot.
-    /// Then leave it alone -- free drag inside the session
-    /// still works, and the next entry lands on the anchor
-    /// again instead of wherever it was left, so position
-    /// can never walk away transition by transition.
+    /// Dock landing correction (2.10.2): keep correcting
+    /// until the window VERIFIES on the anchor, instead of
+    /// the old one-shot nudge that marked landed before
+    /// size/DPI settled and left the Dock clipped or off
+    /// the screen (crossing monitors changes the scale
+    /// mid-animation, so a points position computed before
+    /// the crossing lands multiplied by the new scale).
+    /// On Windows the final word is native: SetWindowPos
+    /// in whole physical pixels reverse-derived from the
+    /// chosen monitor's work-area right edge (right-top /
+    /// right-bottom only), clamped inside the work area,
+    /// verified with GetWindowRect. Capped attempts so an
+    /// OS clamp cannot loop forever; free drag after
+    /// landing still works, next entry re-anchors.
     pub(crate) fn pin_dock(&mut self, ctx: &egui::Context) {
         if !self.mini || self.win_anim.is_some() || self.dock_landed {
             return;
         }
-        let inner = ctx.screen_rect().size();
-        if (inner.x - DOCK_W).abs() > 1.0 || (inner.y - DOCK_H).abs() > 1.0 {
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(DOCK_W, DOCK_H)));
-        }
         if ctx.input(|i| i.pointer.primary_down()) {
             return; // dragging: leave it alone
         }
-        let Some(outer) = ctx.input(|i| i.viewport().outer_rect) else { return };
-        let (tx, ty) = self.dock_target_pos(ctx, outer.width(), outer.height());
-        if (outer.min.x - tx).abs() > 0.75 || (outer.min.y - ty).abs() > 0.75 {
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(tx, ty)));
+        self.dock_pin_tries = self.dock_pin_tries.saturating_add(1);
+        let inner = ctx.screen_rect().size();
+        let size_ok = (inner.x - DOCK_W).abs() <= 1.0 && (inner.y - DOCK_H).abs() <= 1.0;
+        if !size_ok {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(DOCK_W, DOCK_H)));
         }
-        self.dock_landed = true;
+        #[cfg(windows)]
+        {
+            let (work_phys, tp) = self.dock_monitor_phys(ctx);
+            let w_phys = (DOCK_W * tp).round() as i32;
+            let h_phys = (DOCK_H * tp).round() as i32;
+            let (tx, ty) = dock_anchor_phys(work_phys, w_phys, h_phys, self.settings.dock_anchor, tp);
+            if let Some(rect) = native_window_rect() {
+                if rect == (tx, ty, tx + w_phys, ty + h_phys) && size_ok {
+                    self.dock_landed = true;
+                    return;
+                }
+                native_set_window_rect(tx, ty, w_phys, h_phys);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+                let (tx, ty) = self.dock_target_pos(ctx, outer.width(), outer.height());
+                if size_ok && (outer.min.x - tx).abs() <= 0.75 && (outer.min.y - ty).abs() <= 0.75 {
+                    self.dock_landed = true;
+                    return;
+                }
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(tx, ty)));
+            }
+        }
+        if self.dock_pin_tries >= 120 {
+            self.dock_landed = true; // OS refuses: stop, never loop
+            return;
+        }
+        ctx.request_repaint();
     }
 
     /// Hold-to-toggle progress 0..1 (2.9.23): Space held or
@@ -477,6 +509,7 @@ impl App {
         };
         if self.mini {
             self.dock_landed = false;
+            self.dock_pin_tries = 0;
             self.mini = false;
             // Restore the exact task left behind (2.9.4): mini
             // coin cycling must not move the main task.
@@ -557,6 +590,7 @@ impl App {
             }
             self.mini = true;
             self.dock_landed = false;
+            self.dock_pin_tries = 0;
             self.mini_cycle_at = Instant::now();
             self.mini_wheel_accum = 0.0;
             // Mini is exempt from the 980x640 floor.
@@ -764,3 +798,99 @@ impl App {
 
 }
 
+/// Own top-level window handle (Windows): enumerate
+/// windows, match this process + the app title, so a
+/// second instance is never moved by mistake.
+#[cfg(windows)]
+fn native_hwnd() -> *mut core::ffi::c_void {
+    #[repr(C)]
+    struct Find {
+        pid: u32,
+        hwnd: *mut core::ffi::c_void,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: *mut core::ffi::c_void, data: isize) -> i32 {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetWindowThreadProcessId(hwnd: *mut core::ffi::c_void, pid: *mut u32) -> u32;
+            fn IsWindowVisible(hwnd: *mut core::ffi::c_void) -> i32;
+            fn GetWindowTextLengthW(hwnd: *mut core::ffi::c_void) -> i32;
+            fn GetWindowTextW(hwnd: *mut core::ffi::c_void, buf: *mut u16, max: i32) -> i32;
+        }
+        let find = &mut *(data as *mut Find);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != find.pid || IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 || len > 64 {
+            return 1;
+        }
+        let mut buf = [0u16; 65];
+        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), 65);
+        if n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == "Hyperliquid Terminal" {
+            find.hwnd = hwnd;
+            return 0;
+        }
+        1
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            cb: unsafe extern "system" fn(*mut core::ffi::c_void, isize) -> i32,
+            data: isize,
+        ) -> i32;
+    }
+    let mut find = Find { pid: std::process::id(), hwnd: core::ptr::null_mut() };
+    unsafe { EnumWindows(enum_cb, &mut find as *mut Find as isize) };
+    find.hwnd
+}
+
+/// Current outer rect in physical pixels (Windows).
+#[cfg(windows)]
+fn native_window_rect() -> Option<(i32, i32, i32, i32)> {
+    #[repr(C)]
+    struct WinRect { left: i32, top: i32, right: i32, bottom: i32 }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowRect(hwnd: *mut core::ffi::c_void, rect: *mut WinRect) -> i32;
+    }
+    let hwnd = native_hwnd();
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut r = WinRect { left: 0, top: 0, right: 0, bottom: 0 };
+    if unsafe { GetWindowRect(hwnd, &mut r) } == 0 {
+        return None;
+    }
+    Some((r.left, r.top, r.right, r.bottom))
+}
+
+/// Move+size the window in whole physical pixels
+/// (Windows), bypassing egui points/scale conversion --
+/// the conversion is what threw the Dock off-screen
+/// when the DPI scale changed mid-animation.
+#[cfg(windows)]
+fn native_set_window_rect(x: i32, y: i32, w: i32, h: i32) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowPos(
+            hwnd: *mut core::ffi::c_void,
+            after: *mut core::ffi::c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+    }
+    let hwnd = native_hwnd();
+    if hwnd.is_null() {
+        return;
+    }
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    unsafe {
+        SetWindowPos(hwnd, core::ptr::null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
+    };
+}

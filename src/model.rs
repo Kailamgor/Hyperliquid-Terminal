@@ -675,11 +675,19 @@ pub fn rightmost_work_area(areas: &[(f32, f32, f32, f32)]) -> Option<(f32, f32, 
     })
 }
 
-/// Dock placement (2.9.30): top-right corner of the work area,
-/// 12pt margin.
+/// Dock corner margin (2.10.3): 30 PHYSICAL pixels from
+/// the right edge and the same 30 from the top (or bottom)
+/// edge — the corner sits on a 45-degree diagonal, equal
+/// distance both ways, independent of DPI scale. Top and
+/// bottom reserve is that same 30px.
+pub const DOCK_CORNER_MARGIN_PX: i32 = 30;
+
+/// Dock placement: top-right corner of the work area,
+/// 30px equal margins (45-degree corner).
 pub fn dock_top_right_pos(work: (f32, f32, f32, f32), w: f32, _h: f32) -> (f32, f32) {
     let (left, top, right, _bottom) = work;
-    ((right - w - 12.0).max(left), top + 12.0)
+    let m = DOCK_CORNER_MARGIN_PX as f32;
+    ((right - w - m).max(left), top + m)
 }
 
 /// Exact Dock placement (2.9.34): mixed-DPI monitors made the
@@ -708,14 +716,39 @@ pub fn dock_top_right_pos_exact(
     let (left, top, right, _bottom) = work_phys;
     let tp = target_ppp.max(0.5);
     let cp = current_ppp.max(0.5);
-    let x_phys = (right - (outer_w + 12.0) * tp).max(left).round();
-    let y_phys = (top + 12.0 * tp).round();
+    let m = DOCK_CORNER_MARGIN_PX as f32;
+    let x_phys = (right - outer_w * tp - m).max(left).round();
+    let y_phys = (top + m).round();
     (x_phys / cp, y_phys / cp)
 }
 
-/// Dock anchor (2.9.44): six spots on the chosen monitor --
-/// 0 top-left, 1 top-centre, 2 top-right, 3 bottom-left,
-/// 4 bottom-centre, 5 bottom-right.
+/// Dock anchor (2.10.2): right side only on the chosen
+/// monitor -- 2 top-right, 5 bottom-right. Pixel
+/// reverse-derived from the work area's right edge:
+/// x = right - 30px - outer width, y = top + 30px or
+/// bottom - 30px - outer height (45-degree equal corner
+/// distance, 2.10.3), all in target-monitor physical
+/// pixels, rounded whole, clamped inside.
+/// Physical-pixel Dock anchor (2.10.2): reverse-derived
+/// from the work area right edge, clamped fully inside
+/// the work area so the Dock can never land off-screen.
+/// Returns whole physical pixels for SetWindowPos.
+pub fn dock_anchor_phys(
+    work_phys: (f32, f32, f32, f32),
+    w_phys: i32,
+    h_phys: i32,
+    anchor: i64,
+    _target_ppp: f32,
+) -> (i32, i32) {
+    let (left, top, right, bottom) = work_phys;
+    // 30 physical px both ways, scale-independent (2.10.3).
+    let m = DOCK_CORNER_MARGIN_PX;
+    let x = (right as i32 - m - w_phys).clamp(left as i32, (right as i32 - w_phys).max(left as i32));
+    let y_raw = if anchor >= 3 { bottom as i32 - m - h_phys } else { top as i32 + m };
+    let y = y_raw.clamp(top as i32, (bottom as i32 - h_phys).max(top as i32));
+    (x, y)
+}
+
 pub fn dock_anchor_pos_exact(
     work_phys: (f32, f32, f32, f32),
     outer_w: f32,
@@ -726,25 +759,22 @@ pub fn dock_anchor_pos_exact(
 ) -> (f32, f32) {
     let (left, top, right, bottom) = work_phys;
     let tp = target_ppp.max(0.5);
-    let cp = current_ppp.max(0.5);
-    let w_phys = outer_w * tp;
-    let h_phys = outer_h * tp;
-    let m = 12.0 * tp;
-    let x_phys = match anchor.clamp(0, 5) % 3 {
-        0 => left + m,
-        1 => (left + right - w_phys) / 2.0,
-        _ => right - w_phys - m,
-    }
-    .clamp(left, (right - w_phys).max(left))
-    .round();
-    let y_phys = if anchor.clamp(0, 5) < 3 {
-        top + m
-    } else {
-        bottom - h_phys - m
-    }
-    .clamp(top, (bottom - h_phys).max(top))
-    .round();
-    (x_phys / cp, y_phys / cp)
+    let _ = current_ppp;
+    let (x_phys, y_phys) = dock_anchor_phys(
+        (left, top, right, bottom),
+        (outer_w * tp).round() as i32,
+        (outer_h * tp).round() as i32,
+        anchor,
+        tp,
+    );
+    // Points at the TARGET monitor's scale (2.10.2): the
+    // old physical/current-scale conversion overshot off
+    // the screen when the scale changed mid-animation --
+    // the final OuterPosition got multiplied by the new
+    // scale. Target-scale points land exact once the
+    // window is on the target monitor, and pin_dock's
+    // native SetWindowPos fixes the physical rect anyway.
+    (x_phys as f32 / tp, y_phys as f32 / tp)
 }
 
 /// Pick the user's Dock monitor (2.9.44) by its stored work
@@ -1313,31 +1343,31 @@ mod tests {
         ];
         assert_eq!(rightmost_work_area(&areas), Some((1920.0, 0.0, 3840.0, 1040.0)));
         assert_eq!(rightmost_work_area(&[]), None);
-        // Dock top-right of the rightmost screen, 12pt margin.
-        assert_eq!(dock_top_right_pos((1920.0, 0.0, 3840.0, 1040.0), 380.0, 268.0), (3448.0, 12.0));
+        // Dock top-right, 30px equal margins (45-degree corner).
+        assert_eq!(dock_top_right_pos((1920.0, 0.0, 3840.0, 1040.0), 380.0, 268.0), (3430.0, 30.0));
         // Exact placement (2.9.34), same scale: plain corner.
         assert_eq!(
             dock_top_right_pos_exact((1920.0, 0.0, 3840.0, 1040.0), 380.0, 1.0, 1.0),
-            (3448.0, 12.0)
+            (3430.0, 30.0)
         );
         // Mixed DPI: target 150%, window coming from 100%.
-        // Physical x = 3840 - 392*1.5 = 3252, sent as points at
-        // the current 100% scale; right margin stays 12pt at
-        // the target scale (18 physical px), nothing clipped.
+        // Physical x = 3840 - 380*1.5 - 30 = 3240, sent as points
+        // at the current 100% scale; margins stay 30 physical
+        // px both ways at any scale, nothing clipped.
         assert_eq!(
             dock_top_right_pos_exact((1920.0, 0.0, 3840.0, 1560.0), 380.0, 1.5, 1.0),
-            (3252.0, 18.0)
+            (3240.0, 30.0)
         );
         // Once landed (current == target) it is the logical
         // corner of the 1280pt-wide work area.
         assert_eq!(
             dock_top_right_pos_exact((1920.0, 0.0, 3840.0, 1560.0), 380.0, 1.5, 1.5),
-            (2168.0, 12.0)
+            (2160.0, 20.0)
         );
         // Invisible frame border counts in the outer width.
         assert_eq!(
             dock_top_right_pos_exact((0.0, 0.0, 1920.0, 1040.0), 396.0, 1.0, 1.0),
-            (1512.0, 12.0)
+            (1494.0, 30.0)
         );
     }
 
@@ -2394,15 +2424,23 @@ mod focus_loop_tests {
     }
 
     #[test]
-    fn dock_anchor_six_spots_and_monitor_pick() {
+    fn dock_anchor_right_side_and_monitor_pick() {
         let work = (1920.0, 0.0, 3840.0, 1040.0);
-        // 660x515 dock, 12pt margin, ppp 1.
-        assert_eq!(dock_anchor_pos_exact(work, 660.0, 515.0, 0, 1.0, 1.0), (1932.0, 12.0));
-        assert_eq!(dock_anchor_pos_exact(work, 660.0, 515.0, 1, 1.0, 1.0), (2550.0, 12.0));
-        assert_eq!(dock_anchor_pos_exact(work, 660.0, 515.0, 2, 1.0, 1.0), (3168.0, 12.0));
-        assert_eq!(dock_anchor_pos_exact(work, 660.0, 515.0, 3, 1.0, 1.0), (1932.0, 513.0));
-        assert_eq!(dock_anchor_pos_exact(work, 660.0, 515.0, 4, 1.0, 1.0), (2550.0, 513.0));
-        assert_eq!(dock_anchor_pos_exact(work, 660.0, 515.0, 5, 1.0, 1.0), (3168.0, 513.0));
+        // 660x515 dock, 30px margins, ppp 1: right edge
+        // 3840-30-660=3150; bottom 1040-30-515=495.
+        assert_eq!(dock_anchor_pos_exact(work, 660.0, 515.0, 2, 1.0, 1.0), (3150.0, 30.0));
+        assert_eq!(dock_anchor_pos_exact(work, 660.0, 515.0, 5, 1.0, 1.0), (3150.0, 495.0));
+        // Legacy left/centre values land right too.
+        assert_eq!(dock_anchor_pos_exact(work, 660.0, 515.0, 0, 1.0, 1.0), (3150.0, 30.0));
+        assert_eq!(dock_anchor_pos_exact(work, 660.0, 515.0, 3, 1.0, 1.0), (3150.0, 495.0));
+        // Mixed DPI: target 1.5x. Physical x=3840-990-30
+        // =2820, y=30; target-scale points 1880/20.
+        assert_eq!(dock_anchor_pos_exact(work, 660.0, 515.0, 2, 1.5, 1.0), (1880.0, 20.0));
+        // Bottom-right physical y=1040-773-30=237 (515*1.5
+        // rounds 773); points 237/1.5=158.
+        assert_eq!(dock_anchor_pos_exact(work, 660.0, 515.0, 5, 1.5, 1.0), (1880.0, 158.0));
+        // Physical clamp: oversized dock pins to work left/top.
+        assert_eq!(dock_anchor_phys((0.0, 0.0, 800.0, 600.0), 990, 773, 5, 1.5), (0, 0));
         let areas = vec![(0.0, 0.0, 1920.0, 1040.0), work];
         assert_eq!(pick_dock_monitor(&areas, "0,0,1920,1040"), Some(areas[0]));
         assert_eq!(pick_dock_monitor(&areas, ""), Some(work));

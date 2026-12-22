@@ -69,6 +69,73 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(50));
     }
 
+
+    /// Settings confirm popup (2.10.3): drawn in BOTH Dock
+    /// and Dashboard — the 2.10.1 block sat inside the mini
+    /// branch only, so in Dashboard the popup state flipped
+    /// but nothing ever appeared. Left choice (返回/復原)
+    /// is the default selection, right 留低 stays;
+    /// Left/Right + Enter handled in frame.rs.
+    pub(crate) fn ui_settings_return_popup(&mut self, ctx: &egui::Context, pal: &theme::Palette) {
+        if !self.settings_return_popup {
+            return;
+        }
+        let zh = self.settings.lang == Lang::Zh;
+        let restore = self.settings_popup_restore;
+        let mut choice: Option<bool> = None; // false=confirm true=留低
+        egui::Window::new(if restore {
+            if zh { "復原改動" } else { "Restore changes" }
+        } else if zh { "離開設定" } else { "Leave Settings" })
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(if restore {
+                    if zh { "未確認改動會棄掉，還原做已保存版本。" }
+                    else { "Unconfirmed changes will be discarded." }
+                } else if zh {
+                    "未確認改動會還原。"
+                } else {
+                    "Unconfirmed changes will revert."
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    for (right, label) in [
+                        (false, if restore {
+                            if zh { "復原" } else { "Restore" }
+                        } else if zh { "返回" } else { "Back" }),
+                        (true, if zh { "留低" } else { "Stay" }),
+                    ] {
+                        let selected = self.settings_return_sel_right == right;
+                        let btn = egui::Button::new(
+                            RichText::new(label).strong().size(13.5))
+                            .min_size(Vec2::new(110.0, 34.0))
+                            .stroke(if selected {
+                                egui::Stroke::new(2.0, pal.accent)
+                            } else {
+                                egui::Stroke::new(1.0, pal.border)
+                            });
+                        if ui.add(btn).clicked() {
+                            choice = Some(right);
+                        }
+                    }
+                });
+                ui.label(RichText::new(if zh {
+                    "←→ 選擇 · Enter 確認"
+                } else {
+                    "Left/Right select · Enter confirm"
+                }).color(pal.muted).size(11.0));
+            });
+        if let Some(right) = choice {
+            if right {
+                self.settings_return_popup = false;
+                self.settings_popup_restore = false;
+            } else {
+                self.confirm_settings_popup();
+            }
+        }
+    }
+
     /// Cheatsheet overlay: shown while Tab is held
     /// (>=400ms), hides on release. Non-interactive, never
     /// traps the UI; Esc also clears it via panel precedence

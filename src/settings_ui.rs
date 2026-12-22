@@ -22,9 +22,12 @@ pub enum SettingsAction {
     None,
     ClearData,
     ExportCsv,
-    /// Hold-Back completed (2.9.28): leave the settings page
-    /// (unconfirmed preview reverts on the way out).
+    /// Back clicked (2.10.3, no hold): open the return
+    /// popup; confirming leaves (preview reverts).
     Back,
+    /// Restore clicked (2.10.3, no hold): open the restore
+    /// popup; confirming discards the draft.
+    Restore,
 }
 
 const SEG_H: f32 = 30.0;
@@ -708,6 +711,39 @@ fn hold_action_button(
     fired
 }
 
+/// Click-to-popup action button (2.10.3): Back / Restore
+/// no longer hold — a plain click opens the confirm popup.
+/// Same dark surface, no progress sweep.
+fn click_action_button(
+    ui: &mut Ui,
+    pal: &theme::Palette,
+    label: &str,
+    hint: &str,
+    enabled: bool,
+    width: f32,
+) -> bool {
+    let size = Vec2::new(width.max(0.0), 38.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let painter = ui.painter_at(rect);
+    anim::hold_surface(&painter, rect, 0.0, false, pal);
+    let color = if enabled { pal.text } else { pal.muted };
+    painter.text(
+        Pos2::new(rect.center().x, rect.center().y - 7.0),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(14.0),
+        color,
+    );
+    painter.text(
+        Pos2::new(rect.center().x, rect.center().y + 9.0),
+        egui::Align2::CENTER_CENTER,
+        hint,
+        egui::FontId::proportional(10.5),
+        pal.muted,
+    );
+    enabled && resp.clicked()
+}
+
 /// Returns (edited, confirmed, action). Edits go into the
 /// draft `s`; nothing applies until `confirmed` (Hold to
 /// confirm, 2.9.17). `applied` is only read for dirty state
@@ -782,22 +818,22 @@ fn draw_column(
     ui.add_space(8.0);
     let (back, restore, confirm) = match (s.lang, dirty) {
         (Lang::Zh, true) => (
-            ("返回", "長按返回，未確認會還原"),
-            ("復原", "長按復原未確認改動"),
+            ("返回", "撳返回，未確認會還原"),
+            ("復原", "撳復原未確認改動"),
             ("長按確認保存", "預覽中，離開唔保存會還原"),
         ),
         (Lang::Zh, false) => (
-            ("返回", "長按返回"),
+            ("返回", "撳返回"),
             ("復原", "冇未確認改動"),
             ("已套用", "冇未確認改動"),
         ),
         (Lang::En, true) => (
-            ("Back", "Hold to go back; edits revert"),
-            ("Restore", "Hold to restore edits"),
+            ("Back", "Click to go back; edits revert"),
+            ("Restore", "Click to restore edits"),
             ("Hold to confirm", "Previewing; leaving reverts"),
         ),
         (Lang::En, false) => (
-            ("Back", "Hold to go back"),
+            ("Back", "Click to go back"),
             ("Restore", "No unconfirmed changes"),
             ("Applied", "No unconfirmed changes"),
         ),
@@ -1087,12 +1123,13 @@ fn draw_column(
                 }
             });
             row(ui, texts.dock_anchor, texts.desc_dock_anchor, |ui, w| {
-                // Four corners only (2.10.0), reverse-derived
-                // from the monitor work area corners.
-                let labels: [(i32, &str); 4] = if s.lang == Lang::Zh {
-                    [(0, "上左"), (2, "上右"), (3, "下左"), (5, "下右")]
+                // Right side only (2.10.2): top-right /
+                // bottom-right, pixel reverse-derived from
+                // the chosen monitor's work-area right edge.
+                let labels: [(i32, &str); 2] = if s.lang == Lang::Zh {
+                    [(2, "右上"), (5, "右下")]
                 } else {
-                    [(0, "Top-left"), (2, "Top-right"), (3, "Bottom-left"), (5, "Bottom-right")]
+                    [(2, "Top-right"), (5, "Bottom-right")]
                 };
                 let mut idx = hyperliquid_terminal::settings::normalize_dock_anchor(s.dock_anchor) as i32;
                 if dropdown(ui, &pal, "dock_anchor", &mut idx, &labels, w) {
@@ -1116,16 +1153,14 @@ fn draw_column(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.add_space(((bar_w - group_w) / 2.0).max(0.0));
-        if hold_action_button(ui, &pal, "settings-hold-back", back.0, back.1, true, false, btn_w) {
+        // Back / Restore: click opens the confirm popup
+        // (2.10.3, hold cancelled for both). Confirm stays
+        // hold-to-save.
+        if click_action_button(ui, &pal, back.0, back.1, true, btn_w) {
             action = SettingsAction::Back;
         }
-        if hold_action_button(
-            ui, &pal, "settings-hold-restore", restore.0, restore.1, dirty, false, btn_w,
-        ) {
-            // Discard the draft back to the confirmed snapshot;
-            // `changed` makes the caller revert the live preview.
-            *s = applied.clone();
-            changed = true;
+        if click_action_button(ui, &pal, restore.0, restore.1, dirty, btn_w) {
+            action = SettingsAction::Restore;
         }
         confirmed = hold_action_button(
             ui, &pal, "settings-hold-confirm", confirm.0, confirm.1, dirty, dirty, btn_w,
