@@ -305,16 +305,16 @@ pub fn all_markets(crypto: Vec<Market>, xyz: Vec<Market>) -> Vec<TickerItem> {
 /// Mini mode pool size (2.9.25): HL Top 48 by 24h volume.
 pub const MINI_POOL: usize = 48;
 
-/// Dock window size: enlarged 1.25x overall in 2.9.38
-/// (475x353, content geometry + fonts scaled by DOCK_SCALE),
-/// then widened to a 2.39:1 cinematic ratio in 2.9.39
-/// (717x300) at the user's request — wider chart and ticker
-/// cells, slightly shorter. Landing is unchanged: top-right
-/// of the rightmost monitor, computed backwards from that
-/// corner (dock_top_right_pos_exact).
-pub const DOCK_SCALE: f32 = 1.25;
-pub const DOCK_W: f32 = 717.0; // 2.39 * DOCK_H
-pub const DOCK_H: f32 = 300.0;
+/// Dock window size 660x515 (1.28:1, 2.9.43): one-line
+/// info bar on top (incl. window %), full-width 16:9
+/// chart (644x362), five ticker cells flat in one
+/// horizontal single-line strip under it, bottom
+/// toggle/hint/clock row. Freely draggable; position is
+/// recorded in the DB and restored, defaulting to the
+/// top-right corner (dock_top_right_pos_exact) only when
+/// never moved.
+pub const DOCK_W: f32 = 660.0;
+pub const DOCK_H: f32 = 515.0; // 660 / 1.28 (2.9.43)
 
 /// Next index in the mini Top-48 pool. `cur` is None when the
 /// current coin sits outside the pool: stepping forward lands
@@ -613,7 +613,7 @@ impl PriceAlert {
 
 /// Main-window minimum size (2.8.1): below this the sidebar +
 /// header + wall/list columns overlap, so the window simply
-/// refuses to shrink further. Dock mode is exempt (475x353).
+/// refuses to shrink further. Dock mode is exempt (660x462).
 pub const MIN_WINDOW_W: f32 = 980.0;
 pub const MIN_WINDOW_H: f32 = 640.0;
 
@@ -1146,9 +1146,8 @@ mod tests {
 #[test]
     fn mini_pool_top48() {
         assert_eq!(MINI_POOL, 48);
-        // Dock 2.39:1 cinematic ratio (2.9.39), wider overall.
-        assert!((DOCK_W / DOCK_H - 2.39).abs() < 0.001);
-        assert_eq!(DOCK_SCALE, 1.25);
+        // Dock overall 1.28:1 (2.9.43), full-width 16:9 chart.
+        assert!((DOCK_W / DOCK_H - 1.28).abs() < 0.002);
         // Checking dot rides the rounded border smoothly
         // (2.9.38): consecutive arc-length steps never jump,
         // and corner points sit on the radius-8 arc (inside

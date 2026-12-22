@@ -657,7 +657,7 @@ fn hold_action_button(
     if progress > 0.0 {
         let fill = Rect::from_min_size(
             rect.min,
-            Vec2::new(rect.width() * progress, rect.height()),
+            Vec2::new(rect.width() * hyperliquid_terminal::model::ease_out_cubic(progress), rect.height()),
         );
         painter.rect_filled(fill, 8.0, pal.accent);
     }
@@ -667,6 +667,11 @@ fn hold_action_button(
         egui::Stroke::new(1.0_f32, if accent_border { pal.accent } else { pal.border }),
         egui::StrokeKind::Inside,
     );
+    if fired {
+        // Completion firework (2.9.40), same small burst as
+        // the mode toggle landing.
+        crate::draw_firework(&painter, rect.center(), 0.35, pal);
+    }
     let color = if enabled { pal.text } else { pal.muted };
     painter.text(
         Pos2::new(rect.center().x, rect.center().y - 7.0),
@@ -788,7 +793,9 @@ fn draw_column(
         // (2.9.6): raw available width put cards/toggles under
         // the scrollbar and past the right edge on Win11 DPI
         // scaling; reserve generously, controls size from this.
-        let w = (ui.available_width() - 28.0).max(0.0);
+        // 18pt reserve (2.9.42): scrollbar sits just right
+        // of the card instead of floating detached.
+        let w = (ui.available_width() - 18.0).max(0.0);
         ui.set_width(w);
         ui.set_max_width(w);
 
