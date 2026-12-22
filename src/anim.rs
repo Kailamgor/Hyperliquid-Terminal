@@ -16,7 +16,7 @@
 
 use crate::theme::Palette;
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, Vec2};
-use hyperliquid_terminal::model::{ease_out_cubic, smoothstep};
+use hyperliquid_terminal::model::ease_out_cubic;
 
 fn rgba(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a.clamp(0.0, 255.0) as u8)
@@ -97,68 +97,6 @@ pub fn checking_wave(painter: &egui::Painter, rect: Rect, time: f64, pal: &Palet
         Stroke::new(1.0_f32, rgba(a, 70.0 + 90.0 * breathe)),
         StrokeKind::Inside,
     );
-}
-
-/// Showing-cell glow progress (2.9.48 refinement): the old
-/// three hard halo rings + flat fill read as coarse bands.
-/// Now: many-layer gaussian halo, horizontal gradient body
-/// (smoothstep alpha per 2px strip), soft vertical falloff and
-/// a feathered leading edge. Width stays linear in time (it
-/// encodes remaining seconds); only intensity eases.
-pub fn glow_progress(painter: &egui::Painter, rect: Rect, frac: f32, pal: &Palette) {
-    let a = pal.accent;
-    let f = frac.clamp(0.0, 1.0);
-    let strength = 0.45 + 0.55 * ease_out_cubic(f);
-    // Halo: 7 layers, alpha falling off smoothly outward.
-    for i in 0..7 {
-        let t = i as f32 / 6.0;
-        let expand = 0.6 + 4.6 * t + 1.2 * ease_out_cubic(f);
-        let alpha = 52.0 * (1.0 - t).powi(2) * strength;
-        painter.rect_stroke(
-            rect.expand(expand),
-            8.0 + expand,
-            Stroke::new(1.6_f32, rgba(a, alpha)),
-            StrokeKind::Middle,
-        );
-    }
-    // Body gradient inside the cell.
-    let inner = rect.shrink(1.0);
-    let fill_w = (inner.width() * f).max(6.0).min(inner.width());
-    let edge = inner.left() + fill_w;
-    let strip = 2.0;
-    let mut x = inner.left();
-    while x < edge {
-        let u = (x - inner.left()) / inner.width().max(1.0);
-        // Brighter toward the leading edge, feathered at the tip.
-        let tip = smoothstep(((edge - x) / 14.0).clamp(0.0, 1.0));
-        let alpha = (16.0 + 44.0 * smoothstep(u / f.max(0.02))) * tip * strength;
-        let r = Rect::from_min_max(
-            Pos2::new(x, inner.top()),
-            Pos2::new((x + strip).min(edge), inner.bottom()),
-        );
-        painter.rect_filled(r, 0.0, rgba(a, alpha));
-        x += strip;
-    }
-    // Vertical sheen: bright core fading to top/bottom edges.
-    for (inset, alpha) in [(7.0_f32, 26.0_f32), (4.5, 18.0), (2.0, 10.0)] {
-        let core = Rect::from_min_max(
-            Pos2::new(inner.left() + 1.0, inner.top() + inset),
-            Pos2::new(edge, inner.bottom() - inset),
-        );
-        if core.height() > 1.0 {
-            painter.rect_filled(core, 5.0, rgba(a, alpha * strength));
-        }
-    }
-    // Feathered leading edge.
-    for (off, alpha, w) in [(-5.0_f32, 36.0_f32, 5.0_f32), (-2.5, 80.0, 3.0), (-0.75, 215.0, 1.5)] {
-        let ex = edge + off;
-        if ex > inner.left() + 2.0 {
-            painter.line_segment(
-                [Pos2::new(ex, inner.top() + 3.5), Pos2::new(ex, inner.bottom() - 3.5)],
-                Stroke::new(w, rgba(a, alpha * strength)),
-            );
-        }
-    }
 }
 
 /// Deterministic pseudo-random in 0..1 from a seed (ConfettiKit

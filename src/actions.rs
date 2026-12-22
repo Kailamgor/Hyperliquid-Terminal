@@ -1,0 +1,898 @@
+//! User actions: picker/list state, scope, update check, keys, export.
+//! Split from main.rs in 2.10.0; behaviour unchanged.
+
+use crate::*;
+
+impl App {
+    pub(crate) fn picker_visible_items(&self) -> (Vec<TickerItem>, usize) {
+        let Some(scope) = self.picker_open else {
+            return (Vec::new(), 0);
+        };
+        if self.picker_watch {
+            self.list_rows(None, &self.picker_query)
+        } else {
+            self.list_rows(Some(scope), &self.picker_query)
+        }
+    }
+
+    /// Shared row builder for picker + List mode. `scope` None =
+    /// watchlist tab (manual order unless a sort is chosen).
+    pub(crate) fn list_rows(&self, scope: Option<Scope>, query: &str) -> (Vec<TickerItem>, usize) {
+        if !query.trim().is_empty() {
+            let (mut hits, total) = search_markets(&self.all_markets, query, usize::MAX);
+            if self.settings.sort_mode != SortMode::Volume
+                && self.settings.sort_mode != SortMode::Custom
+            {
+                sort_items(&mut hits, self.settings.sort_mode);
+            }
+            return (hits, total);
+        }
+        match scope {
+            Some(scope) => {
+                // Full market (2.9.3): HL = Crypto+xyz combined
+                // (~393), Crypto/xyz = whole dex, not Top 48.
+                // all_markets already carries combined rank.
+                let mut items: Vec<TickerItem> = match scope {
+                    Scope::Hl => self.all_markets.clone(),
+                    Scope::Crypto | Scope::Xyz => self.all_markets.iter()
+                        .filter(|i| i.source == scope).cloned().collect(),
+                };
+                if items.is_empty() {
+                    items = self.top48_lists[scope.index()].clone();
+                }
+                let mode = if self.settings.sort_mode == SortMode::Custom {
+                    SortMode::Volume
+                } else {
+                    self.settings.sort_mode
+                };
+                sort_items(&mut items, mode);
+                let n = items.len();
+                (items, n)
+            }
+            None => {
+                // Watchlist: stored manual order, live data joined
+                // from the full universe; coins not loaded yet show
+                // as placeholders so the list never loses entries.
+                let mut items: Vec<TickerItem> = self
+                    .settings
+                    .watchlist
+                    .iter()
+                    .map(|coin| {
+                        self.all_markets
+                            .iter()
+                            .find(|t| &t.market.coin == coin)
+                            .cloned()
+                            .unwrap_or_else(|| TickerItem {
+                                market: Market {
+                                    coin: coin.clone(),
+                                    price: 0.0,
+                                    prev_day_px: 0.0,
+                                    day_volume: 0.0,
+                                    funding: 0.0,
+                                    open_interest: 0.0,
+                                    day_high: 0.0,
+                                    day_low: 0.0,
+                                },
+                                source: if coin.starts_with("xyz:") {
+                                    Scope::Xyz
+                                } else {
+                                    Scope::Crypto
+                                },
+                                rank: 0,
+                            })
+                    })
+                    .collect();
+                if self.settings.sort_mode != SortMode::Custom {
+                    sort_items(&mut items, self.settings.sort_mode);
+                }
+                let n = items.len();
+                (items, n)
+            }
+        }
+    }
+
+    pub(crate) fn picker_filtered_coins(&self) -> Vec<String> {
+        self.picker_visible_items()
+            .0
+            .iter()
+            .map(|t| t.market.coin.clone())
+            .collect()
+    }
+
+    /// Star toggle (picker / List rows / wall right-click / Single
+    /// header): persists to DB immediately.
+    pub(crate) fn toggle_watch(&mut self, coin: &str) {
+        toggle_watchlist(&mut self.settings.watchlist, coin);
+        self.settings.save(&self.db);
+    }
+
+    pub(crate) fn set_sort_mode(&mut self, mode: SortMode) {
+        if self.settings.sort_mode != mode {
+            self.settings.sort_mode = mode;
+            self.settings.save(&self.db);
+            self.picker_sel = 0;
+        }
+    }
+
+    /// Shared handling for list/picker row actions. `pick_scope`
+    /// is the wall scope a Pick should follow.
+    pub(crate) fn handle_row_action(&mut self, action: Option<RowAction>, pick_scope: Scope) {
+        match action {
+            Some(RowAction::Pick(coin, _)) => self.pick_coin(pick_scope, coin),
+            Some(RowAction::ToggleWatch(coin)) => self.toggle_watch(&coin),
+            Some(RowAction::MoveWatch(coin, dir)) => {
+                move_watchlist(&mut self.settings.watchlist, &coin, dir);
+                self.settings.save(&self.db);
+            }
+            Some(RowAction::Sort(mode)) => self.set_sort_mode(mode),
+            Some(RowAction::OpenHl(coin)) => open_hl_page(&coin),
+            Some(RowAction::Pin(coin)) => {
+                self.picker_open = None;
+                self.open_coin_candle(coin);
+            }
+            None => {}
+        }
+    }
+
+    /// Open/switch/close the coin picker for a market, resetting
+    /// search + highlight. Same market again toggles it closed.
+    pub(crate) fn toggle_picker(&mut self, scope: Scope) {
+        let was_watch = self.picker_watch;
+        self.picker_watch = false;
+        self.picker_open = if self.picker_open == Some(scope) && !was_watch {
+            None
+        } else {
+            Some(scope)
+        };
+        if self.picker_open.is_some() {
+            self.panel_opened_at = Instant::now();
+        }
+        self.picker_query.clear();
+        self.picker_sel = 0;
+        self.picker_scroll_to_sel = true;
+        self.top48_wanted = true;
+        if self.picker_open.is_some() && self.top48_lists[scope.index()].is_empty() {
+            self.last_meta_at = None;
+            self.request_meta();
+        }
+    }
+
+    /// Key 4 / header button: watchlist picker, same list UI
+    /// as 1/2/3 (arrows + Enter + Esc + search).
+    pub(crate) fn toggle_watch_picker(&mut self) {
+        if self.picker_open.is_some() && self.picker_watch {
+            self.picker_open = None;
+            self.picker_watch = false;
+        } else {
+            self.picker_open = Some(Scope::Hl);
+            self.picker_watch = true;
+            self.panel_opened_at = Instant::now();
+            self.top48_wanted = true;
+        }
+        self.picker_query.clear();
+        self.picker_sel = 0;
+        self.picker_scroll_to_sel = true;
+    }
+
+    /// Pick a coin from a market's Top-48 list (picker dropdown,
+    /// Top-48 page): the wall scope follows the picked market, then
+    pub(crate) fn pick_coin(&mut self, scope: Scope, coin: String) {
+        self.picker_open = None;
+        self.picker_query.clear();
+        // Cross-market search pick: if the coin lives on the other
+        // dex and the picker market doesn't contain it, the wall
+        // scope follows the coin's own market; HL contains both.
+        let scope = if scope == Scope::Hl {
+            scope
+        } else if let Some(item) = self.all_markets.iter().find(|t| t.market.coin == coin) {
+            if item.source == scope { scope } else { item.source }
+        } else {
+            scope
+        };
+        self.top48_scope = scope;
+        self.list_watch_tab = false;
+        if self.scope != scope {
+            self.scope = scope;
+            self.pinned_focus_coin = Some(coin.clone());
+            self.on_scope_or_tf_changed();
+        }
+        self.open_coin_candle(coin);
+    }
+
+    /// Full volume ranking for the current 1/2/3 filter (2.9.22):
+    /// 1 HL = Crypto+xyz combined, 2 Crypto, 3 xyz — the digits
+    /// are only Wall/List filters. Wall cells stay Top 24; the
+    /// coin button, Single arrows and picker use this full list.
+    pub(crate) fn full_ranked_coins(&self) -> Vec<String> {
+        if self.wall_watch {
+            return self.settings.watchlist.clone();
+        }
+        let mut coins: Vec<String> = self.all_markets.iter()
+            .filter(|t| self.scope == Scope::Hl || t.source == self.scope)
+            .map(|t| t.market.coin.clone())
+            .collect();
+        if coins.is_empty() {
+            coins = self.markets.iter().take(WALL_COUNT)
+                .map(|m| m.coin.clone()).collect();
+        }
+        coins
+    }
+
+    /// Rank label for the header coin button: position in the
+    /// full filtered ranking (a pinned coin beyond the wall
+    /// Top 24 shows its real rank, e.g. #137, not #25).
+    pub(crate) fn focus_rank_label(&self) -> usize {
+        if let Some(m) = self.markets.get(self.focus_idx) {
+            let coins = self.full_ranked_coins();
+            if let Some(i) = coins.iter().position(|c| c == &m.coin) {
+                return i + 1;
+            }
+        }
+        self.focus_idx + 1
+    }
+
+    /// Step the focus coin through the FULL ranking (2.9.22),
+    /// wrapping at both ends. Inside Top 24 the wall cursor and
+    /// page follow; beyond 24 the coin is pinned after the wall
+    /// pool so Wall cells remain Top 24 untouched.
+    pub(crate) fn step_focus_full_rank(&mut self, steps: i32) {
+        let coins = self.full_ranked_coins();
+        if coins.is_empty() || steps == 0 { return; }
+        let cur_coin = self.markets.get(self.focus_idx)
+            .map(|m| m.coin.clone());
+        let cur = cur_coin.as_ref()
+            .and_then(|c| coins.iter().position(|x| x == c))
+            .unwrap_or(0);
+        let next = hyperliquid_terminal::model::full_rank_loop_idx(
+            cur, steps, coins.len());
+        let coin = coins[next].clone();
+        if let Some(i) = self.markets.iter().take(WALL_COUNT)
+            .position(|m| m.coin == coin)
+        {
+            self.pinned_focus_coin = None;
+            // Drop any previously pinned coin beyond the wall.
+            self.markets.truncate(WALL_COUNT);
+            self.focus_idx = i;
+            self.wall_cursor = i;
+            if self.view == View::Wall {
+                let mode = self.effective_grid();
+                self.grid_page = i / mode.cells().max(1);
+                self.page_started = Instant::now();
+            }
+        } else {
+            self.pinned_focus_coin = Some(coin.clone());
+            self.apply_pinned_focus();
+            // Header window % needs this coin's candles too.
+            if !self.candles.contains_key(&coin) {
+                let pts = self.settings.points;
+                self.queue_candles(&coin, pts, false);
+            }
+        }
+        self.chart_view.offset = 0;
+        self.last_switch = Instant::now();
+    }
+
+    /// Point focus_idx at the pinned coin, appending its market
+    /// after the Top-24 ranking when it ranks below 24.
+    pub(crate) fn apply_pinned_focus(&mut self) {
+        let Some(coin) = self.pinned_focus_coin.clone() else { return };
+        if let Some(i) = self.markets.iter().position(|m| m.coin == coin) {
+            self.focus_idx = i;
+        } else if let Some(item) = self
+            .top48_lists
+            .iter()
+            .flatten()
+            .find(|t| t.market.coin == coin)
+            .or_else(|| self.ticker.iter().find(|t| t.market.coin == coin))
+            .or_else(|| self.all_markets.iter().find(|t| t.market.coin == coin))
+        {
+            self.markets.truncate(WALL_COUNT);
+            self.markets.push(item.market.clone());
+            self.focus_idx = self.markets.len() - 1;
+        }
+    }
+
+    pub(crate) fn effective_grid(&self) -> GridMode {
+        effective_grid(self.settings.grid_mode, self.grid_capacity_mode)
+    }
+
+    /// G / grid button: cycle 24 -> 1 -> 2x2 -> 2x4 -> 24
+    /// from the EFFECTIVE mode (manual choice then sticks while
+    /// it fits; shrinking below it auto-downgrades).
+    pub(crate) fn cycle_grid_mode(&mut self) {
+        self.settings.grid_mode = self.effective_grid().stepped(1);
+        self.settings.save(&self.db);
+        self.grid_page = 0;
+        self.page_started = Instant::now();
+    }
+
+    /// Wall 1/2/3 (2.9.7): switch the Wall market directly,
+    /// no picker menu. Single keeps the picker; List switches
+    /// its own tabs.
+    pub(crate) fn switch_wall_scope(&mut self, scope: Scope) {
+        let was_watch = self.wall_watch;
+        self.wall_watch = false;
+        if self.scope != scope || was_watch {
+            self.scope = scope;
+            self.top48_scope = scope;
+            self.pinned_focus_coin = None;
+            self.on_scope_or_tf_changed();
+        }
+    }
+
+    /// Wall 4 (2.9.7): Wall pool becomes the watchlist directly.
+    pub(crate) fn switch_wall_watch(&mut self) {
+        if self.settings.watchlist.is_empty() {
+            self.status_msg = if self.settings.lang == Lang::Zh {
+                "自選清單係空嘅".to_string()
+            } else {
+                "Watchlist is empty".to_string()
+            };
+            return;
+        }
+        self.wall_watch = true;
+        self.rebuild_wall_watch();
+        self.on_scope_or_tf_changed();
+    }
+
+    /// Current market state for the one-button header (2.9.8):
+    /// 0 HL, 1 Crypto, 2 xyz, 3 watchlist.
+    pub(crate) fn market_state(&self) -> usize {
+        match self.view {
+            View::Wall if self.wall_watch => 3,
+            View::List if self.list_watch_tab => 3,
+            View::List => self.top48_scope.index(),
+            View::Focus if self.picker_watch && self.picker_open.is_some() => 3,
+            _ => self.scope.index(),
+        }
+    }
+
+    /// Rotate the market button (click / hover wheel, 2.9.8).
+    /// Per-page behaviour is unchanged: Wall switches its pool
+    /// directly, List switches its tab, Single follows with the
+    /// picker. 1/2/3/4 keys keep working as before.
+    pub(crate) fn cycle_market_state(&mut self, steps: i32) {
+        if steps == 0 {
+            return;
+        }
+        let next = (self.market_state() as i32 + steps).clamp(0, 3) as usize; // 2.9.17 ends stop
+        self.set_market_state(next);
+    }
+
+    /// Pick a market state directly (dropdown list, 2.9.24).
+    pub(crate) fn set_market_state(&mut self, next: usize) {
+        match self.view {
+            View::Wall => {
+                if next == 3 {
+                    self.switch_wall_watch();
+                } else {
+                    self.switch_wall_scope(Scope::ALL[next]);
+                }
+            }
+            View::List => {
+                if next == 3 {
+                    self.list_watch_tab = true;
+                } else {
+                    self.top48_scope = Scope::ALL[next];
+                    self.list_watch_tab = false;
+                }
+                self.list_sel = 0;
+                self.top48_wanted = true;
+            }
+            _ => {
+                if next == 3 {
+                    if !(self.picker_watch && self.picker_open.is_some()) {
+                        self.toggle_watch_picker();
+                    }
+                } else {
+                    let scope = Scope::ALL[next];
+                    if self.picker_open.is_some() {
+                        if self.picker_watch || self.picker_open != Some(scope) {
+                            self.toggle_picker(scope);
+                        }
+                    } else if self.scope != scope {
+                        self.scope = scope;
+                        self.top48_scope = scope;
+                        self.pinned_focus_coin = None;
+                        self.on_scope_or_tf_changed();
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn rebuild_wall_watch(&mut self) {
+        let watch = self.settings.watchlist.clone();
+        let mut pool: Vec<Market> = Vec::new();
+        for coin in &watch {
+            if let Some(item) = self.all_markets.iter().find(|t| &t.market.coin == coin) {
+                pool.push(item.market.clone());
+            } else if let Some(m) = self.markets.iter().find(|m| &m.coin == coin) {
+                pool.push(m.clone());
+            }
+        }
+        if !pool.is_empty() {
+            self.markets = pool;
+        }
+    }
+
+    pub(crate) fn on_scope_or_tf_changed(&mut self) {
+        self.grid_page = 0;
+        self.page_started = Instant::now();
+        self.gen += 1;
+        self.candle_queue.clear();
+        self.candle_queued.clear();
+        self.candle_in_flight_set.clear();
+        self.candle_fetched_at.clear();
+        self.chart_view.offset = 0; // keep user candle count (2.9.3)
+        // Show whatever DB has for the new scope/tf instantly.
+        // Watchlist wall keeps its own pool (2.9.7).
+        if self.wall_watch {
+            self.rebuild_wall_watch();
+        } else {
+            let snap = self.db.load_last_markets(self.scope);
+            if !snap.is_empty() {
+                self.markets = snap;
+            }
+        }
+        self.candles.clear();
+        self.focus_candles.clear();
+        self.focus_fetched_at.clear();
+        self.focus_attempt_at.clear();
+        self.apply_pinned_focus();
+        let coins: Vec<String> = self.markets.iter().map(|m| m.coin.clone()).collect();
+        self.candles = self
+            .db
+            .load_candles_batch(&coins, &self.tf.clone(), self.settings.points);
+        self.queue_wall_candles();
+        self.last_meta_at = None;
+        self.request_meta();
+    }
+
+    pub(crate) fn start_update_check(&mut self) {
+        // Checking wave runs a random 2.0-3.0s minimum
+        // (2.10.0, Yip: wave at least ~2.3s, random 2-3s);
+        // a faster result is held until the wave finishes,
+        // then result + border firework together.
+        self.update_state = UpdateState::Checking;
+        self.check_started = Some(Instant::now());
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        self.check_min_secs = 2.0 + (nanos % 1000) as f32 / 1000.0;
+        self.pending_update = None;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::UpdateCheck(update::check_latest()));
+        });
+    }
+
+    pub(crate) fn start_update_download(&mut self, rel: Release) {
+        let (asset, is_exe, dest) = if let Some(exe) = rel.exe.clone() {
+            match update::staged_exe_path() {
+                Ok(p) => (exe, true, p),
+                Err(e) => { self.update_state = UpdateState::Failed(e); return; }
+            }
+        } else if let Some(zip) = rel.zip.clone() {
+            let dir = update::current_exe().ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                .unwrap_or_else(std::env::temp_dir);
+            let dest = dir.join(&zip.name);
+            (zip, false, dest)
+        } else {
+            self.update_state = UpdateState::Failed(
+                "release has no exe/zip asset".into());
+            return;
+        };
+        let version = rel.version.clone();
+        self.update_state = UpdateState::Downloading(rel, 0, asset.size);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let txp = tx.clone();
+            let result = update::download(&asset, &dest, move |done, total| {
+                let _ = txp.send(Msg::UpdateProgress(done, total));
+            }).map(|_| dest);
+            let _ = tx.send(Msg::UpdateDownloaded(is_exe, version, result));
+        });
+    }
+
+    pub(crate) fn apply_update_check(&mut self, result: Result<Release, String>) {
+        let next = match result {
+            Ok(rel) if update::is_newer(&rel.version, env!("CARGO_PKG_VERSION")) => {
+                UpdateState::Available(rel)
+            }
+            Ok(_) => UpdateState::UpToDate,
+            Err(e) => UpdateState::Failed(e),
+        };
+        let was_checking = matches!(self.update_state, UpdateState::Checking);
+        self.update_state = next;
+        self.check_started = None;
+        if was_checking {
+            // Checking done: firework bursts from the
+            // version button frame (2.9.48).
+            self.firework = Some((
+                Instant::now(),
+                self.version_rect.unwrap_or(Rect::from_min_size(
+                    egui::Pos2::new(12.0, 686.0),
+                    Vec2::new(172.0, 30.0),
+                )),
+            ));
+        }
+    }
+
+    pub(crate) fn poll_messages(&mut self) {
+        // Per-frame budget (2.9.40): a meta + candle burst
+        // used to be processed whole in one frame, spiking
+        // frame time exactly while data was loading.
+        // Held checking result (2.10.0): apply once the
+        // random 2.0-3.0s wave minimum has elapsed.
+        if self.pending_update.is_some()
+            && self.check_started.map(|s| s.elapsed().as_secs_f32() >= self.check_min_secs).unwrap_or(true)
+        {
+            let result = self.pending_update.take().unwrap();
+            self.apply_update_check(result);
+        }
+        let poll_start = Instant::now();
+        let mut poll_count = 0usize;
+        self.poll_backlog = false;
+        while let Ok(msg) = self.rx.try_recv() {
+            poll_count += 1;
+            match msg {
+                Msg::Meta { gen, scope, result } => {
+                    self.meta_in_flight = false;
+                    if gen != self.gen || scope != self.scope {
+                        continue; // stale response, discard
+                    }
+                    match result {
+                        Ok((markets, ticker, lists, all)) => {
+                            if !ticker.is_empty() {
+                                self.ticker = ticker;
+                            }
+                            if lists.iter().any(|l| !l.is_empty()) {
+                                self.top48_lists = lists;
+                            }
+                            if !all.is_empty() {
+                                self.all_markets = all;
+                            }
+                            self.db.save_last_markets(scope, &markets);
+                            if self.wall_watch {
+                                self.rebuild_wall_watch();
+                            } else {
+                                self.markets = markets;
+                            }
+                            // Top-48/ticker pick on a coin outside the
+                            // Top 24: resolve now the ranking landed.
+                            if let Some(coin) = self.pending_focus_coin.take() {
+                                self.open_coin_candle(coin);
+                            } else {
+                                // Keep a pinned pick (rank > 24) in
+                                // place across ranking refreshes.
+                                self.apply_pinned_focus();
+                            }
+                            // Backfill only after the first screen is
+                            // loaded (+8s), never competing with it.
+                            if !self.backfill_started && self.backfill_due.is_none() {
+                                self.backfill_due =
+                                    Some(Instant::now() + Duration::from_secs(8));
+                            }
+                            if self.meta_fail_count > 0 {
+                                let texts = i18n::t(self.settings.lang);
+                                self.status_msg = texts.recovered.to_string();
+                            }
+                            self.meta_fail_count = 0;
+                            self.next_retry_at = None;
+                            self.last_meta_ok = Some(Instant::now());
+                            self.queue_wall_candles();
+                        }
+                        Err(e) => {
+                            self.meta_fail_count += 1;
+                            let backoff = (5u64 << self.meta_fail_count.min(4)).min(60);
+                            self.next_retry_at =
+                                Some(Instant::now() + Duration::from_secs(backoff));
+                            self.status_msg = e;
+                        }
+                    }
+                }
+                Msg::Candles { gen, coin, tf, points, fetch_points, focus, history, result } => {
+                    self.candle_in_flight = self.candle_in_flight.saturating_sub(1);
+                    if history {
+                        self.history_in_flight = self.history_in_flight.saturating_sub(1);
+                    } else {
+                        self.visible_in_flight = self.visible_in_flight.saturating_sub(1);
+                    }
+                    let req = CandleReq {
+                        coin: coin.clone(),
+                        tf: tf.clone(),
+                        points,
+                        fetch_points,
+                        focus,
+                        history,
+                    };
+                    self.candle_in_flight_set.remove(&req.key());
+                    // 429 (2.9.7): start/extend the global cooldown
+                    // and put the request back at the FRONT of its
+                    // queue — loading cells retry first once the
+                    // cooldown expires instead of waiting for the
+                    // next meta refresh. Success clears the streak.
+                    // 2.9.36: also drain the token budget so history
+                    // stays parked long after the cooldown ends.
+                    match &result {
+                        Ok(_) => self.rate_fail_streak = 0,
+                        Err(e) if e.contains("429") => {
+                            self.rate_fail_streak += 1;
+                            let secs = rate_cooldown_secs(self.rate_fail_streak);
+                            self.rate_cooldown_until =
+                                Some(Instant::now() + Duration::from_secs(secs));
+                            self.rate_tokens = self.rate_tokens.min(-300.0);
+                            self.status_msg = if self.settings.lang == Lang::Zh {
+                                format!("限流 (429) · 等 {secs} 秒")
+                            } else {
+                                format!("rate limited (429) · {secs}s")
+                            };
+                            if history {
+                                if self.history_queued.insert(req.key()) {
+                                    self.history_queue.insert(0, req);
+                                }
+                            } else if self.candle_queued.insert(req.key()) {
+                                self.candle_queue.insert(0, req);
+                            }
+                            continue;
+                        }
+                        Err(_) => {}
+                    }
+                    if history {
+                        self.prefetch_done += 1;
+                        // Young-coin proof (2.10.1): a completed
+                        // full-window fetch means the API gave
+                        // all the history there is; remember it
+                        // so coverage never re-demands bars a
+                        // young coin cannot have.
+                        if fetch_points >= points && result.is_ok() {
+                            self.db.set_setting(
+                                &format!("hist_full:{coin}:{tf}"),
+                                &now_ms().to_string(),
+                            );
+                        }
+                        if tf == "1d" && self.daily_pending.remove(&coin) {
+                            if let Ok(cs) = &result {
+                                if let Some(last) = cs.last() {
+                                    self.daily_hl
+                                        .insert(coin.clone(), (last.high, last.low));
+                                }
+                            }
+                        }
+                        // Cache fill only: always store, never disturb
+                        // the visible wall (even after scope/TF switches).
+                        // Incremental rows merge into SQLite by PK.
+                        if let Ok(cs) = result {
+                            let _ = self.db_writer.send((coin, tf, cs));
+                        }
+                        continue;
+                    }
+                    if let Ok(cs) = result {
+                        if !cs.is_empty() {
+                            // Store even if the user already switched
+                            // scope/TF: background DB fill continues
+                            // (2.9.36), only the display merge is
+                            // generation-gated. The writer upserts
+                            // just these fetched rows, changed-only.
+                            let _ = self.db_writer.send((coin.clone(), tf.clone(), cs.clone()));
+                            if gen == self.gen && tf == self.tf {
+                                if focus {
+                                    let existing = self
+                                        .focus_candles
+                                        .get(&coin)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let merged = merge_candles(&existing, &cs, points);
+                                    let n = merged.len();
+                                    self.focus_candles.insert(coin.clone(), merged);
+                                    self.focus_fetched_at.insert(coin.clone(), Instant::now());
+                                    let texts = i18n::t(self.settings.lang);
+                                    self.status_msg =
+                                        format!("{} {} {}×{}", texts.fetched_candles, coin, n, tf);
+                                } else {
+                                    let existing = self
+                                        .candles
+                                        .get(&coin)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let merged = merge_candles(&existing, &cs, points);
+                                    self.candles.insert(coin.clone(), merged);
+                                    self.candle_fetched_at.insert(coin, Instant::now());
+                                }
+                            }
+                        }
+                    }
+                }
+                Msg::UpdateCheck(result) => {
+                    let too_fast = self.check_started
+                        .map(|s| s.elapsed().as_secs_f32() < self.check_min_secs)
+                        .unwrap_or(false);
+                    if too_fast && matches!(self.update_state, UpdateState::Checking) {
+                        self.pending_update = Some(result);
+                    } else {
+                        self.apply_update_check(result);
+                    }
+                }
+                Msg::UpdateProgress(done, total) => {
+                    if let UpdateState::Downloading(_, d, t) = &mut self.update_state {
+                        *d = done;
+                        *t = total;
+                    }
+                }
+                Msg::UpdateDownloaded(is_exe, version, result) => {
+                    self.update_state = match result {
+                        Ok(path) if is_exe => UpdateState::ReadyToRestart(version, path),
+                        Ok(path) => UpdateState::ZipDownloaded(path),
+                        Err(e) => UpdateState::Failed(e),
+                    };
+                }
+            }
+            if poll_count > 4 && poll_start.elapsed() > Duration::from_millis(3) {
+                self.poll_backlog = true;
+                break;
+            }
+        }
+        self.pump_candle_queue();
+    }
+
+    /// Switch page. Entering Single Chart resets the Dock Loop timer so
+    /// leaving the page effectively pauses the carousel (no background
+    /// coin jumps, no instant jump on return).
+    /// Open the full-market search picker with `query` already in
+    /// the box (type-to-search, 2.9.2). The search field requests
+    /// focus in ui_picker, so following letters keep typing.
+    pub(crate) fn open_search(&mut self, query: String) {
+        self.pending_letter = None;
+        self.picker_open = Some(Scope::Hl);
+        self.picker_watch = false;
+        self.picker_query = query;
+        self.picker_sel = 0;
+        self.picker_scroll_to_sel = true;
+        self.panel_opened_at = Instant::now();
+        self.top48_wanted = true;
+    }
+
+    /// Run a lone function letter after its search window expires
+    /// (2.9.2): L Wall/List, M mini, P pause, T TF cycle
+    /// (Shift+T backwards), G grid cycle (Shift+G backwards,
+    /// Wall only). TF/grid also live on toolbar buttons and the
+    /// side wheel; arrows never change TF any more.
+    pub(crate) fn execute_function_letter(&mut self, ctx: &egui::Context, c: char, shift: bool) {
+        match c.to_ascii_lowercase() {
+            'l' => self.switch_view(if self.view == View::List {
+                View::Wall
+            } else {
+                View::List
+            }),
+            'm' => self.toggle_mini(ctx),
+            'p' => match self.view {
+                View::Wall => {
+                    // P toggles wall auto-scroll (2.9.13), same
+                    // state as the Wall toggle button, persisted.
+                    let on = self.settings.wall_auto_scroll_on(self.effective_grid());
+                    self.settings.wall_auto_scroll = Some(!on);
+                    self.settings.save(&self.db);
+                    self.page_started = Instant::now();
+                }
+                // Single: no carousel, P does nothing (2.9.38).
+                _ => {}
+            },
+            't' => {
+                if self.view != View::Settings {
+                    let tf = cycle_tf_wrap(&self.tf, if shift { -1 } else { 1 });
+                    self.set_tf(tf);
+                }
+            }
+            'g' => {
+                if self.view == View::Wall {
+                    if shift {
+                        self.settings.grid_mode = self.effective_grid().stepped(-1);
+                        self.settings.save(&self.db);
+                        self.grid_page = 0;
+                        self.page_started = Instant::now();
+                    } else {
+                        self.cycle_grid_mode();
+                    }
+                    // Keep the cursor visible after a grid change.
+                    let cells = self.effective_grid().cells().max(1);
+                    self.grid_page = self.wall_cursor / cells;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn switch_view(&mut self, target: View) {
+        // Settings lock (2.10.1): once inside Settings, the
+        // only way out is hold-Back (which arms the exit).
+        // Tab loop, F1-F4, Esc-Esc and sidebar buttons all
+        // funnel through here and are sealed.
+        if self.view == View::Settings && target != View::Settings {
+            if !self.settings_exit_armed {
+                self.status_msg = if self.settings.lang
+                    == hyperliquid_terminal::settings::Lang::Zh
+                {
+                    "長按返回或長按 Tab 離開設定".to_string()
+                } else {
+                    "Hold Back or hold Tab to leave Settings".to_string()
+                };
+                return;
+            }
+            self.settings_exit_armed = false;
+        }
+        if self.view != target {
+            // Remember where Settings was entered from so the
+            // hold-Back button returns there (2.9.28).
+            if target == View::Settings {
+                self.settings_return_view = self.view;
+            }
+            // Leaving Settings discards unconfirmed draft edits
+            // (2.9.17 Hold to confirm).
+            if target != View::Settings {
+                // Live preview (2.9.27): unconfirmed edits revert
+                // to the confirmed backup on the way out.
+                if let Some(backup) = self.settings_backup.take() {
+                    self.settings.apply_preview_fields(&backup);
+                }
+                self.settings_draft = None;
+            }
+            self.view = target;
+            if target == View::Focus {
+                self.last_switch = Instant::now();
+            }
+            if target == View::List {
+                // Picker needs the combined Top-48 pool even when
+                // the ticker tape itself is switched off.
+                self.top48_wanted = true;
+                if self.ticker.is_empty() {
+                    self.last_meta_at = None;
+                    self.request_meta();
+                }
+            }
+        }
+    }
+
+    /// Which floating panel is open. Only the coin picker remains
+    /// (the ? shortcuts panel was removed in 2.9.2; hold Tab for
+    /// the cheatsheet instead).
+    pub(crate) fn current_panel(&self) -> Panel {
+        if self.picker_open.is_some() {
+            Panel::Picker
+        } else {
+            Panel::None
+        }
+    }
+
+    pub(crate) fn close_panels(&mut self) {
+        self.header_menu = None;
+        self.picker_open = None;
+        self.picker_watch = false;
+        self.picker_query.clear();
+        self.panel_opened_at = Instant::now();
+    }
+
+    pub(crate) fn export_csv(&mut self) {
+        let Some(m) = self.markets.get(self.focus_idx) else { return };
+        let coin = m.coin.clone();
+        let cs = self.db.load_candles(&coin, &self.tf, 5000);
+        let fname = format!("{}-{}.csv", coin.replace(':', "-"), self.tf);
+        let dir = self.db.path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let path = dir.join(&fname);
+        let mut out = String::from("ts,open,high,low,close,volume\n");
+        for c in &cs {
+            out.push_str(&format!(
+                "{},{},{},{},{},{}\n",
+                c.ts, c.open, c.high, c.low, c.close, c.volume
+            ));
+        }
+        if std::fs::write(&path, out).is_ok() {
+            let texts = i18n::t(self.settings.lang);
+            self.status_msg = format!("{} {}", texts.exported, path.display());
+        }
+    }
+}
+
+

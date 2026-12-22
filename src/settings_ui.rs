@@ -50,9 +50,14 @@ fn row<R>(
     desc: &str,
     control: impl FnOnce(&mut Ui, f32) -> R,
 ) -> R {
-    // Clamp to the clip rect too: at high DPI / large font the
-    // available width can over-report vs the visible card (2.9.6).
-    let total = ui.available_width().min(ui.clip_rect().width()).max(0.0);
+    // Pixel-reverse from the actual cursor to the clip
+    // right edge (2.10.0): available_width/clip width alone
+    // over-reported when the row starts inset inside the
+    // card, cutting the control column's right half off.
+    let avail = ui.available_rect_before_wrap();
+    let total = (ui.clip_rect().right().min(avail.right()) - avail.left())
+        .min(avail.width())
+        .max(0.0);
     let out = if total < STACK_BELOW {
         ui.label(RichText::new(label).strong());
         ui.label(RichText::new(desc).small().weak());
@@ -1082,16 +1087,16 @@ fn draw_column(
                 }
             });
             row(ui, texts.dock_anchor, texts.desc_dock_anchor, |ui, w| {
-                let labels: [&str; 6] = if s.lang == Lang::Zh {
-                    ["上左", "上中", "上右", "下左", "下中", "下右"]
+                // Four corners only (2.10.0), reverse-derived
+                // from the monitor work area corners.
+                let labels: [(i32, &str); 4] = if s.lang == Lang::Zh {
+                    [(0, "上左"), (2, "上右"), (3, "下左"), (5, "下右")]
                 } else {
-                    ["Top-left", "Top-centre", "Top-right", "Bottom-left", "Bottom-centre", "Bottom-right"]
+                    [(0, "Top-left"), (2, "Top-right"), (3, "Bottom-left"), (5, "Bottom-right")]
                 };
-                let opts: Vec<(i32, &str)> =
-                    labels.iter().enumerate().map(|(i, l)| (i as i32, *l)).collect();
-                let mut idx = s.dock_anchor.clamp(0, 5) as i32;
-                if dropdown(ui, &pal, "dock_anchor", &mut idx, &opts, w) {
-                    s.dock_anchor = idx.clamp(0, 5) as i64;
+                let mut idx = hyperliquid_terminal::settings::normalize_dock_anchor(s.dock_anchor) as i32;
+                if dropdown(ui, &pal, "dock_anchor", &mut idx, &labels, w) {
+                    s.dock_anchor = hyperliquid_terminal::settings::normalize_dock_anchor(idx as i64);
                     changed = true;
                 }
             });

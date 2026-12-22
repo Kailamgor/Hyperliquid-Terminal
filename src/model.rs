@@ -1081,6 +1081,28 @@ pub const HL_WEIGHT_TARGET_PER_MIN: f64 = 1188.0; // 99%
 pub const CANDLE_BUDGET_CAPACITY: f64 = 1188.0;
 pub const CANDLE_BUDGET_INITIAL: f64 = 1148.0;
 pub const CANDLE_BUDGET_HISTORY_RESERVE: f64 = 12.0;
+/// Visible requests dispatch unconditionally (rendering first),
+/// but their token deficit is floored (2.10.1): an unbounded
+/// deficit (wall rolls + TF/scope switches at 504 weight a
+/// burst) parked history for minutes while refill dug out.
+/// -240 recovers in ~13.5s at the default 17.8/s refill.
+pub const CANDLE_BUDGET_DEFICIT_FLOOR: f64 = -240.0;
+/// History freshness window (2.10.1): max(2 TF bars, 10 min).
+/// At 1m/3m the old 2-bar window made predictive targets go
+/// stale again ~2 minutes after filling, requeueing forever
+/// and inflating prefetch_total so the % never settled.
+/// Preload is a warm cache; the visible lane still fetches
+/// incrementally on demand for true freshness.
+pub fn history_fresh_window_ms(tf: &str) -> i64 {
+    (tf_millis(tf) * 2).max(600_000)
+}
+/// Estimated seconds to drain `weight` of queued history at
+/// the candle refill rate (sidebar ETA, 2.10.1). Visible
+/// spend stretches this; it is a floor, labelled as such.
+pub fn prefetch_eta_secs(weight: f64, refresh_secs: u64) -> u64 {
+    if weight <= 0.0 { return 0; }
+    (weight / candle_budget_refill_per_sec(refresh_secs)).ceil() as u64
+}
 
 /// Documented Hyperliquid weight for one candleSnapshot request
 /// returning `points` candles: base 20, plus 1 per 60 items.
@@ -1781,6 +1803,20 @@ mod tests {
         assert_eq!(PriceAlert::from_line(&up.to_line()), Some(up));
         assert_eq!(PriceAlert::from_line(&down.to_line()), Some(down));
         assert_eq!(PriceAlert::from_line("junk"), None);
+    }
+
+    #[test]
+    fn history_fresh_window_and_eta() {
+        // 1m/3m preload freshness floors at 10 min (2.10.1
+        // anti-churn); larger TFs keep 2 bars.
+        assert_eq!(history_fresh_window_ms("1m"), 600_000);
+        assert_eq!(history_fresh_window_ms("3m"), 600_000);
+        assert_eq!(history_fresh_window_ms("15m"), 1_800_000);
+        assert_eq!(history_fresh_window_ms("1d"), 172_800_000);
+        // Cold backfill ~102,180 weight at 17.8/s = ~96 min.
+        assert_eq!(prefetch_eta_secs(102_180.0, 20), 5741);
+        assert_eq!(prefetch_eta_secs(0.0, 20), 0);
+        assert_eq!(CANDLE_BUDGET_DEFICIT_FLOOR, -240.0);
     }
 
     #[test]

@@ -1,0 +1,612 @@
+//! Data layer: meta/candle queueing, pump, prefetch, backfill.
+//! Split from main.rs in 2.10.0; behaviour unchanged.
+
+use crate::*;
+
+impl App {
+    pub(crate) fn is_live(&self) -> bool {
+        self.last_meta_ok
+            .map(|t| t.elapsed() < Duration::from_secs(self.settings.refresh_secs * 2 + 30))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn request_meta(&mut self) {
+        if self.meta_in_flight {
+            return;
+        }
+        self.meta_in_flight = true;
+        self.last_meta_at = Some(Instant::now());
+        let tx = self.tx.clone();
+        let want_ticker = true; // ticker + per-market Top-48 picker lists
+        let (gen, scope) = (self.gen, self.scope);
+        std::thread::spawn(move || {
+            // One parallel dex pair feeds ranking AND ticker (was 4
+            // meta requests: ranking and ticker fetched separately).
+            let result = api::fetch_ranking_and_ticker(scope, want_ticker);
+            let _ = tx.send(Msg::Meta { gen, scope, result });
+        });
+    }
+
+    /// Queue wall candles, visible page first. Coins whose in-memory
+    /// series is already fresh (newest bar is the current TF bar and
+    /// count covers the points) are skipped — DB cache hits must not
+    /// refetch on every launch / scope / TF switch.
+    pub(crate) fn queue_wall_candles(&mut self) {
+        let pool = self.markets.len().min(WALL_COUNT);
+        let range = self.effective_grid().page_range(self.grid_page, pool);
+        let mut order: Vec<usize> = range.clone().collect();
+        order.extend((0..pool).filter(|i| !range.contains(i)));
+        let fresh_after = now_ms() - tf_millis(&self.tf);
+        for i in order {
+            let Some(m) = self.markets.get(i) else { continue };
+            let coin = m.coin.clone();
+            let fresh = self
+                .candles
+                .get(&coin)
+                .map(|cs| {
+                    cs.len() >= self.settings.points
+                        && cs.last().map(|c| c.ts > fresh_after).unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if fresh {
+                self.candle_fetched_at.insert(coin, Instant::now());
+            } else {
+                self.queue_candles(&coin, self.settings.points, false);
+            }
+        }
+    }
+
+    pub(crate) fn queue_candles(&mut self, coin: &str, points: usize, focus: bool) {
+        self.queue_candles_tf(coin, &self.tf.clone(), points, focus, false);
+    }
+
+    pub(crate) fn queue_candles_tf(
+        &mut self,
+        coin: &str,
+        tf: &str,
+        points: usize,
+        focus: bool,
+        history: bool,
+    ) {
+        // Incremental fetch (2.9.36): a warm cache only needs
+        // the last few bars. Visible lanes check memory first,
+        // then SQLite (loading the cached window into memory so
+        // the merge on arrival has something to merge into);
+        // history checks DB coverage. Cold/short/long-gap stays
+        // a full-window fetch.
+        let fetch_points = if history {
+            let (covered, latest) = self.db.candle_coverage(coin, tf, points * 9 / 10);
+            history_fetch_points(
+                covered,
+                (latest > 0).then_some(latest),
+                points,
+                tf,
+                now_ms(),
+            )
+        } else if tf == self.tf {
+            let have = if focus {
+                self.focus_candles.get(coin)
+            } else {
+                self.candles.get(coin)
+            };
+            let (len, last) = have
+                .map(|cs| (cs.len(), cs.last().map(|c| c.ts)))
+                .unwrap_or((0, None));
+            if len >= points {
+                incremental_fetch_points(len, last, points, tf, now_ms())
+            } else {
+                let cached = self.db.load_candles(coin, tf, points);
+                let (clen, clast) = (cached.len(), cached.last().map(|c| c.ts));
+                if clen > len {
+                    if focus {
+                        self.focus_candles.insert(coin.to_string(), cached);
+                    } else {
+                        self.candles.insert(coin.to_string(), cached);
+                    }
+                }
+                incremental_fetch_points(clen.max(len), clast.or(last), points, tf, now_ms())
+            }
+        } else {
+            points
+        };
+        self.queue_candles_fetch(coin, tf, points, fetch_points, focus, history);
+    }
+
+    pub(crate) fn queue_candles_fetch(
+        &mut self,
+        coin: &str,
+        tf: &str,
+        points: usize,
+        fetch_points: usize,
+        focus: bool,
+        history: bool,
+    ) {
+        // de-duplicate: same coin+tf+size+purpose never flies twice
+        let req = CandleReq {
+            coin: coin.to_string(),
+            tf: tf.to_string(),
+            points,
+            fetch_points: fetch_points.clamp(1, points.max(1)),
+            focus,
+            history,
+        };
+        if self.candle_in_flight_set.contains(&req.key()) {
+            return;
+        }
+        if history {
+            if self.history_queued.insert(req.key()) {
+                self.history_queue.push(req);
+                self.prefetch_total += 1;
+            }
+        } else if self.candle_queued.insert(req.key()) {
+            self.candle_queue.push(req);
+        }
+    }
+
+    /// Single history-enqueue path (2.9.48): backfill and
+    /// predictive prefetch both come through here — same
+    /// freshness check, same incremental fetch sizing, same
+    /// dedup/budget/DB-write trunk as visible requests.
+    pub(crate) fn queue_history_if_stale(&mut self, coin: &str, tf: &str, pts: usize) {
+        let (covered, last_ts) = self.db.candle_coverage(coin, tf, pts * 9 / 10);
+        // Young/short-history coins (2.10.1): a coin listed
+        // <162d ago can never hold 90% of 4320 1h bars, so
+        // coverage stayed false and every launch refetched the
+        // full window (92 weight) forever. A full fetch in the
+        // last 24h (recorded on completion) proves the API has
+        // no more history to give: treat as covered and fetch
+        // only the stale gap incrementally.
+        let attempted_full = self
+            .db
+            .get_setting(&format!("hist_full:{coin}:{tf}"))
+            .and_then(|v| v.parse::<i64>().ok())
+            .map(|at| now_ms() - at < 86_400_000)
+            .unwrap_or(false);
+        let covered = covered || (attempted_full && last_ts > 0);
+        let fresh = covered && last_ts > now_ms() - history_fresh_window_ms(tf);
+        if !fresh {
+            let fetch = history_fetch_points(
+                covered,
+                (last_ts > 0).then_some(last_ts),
+                pts,
+                tf,
+                now_ms(),
+            );
+            self.queue_candles_fetch(coin, tf, pts, fetch, false, true);
+        }
+    }
+
+    /// Full-wiring DB prefetch (2.9.6): queue EVERY coin in the
+    /// full market (Crypto + xyz, ~393) x every TF into the
+    /// history queue, so all wired data eventually lands in
+    /// SQLite. The ~300 coins nearest the current page (focus
+    /// coin neighbourhood in the full ranking) go first at the
+    /// current TF, then their other TFs; the rest fills in
+    /// behind. Fetching is weight-budgeted background work
+    /// (pump_candle_queue), respecting the HL rate limit, and
+    /// anything already fresh in DB is skipped. Sidebar progress
+    /// is real done/total of this queue.
+    pub(crate) fn start_backfill(&mut self) {
+        if self.backfill_started || (self.markets.is_empty() && self.all_markets.is_empty()) {
+            return;
+        }
+        self.backfill_started = true;
+        let mut coins: Vec<String> = if !self.all_markets.is_empty() {
+            self.all_markets.iter().map(|t| t.market.coin.clone()).collect()
+        } else {
+            self.markets.iter().map(|m| m.coin.clone()).collect()
+        };
+        coins.dedup();
+        // Order by distance from the focus coin in the ranking:
+        // current-page neighbourhood first.
+        let focus_coin = self.pinned_focus_coin.clone()
+            .or_else(|| self.markets.get(self.focus_idx).map(|m| m.coin.clone()));
+        if let Some(fc) = &focus_coin {
+            if let Some(fi) = coins.iter().position(|c| c == fc) {
+                let mut idx: Vec<usize> = (0..coins.len()).collect();
+                idx.sort_by_key(|&i| (i as i64 - fi as i64).abs());
+                coins = idx.into_iter().map(|i| coins[i].clone()).collect();
+            }
+        }
+        let (near, rest) = coins.split_at(coins.len().min(300));
+        let cur_tf = self.tf.clone();
+        // Other TFs ordered by distance from the current TF.
+        let cur_i = TIMEFRAMES.iter().position(|t| *t == cur_tf).unwrap_or(0) as i64;
+        let mut other_tfs: Vec<&str> = TIMEFRAMES.iter().copied()
+            .filter(|t| *t != cur_tf).collect();
+        other_tfs.sort_by_key(|t| {
+            (TIMEFRAMES.iter().position(|x| x == t).unwrap_or(0) as i64 - cur_i).abs()
+        });
+        let points = self.settings.points;
+        let pts_for = |tf: &str| -> usize {
+            if ["1d", "4h", "1h"].contains(&tf) {
+                api::history_points(tf)
+            } else {
+                points
+            }
+        };
+        let mut queue_if_stale = |app: &mut App, coin: &str, tf: &str| {
+            let pts = pts_for(tf);
+            app.queue_history_if_stale(coin, tf, pts);
+        };
+        // 1) Nearby 300 at current TF. 2) Nearby 300 other TFs.
+        // 3) Rest at current TF. 4) Rest other TFs.
+        for coin in near { queue_if_stale(self, coin, &cur_tf.clone()); }
+        for tf in &other_tfs {
+            for coin in near { queue_if_stale(self, coin, tf); }
+        }
+        for coin in rest { queue_if_stale(self, coin, &cur_tf.clone()); }
+        for tf in &other_tfs {
+            for coin in rest { queue_if_stale(self, coin, tf); }
+        }
+    }
+
+    /// Predictive DB prefetch (2.9.4): guess the user's next
+    /// moves and warm the SQLite cache ahead of them, slowly —
+    /// history queue only, weight-budgeted in idle slots,
+    /// so it never competes with visible data or the HL rate
+    /// limit. Targets: focus-coin neighbours (±2, for Single /
+    /// mini cycling), focus coin on adjacent TFs (T key), the
+    /// next Wall page, List rows below the cursor, watchlist.
+    /// Anything already fresh in DB is skipped, so repeat scans
+    /// cost nothing. Called on a slow timer from update().
+    pub(crate) fn queue_predictive_prefetch(&mut self) {
+        if self.all_markets.is_empty() && self.markets.is_empty() {
+            return;
+        }
+        // Full-wiring queue is large by design (2.9.6); fetching
+        // still spends only surplus token budget. Reprioritise:
+        // current-page neighbourhood (focus +-150 in the full
+        // ranking, ~300 coins) at the current TF jumps the queue.
+        {
+            let focus_coin = self.pinned_focus_coin.clone()
+                .or_else(|| self.markets.get(self.focus_idx).map(|m| m.coin.clone()));
+            if let Some(fc) = &focus_coin {
+                if let Some(fi) = self.all_markets.iter()
+                    .position(|t| &t.market.coin == fc)
+                {
+                    let near: std::collections::HashSet<&str> = self.all_markets
+                        .iter().enumerate()
+                        .filter(|(i, _)| (*i as i64 - fi as i64).abs() <= 150)
+                        .map(|(_, t)| t.market.coin.as_str())
+                        .collect();
+                    let cur_tf = self.tf.clone();
+                    self.history_queue.sort_by_key(|r| {
+                        !(r.tf == cur_tf && near.contains(r.coin.as_str()))
+                    });
+                }
+            }
+        }
+        let points = self.settings.points;
+        let tf = self.tf.clone();
+        let mut targets: Vec<(String, String, usize)> = Vec::new();
+        let focus_coin = self.pinned_focus_coin.clone()
+            .or_else(|| self.markets.get(self.focus_idx).map(|m| m.coin.clone()));
+        // Neighbours of the focus coin in the full ranking.
+        if let Some(fc) = &focus_coin {
+            if let Some(i) = self.all_markets.iter().position(|t| &t.market.coin == fc) {
+                for d in [-2i32, -1, 1, 2] {
+                    let j = i as i32 + d;
+                    if j >= 0 {
+                        if let Some(t) = self.all_markets.get(j as usize) {
+                            targets.push((t.market.coin.clone(), tf.clone(), chart::FOCUS_CANDLES));
+                        }
+                    }
+                }
+            }
+            // Adjacent TFs for the focus coin (T / Shift+T).
+            if let Some(i) = TIMEFRAMES.iter().position(|t| *t == tf) {
+                for d in [-1i32, 1] {
+                    let j = i as i32 + d;
+                    if j >= 0 {
+                        if let Some(ntf) = TIMEFRAMES.get(j as usize) {
+                            targets.push((fc.clone(), ntf.to_string(), chart::FOCUS_CANDLES));
+                        }
+                    }
+                }
+            }
+        }
+        // Next Wall page (paging / G grid change lands there).
+        let pool = self.markets.len().min(WALL_COUNT);
+        if pool > 0 {
+            let mode = self.effective_grid();
+            let pages = mode.page_count(pool);
+            if pages > 1 {
+                let next = (self.grid_page + 1) % pages;
+                for i in mode.page_range(next, pool) {
+                    if let Some(m) = self.markets.get(i) {
+                        targets.push((m.coin.clone(), tf.clone(), points));
+                    }
+                }
+            }
+        }
+        // List rows just below the cursor (scrolling down).
+        let list = &self.top48_lists[self.top48_scope.index()];
+        for t in list.iter().skip(self.list_sel).take(16) {
+            targets.push((t.market.coin.clone(), tf.clone(), points));
+        }
+        // Watchlist (4 key / mini cycling pool).
+        for coin in self.settings.watchlist.clone() {
+            targets.push((coin, tf.clone(), points));
+        }
+        for (coin, t, pts) in targets {
+            self.queue_history_if_stale(&coin, &t, pts);
+        }
+    }
+
+    /// Candle mode on demand: fetch the 300-candle long window for the
+    /// focus coin. Called only while Single Chart is in candle mode;
+    /// line mode never triggers this (it reuses the wall batch).
+    pub(crate) fn ensure_focus_candles(&mut self, coin: &str) {
+        let fresh = self
+            .focus_fetched_at
+            .get(coin)
+            .map(|t| t.elapsed() < Duration::from_secs(60))
+            .unwrap_or(false);
+        let have = self.focus_candles.get(coin).map(|c| c.len()).unwrap_or(0);
+        if fresh && have >= chart::FOCUS_CANDLES {
+            return;
+        }
+        // DB cache first (instant), fetch only if short or stale.
+        if have < chart::FOCUS_CANDLES {
+            let cs = self.db.load_candles(coin, &self.tf.clone(), chart::FOCUS_CANDLES);
+            if cs.len() > have {
+                self.focus_candles.insert(coin.to_string(), cs);
+            }
+        }
+        let attempted_recently = self
+            .focus_attempt_at
+            .get(coin)
+            .map(|t| t.elapsed() < Duration::from_secs(30))
+            .unwrap_or(false);
+        if attempted_recently {
+            return;
+        }
+        self.focus_attempt_at.insert(coin.to_string(), Instant::now());
+        let texts = i18n::t(self.settings.lang);
+        self.status_msg = format!(
+            "{} {} {}×{}…",
+            texts.fetching_candles, coin, chart::FOCUS_CANDLES, self.tf
+        );
+        self.queue_candles(coin, chart::FOCUS_CANDLES, true);
+    }
+
+    pub(crate) fn pump_candle_queue(&mut self) {
+        // Refill the weight token budget (2.9.36) even during
+        // cooldown, so recovery pacing reflects elapsed time.
+        {
+            let now = Instant::now();
+            let elapsed = now.duration_since(self.rate_tokens_at).as_secs_f64();
+            self.rate_tokens_at = now;
+            let refill = candle_budget_refill_per_sec(self.settings.refresh_secs);
+            self.rate_tokens =
+                (self.rate_tokens + elapsed * refill).min(CANDLE_BUDGET_CAPACITY);
+        }
+        // Global 429 cooldown (2.9.7): dispatch nothing until it
+        // expires — visible or prefetch alike.
+        if let Some(until) = self.rate_cooldown_until {
+            if Instant::now() < until {
+                return;
+            }
+            self.rate_cooldown_until = None;
+        }
+        // Current screen first (2.9.7): re-sort the visible queue
+        // every pump so whatever is loading on screen right now
+        // (focus coin, visible Wall page) jumps ahead of pool /
+        // list / stale-TF leftovers. Stable sort keeps FIFO
+        // inside each priority band.
+        if self.candle_queue.len() > 1 {
+            let pool_n = self.markets.len().min(WALL_COUNT);
+            let range = self.effective_grid().page_range(self.grid_page, pool_n);
+            let visible: Vec<String> = range
+                .filter_map(|i| self.markets.get(i).map(|m| m.coin.clone()))
+                .collect();
+            let pool: Vec<String> = self
+                .markets
+                .iter()
+                .take(pool_n)
+                .map(|m| m.coin.clone())
+                .collect();
+            let cur_tf = self.tf.clone();
+            self.candle_queue.sort_by_key(|r| {
+                candle_priority(r.focus, &r.coin, &r.tf, &cur_tf, &visible, &pool)
+            });
+        }
+        loop {
+            // Concurrency (2.9.36, weight-budgeted): visible
+            // 12-wide at 35ms start spacing — a 24-coin wall
+            // (504 weight of the 1200/min IP budget) measured
+            // 1.81s vs 2.72s at 8-wide/50ms and ~3.2s for the
+            // old 3-wide/120ms. History flies
+            // 3-wide at 150ms spacing, interleaved whenever
+            // token surplus allows (2.9.48: requiring a fully
+            // idle visible lane starved prefetch at 0% under
+            // steady refresh), only down to
+            // the 1% token reserve (2.9.37: 99% of the
+            // 1200/min budget, rendering filled first, the
+            // rest silently behind). Visible requests always dispatch
+            // (spending tokens, possibly into deficit): the
+            // 429 global cooldown remains the hard backstop.
+            let since_visible = self
+                .last_visible_start
+                .map(|t| t.elapsed())
+                .unwrap_or(Duration::from_secs(60));
+            let since_history = self
+                .last_history_start
+                .map(|t| t.elapsed())
+                .unwrap_or(Duration::from_secs(60));
+            // Head-of-line (2.10.1): the queue is TF-major, so
+            // a 1h block (92 weight each) at the head blocked
+            // every cheap 21-weight item behind it while tokens
+            // rebuilt. Dispatch the first affordable item;
+            // expensive items still go once tokens cover them
+            // and nothing cheaper is queued ahead.
+            let history_idx = self.history_queue.iter().position(|r| {
+                self.rate_tokens
+                    >= CANDLE_BUDGET_HISTORY_RESERVE
+                        + candle_request_weight(r.fetch_points)
+            });
+            let req = if !self.candle_queue.is_empty()
+                && self.visible_in_flight < VISIBLE_CANDLE_CONCURRENCY
+                && self.candle_in_flight < TOTAL_CANDLE_CONCURRENCY
+                && since_visible >= Duration::from_millis(VISIBLE_CANDLE_START_MS)
+            {
+                let req = self.candle_queue.remove(0);
+                self.candle_queued.remove(&req.key());
+                self.last_visible_start = Some(Instant::now());
+                self.visible_in_flight += 1;
+                req
+            } else if history_idx.is_some()
+                && self.history_in_flight < HISTORY_CANDLE_CONCURRENCY
+                && self.candle_in_flight < TOTAL_CANDLE_CONCURRENCY
+                && since_history >= Duration::from_millis(HISTORY_CANDLE_START_MS)
+            {
+                let req = self.history_queue.remove(history_idx.unwrap());
+                self.history_queued.remove(&req.key());
+                self.last_history_start = Some(Instant::now());
+                self.history_in_flight += 1;
+                req
+            } else {
+                break;
+            };
+            self.rate_tokens = (self.rate_tokens
+                - candle_request_weight(req.fetch_points))
+            .max(CANDLE_BUDGET_DEFICIT_FLOOR);
+            self.candle_in_flight_set.insert(req.key());
+            self.candle_in_flight += 1;
+            let tx = self.tx.clone();
+            let gen = self.gen;
+            std::thread::spawn(move || {
+                let result = api::fetch_candles(&req.coin, &req.tf, req.fetch_points);
+                let _ = tx.send(Msg::Candles {
+                    gen,
+                    coin: req.coin,
+                    tf: req.tf,
+                    points: req.points,
+                    fetch_points: req.fetch_points,
+                    focus: req.focus,
+                    history: req.history,
+                    result,
+                });
+            });
+        }
+    }
+
+    pub(crate) fn request_daily(&mut self, coin: &str) {
+        if self.daily_hl.contains_key(coin) || self.daily_pending.contains(coin) {
+            return;
+        }
+        // DB first (same trunk): a fresh 1d series already in
+        // SQLite answers without any network request.
+        let cached = self.db.load_candles(coin, "1d", 2);
+        if let Some(last) = cached.last() {
+            if last.ts > now_ms() - tf_millis("1d") * 2 {
+                self.daily_hl.insert(coin.to_string(), (last.high, last.low));
+                return;
+            }
+        }
+        // Otherwise ride the unified history queue (budget,
+        // dedup, DB write); result lands via Msg::Candles.
+        self.daily_pending.insert(coin.to_string());
+        let pts = api::history_points("1d");
+        self.queue_history_if_stale(coin, "1d", pts);
+    }
+
+    /// Switch timeframe (toolbar buttons, ‹ ›, Q–I, Wall ←/→).
+    pub(crate) fn set_tf(&mut self, tf: &str) {
+        if self.tf != tf {
+            self.tf = tf.to_string();
+            self.on_scope_or_tf_changed();
+        }
+    }
+
+    /// Jump wall points to a preset tier (60/90/180;
+    /// toolbar ▲▼, settings presets): slice from DB cache when it
+    /// already holds enough, refetch only the short ones.
+    pub(crate) fn set_points(&mut self, points: usize) {
+        let points = clamp_points(points);
+        if self.settings.points == points {
+            return;
+        }
+        self.settings.points = points;
+        self.settings.save(&self.db);
+        self.points_fetch_due = None;
+        self.grid_page = 0;
+        self.page_started = Instant::now();
+        self.apply_points_fetch();
+    }
+
+    /// Wheel adjust on the Wall page: reversed, 10 points per notch (2.9.7),
+    /// clamped 60..=180. The value (and window label) updates
+    /// instantly — decreasing slices the loaded series, increasing
+    /// shows what is loaded — while the candle fetch is debounced
+    /// until scrolling settles, so a fast scroll never fires a
+    /// 24-coin request per notch.
+    pub(crate) fn wheel_set_points(&mut self, points: usize) {
+        let points = clamp_points(points);
+        if self.settings.points == points {
+            return;
+        }
+        self.settings.points = points;
+        self.db.set_setting("points", &points.to_string());
+        let need_more = self
+            .markets
+            .iter()
+            .take(WALL_COUNT)
+            .any(|m| self.candles.get(&m.coin).map(|c| c.len()).unwrap_or(0) < points);
+        self.points_fetch_due = if need_more {
+            Some(Instant::now() + Duration::from_millis(350))
+        } else {
+            None
+        };
+    }
+
+    /// Load DB cache for the current points value and queue fetches
+    /// for coins still short.
+    pub(crate) fn apply_points_fetch(&mut self) {
+        let points = self.settings.points;
+        self.gen += 1;
+        self.candle_fetched_at.clear();
+        let coins: Vec<String> = self.markets.iter().map(|m| m.coin.clone()).collect();
+        let cached = self.db.load_candles_batch(&coins, &self.tf.clone(), points);
+        for (coin, cs) in cached {
+            if cs.len() >= points {
+                self.candles.insert(coin, cs);
+            }
+        }
+        self.queue_wall_candles();
+    }
+
+    /// Open a coin's K-line (candle) Single Chart from the Top-48
+    /// picker or the ticker tape. The coin may sit outside the
+    /// Top-24 ranking: it is pinned so meta refreshes keep showing
+    /// it (appended after the ranking; wall pool stays Top 24),
+    /// and the Dock Loop pauses so the picked coin stays put.
+    pub(crate) fn open_coin_candle(&mut self, coin: String) {
+        self.pinned_focus_coin = Some(coin.clone());
+        if self.markets.iter().any(|m| m.coin == coin)
+            || self.ticker.iter().any(|t| t.market.coin == coin)
+            || self
+                .top48_lists
+                .iter()
+                .any(|l| l.iter().any(|t| t.market.coin == coin))
+            || self.all_markets.iter().any(|t| t.market.coin == coin)
+        {
+            self.apply_pinned_focus();
+            self.switch_view(View::Focus);
+            self.chart_view.offset = 0; // keep user candle count (2.9.3)
+        } else {
+            // Not loaded yet: resolve when the next ranking lands.
+            self.pending_focus_coin = Some(coin);
+            self.last_meta_at = None;
+            self.request_meta();
+        }
+    }
+
+    // Rows currently visible in the picker: empty search = the
+    // market's Top-48 in the chosen sort order; typing searches
+    // the FULL universe across both dexes (2.7), relevance-ranked
+    // (exact > prefix > substring, volume inside a tier) unless a
+    // non-volume sort is chosen. Capped at 50 rows + total count.
+}
+

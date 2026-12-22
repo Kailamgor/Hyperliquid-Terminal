@@ -415,9 +415,23 @@ pub struct Settings {
     /// Dock monitor (2.9.44): stored work-rect key "l,t,r,b"
     /// physical px; empty = rightmost (old default).
     pub dock_monitor: String,
-    /// Dock anchor spot (2.9.44): 0..5 top-left/centre/right,
-    /// bottom-left/centre/right. Default 2 (top-right).
+    /// Dock anchor corner (2.10.0, four corners only):
+    /// 0 top-left, 2 top-right, 3 bottom-left, 5 bottom-right
+    /// (legacy centre values 1/4 migrate to the right corner).
+    /// Default 2 (top-right).
     pub dock_anchor: i64,
+}
+
+/// Four corners only (2.10.0): legacy centre anchors
+/// (1 top-centre, 4 bottom-centre) migrate to the right
+/// corner on the same row; anything else clamps to corners.
+pub fn normalize_dock_anchor(v: i64) -> i64 {
+    match v {
+        0 => 0,
+        3 => 3,
+        5 => 5,
+        _ => 2,
+    }
 }
 
 impl Default for Settings {
@@ -541,7 +555,7 @@ impl Settings {
         self.always_on_top = draft.always_on_top;
         self.start_maximized = draft.start_maximized;
         self.dock_monitor = draft.dock_monitor.clone();
-        self.dock_anchor = draft.dock_anchor.clamp(0, 5);
+        self.dock_anchor = normalize_dock_anchor(draft.dock_anchor);
     }
 
     /// Live preview (2.9.27): copy only the fields visible on
@@ -694,7 +708,7 @@ impl Settings {
             s.dock_monitor = v;
         }
         if let Some(v) = get("dock_anchor") {
-            s.dock_anchor = v.parse::<i64>().unwrap_or(2).clamp(0, 5);
+            s.dock_anchor = normalize_dock_anchor(v.parse::<i64>().unwrap_or(2));
         }
         s
     }
@@ -734,7 +748,7 @@ impl Settings {
             db.set_setting("wall_auto_scroll", if v { "1" } else { "0" });
         }
         db.set_setting("dock_monitor", &self.dock_monitor);
-        db.set_setting("dock_anchor", &self.dock_anchor.clamp(0, 5).to_string());
+        db.set_setting("dock_anchor", &normalize_dock_anchor(self.dock_anchor).to_string());
     }
 }
 

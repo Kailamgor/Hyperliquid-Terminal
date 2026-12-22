@@ -13,7 +13,7 @@
 //!       STALE fallback, and points/zoom changes without refetching.
 //! The old `market_snapshots` ranking-history table is dropped on open.
 
-use crate::model::{Candle, Market, Scope};
+use crate::model::{tf_millis, Candle, Market, Scope};
 use std::collections::HashMap;
 use rusqlite::{params, Connection};
 use std::path::PathBuf;
@@ -269,7 +269,20 @@ impl Db {
                 |r| r.get::<_, i64>(0),
             )
             .ok();
-        (nth.is_some(), latest)
+        // Contiguity (2.10.1): count alone hid holes — a series
+        // with 54/60 bars and a missing middle counted as
+        // covered, so only the newest gap was fetched and the
+        // hole never filled. The want-th newest bar must sit
+        // within (want-1) steps + 2 bars tolerance of latest;
+        // wider span = holes inside the window = not covered,
+        // caller fetches the full window and fills them. Holes
+        // older than the window stay (prune/retention owns
+        // them; display never reaches there).
+        let step = tf_millis(interval).max(1);
+        let covered = nth
+            .map(|nth_ts| latest - nth_ts <= (want as i64 - 1) * step + 2 * step)
+            .unwrap_or(false);
+        (covered, latest)
     }
 
     /// Latest ranking for a scope, stored as ONE overwritten settings row

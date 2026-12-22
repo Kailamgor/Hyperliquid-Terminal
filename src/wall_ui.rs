@@ -1,0 +1,290 @@
+//! Wall grid UI.
+//! Split from main.rs in 2.10.0; behaviour unchanged.
+
+use crate::*;
+
+impl App {
+    pub(crate) fn ui_wall(&mut self, ui: &mut egui::Ui, pal: &theme::Palette, texts: &i18n::T) {
+        // Mouse wheel over the wall adjusts points (2.9.7):
+        // REVERSED direction, 10 points per notch — wheel up
+        // = -10, wheel down = +10, clamped 60..=180. Raw delta:
+        // one Windows notch = 40 raw px in egui. Only over the wall
+        // area — sidebar/ticker wheel does nothing, Single Chart
+        // wheel is inert, Settings/Top48 lists scroll normally.
+        let avail_rect0 = ui.available_rect_before_wrap();
+        let pointer_over_wall = ui
+            .ctx()
+            .input(|i| i.pointer.hover_pos())
+            .map(|p| avail_rect0.contains(p))
+            .unwrap_or(false);
+        if pointer_over_wall {
+            let raw_y = ui.ctx().input(|i| i.raw_scroll_delta.y);
+            if raw_y != 0.0 {
+                self.wheel_accum_px += raw_y;
+                let (points, remainder) =
+                    wall_wheel_points(self.settings.points, self.wheel_accum_px);
+                self.wheel_accum_px = remainder;
+                self.wheel_set_points(points);
+            }
+        }
+        let avail_rect = ui.available_rect_before_wrap();
+        let avail = avail_rect.size();
+        // Grid mode: manual preference (G / header button)
+        // capped by what fits the window — shrinking auto-switches
+        // 24 -> 8 (2x4) -> 4 (2x2) -> 1, enlarging restores, with
+        // hysteresis at the breakpoints (see model::grid_capacity).
+        let ppp = ui.ctx().pixels_per_point();
+        let capacity = grid_capacity(
+            self.grid_capacity_mode,
+            avail.x * ppp,
+            avail.y * ppp,
+        );
+        if capacity != self.grid_capacity_mode {
+            self.grid_capacity_mode = capacity;
+            self.grid_page = 0;
+            self.page_started = Instant::now();
+        }
+        let mode = self.effective_grid();
+        let pool = self.markets.len().min(WALL_COUNT);
+        let pages = mode.page_count(pool.max(1));
+        if self.grid_page >= pages {
+            self.grid_page = 0;
+        }
+        let range = mode.page_range(self.grid_page, pool);
+        let (cols, rows) = match mode {
+            GridMode::Wall24 => {
+                // 6x4 wide, 4x6 narrow — both fill exactly, no tail.
+                // 2.9.13: columns always auto by window width.
+                let cols = if avail.x >= 1150.0 { 6 } else { 4 };
+                (cols, (WALL_COUNT + cols - 1) / cols)
+            }
+            other => other.cols_rows(),
+        };
+        self.wall_cols = cols;
+        let gap = 8.0;
+        // Bottom note strip (2.9.8): fixed reserved height BELOW
+        // the grid. Before, only 18px was reserved but the note
+        // was drawn in the bottom 24px, so its text overlapped
+        // the last row of cells. Grid now ends a full gap above
+        // the strip; strip = 20px text line + 4px countdown bar.
+        let note_h = 24.0;
+        let grid_h = (avail.y - note_h - gap).max(60.0);
+        let cell_w = (avail.x - gap * (cols as f32 - 1.0)) / cols as f32;
+        let cell_h = (grid_h - gap * (rows as f32 - 1.0)) / rows as f32;
+        let origin = avail_rect.min;
+        // Hover refreshes the header (2.9.16): the cell under
+        // the mouse becomes the header coin (name / price /
+        // 24h% / high-low / volume / window% / funding / OI all
+        // read focus_idx in ui_header) and the keyboard cursor
+        // follows it. Moving off the wall keeps the last coin.
+        // The header panel already drew this frame, so request
+        // an immediate repaint — next frame shows the new coin.
+        if self.picker_open.is_none() {
+            if let Some(p) = ui.ctx().input(|i| i.pointer.hover_pos()) {
+                if let Some(i) = wall_cell_at(
+                    p.x, p.y, origin.x, origin.y, cell_w, cell_h, gap,
+                    cols, rows, range.start, pool,
+                ) {
+                    if i != self.focus_idx || self.pinned_focus_coin.is_some() {
+                        self.focus_idx = i;
+                        self.wall_cursor = i;
+                        self.pinned_focus_coin = None;
+                        ui.ctx().request_repaint();
+                    } else if self.wall_cursor != i {
+                        self.wall_cursor = i;
+                    }
+                }
+            }
+        }
+        let mut clicked: Option<usize> = None;
+        let mut copy_coin: Option<String> = None;
+        for slot in 0..mode.cells() {
+            let i = range.start + slot;
+            let (r, c) = (slot / cols, slot % cols);
+            let rect = Rect::from_min_size(
+                Pos2::new(
+                    origin.x + c as f32 * (cell_w + gap),
+                    origin.y + r as f32 * (cell_h + gap),
+                ),
+                Vec2::new(cell_w, cell_h),
+            );
+            if let Some(m) = self.markets.get(i).cloned() {
+                let empty: Vec<Candle> = Vec::new();
+                let cs = self.candles.get(&m.coin).unwrap_or(&empty);
+                // trim to configured points for display + window %
+                let slice: &[Candle] = if cs.len() > self.settings.points {
+                    &cs[cs.len() - self.settings.points..]
+                } else {
+                    cs
+                };
+                let starred = self.settings.watchlist.iter().any(|c| c == &m.coin);
+                match wall::draw_cell(
+                    ui,
+                    rect,
+                    i + 1,
+                    &m,
+                    slice,
+                    &self.tf.clone(),
+                    self.settings.points,
+                    self.settings.show_volume,
+                    self.settings.volume_color,
+                    self.settings.clock_tz_min,
+                    starred,
+                    pal,
+                    texts,
+                ) {
+                    wall::CellAction::Open => clicked = Some(i),
+                    wall::CellAction::CopyCoin => copy_coin = Some(m.coin.clone()),
+                    wall::CellAction::ToggleWatch => {
+                        let coin = m.coin.clone();
+                        self.toggle_watch(&coin);
+                    }
+                    wall::CellAction::OpenHl => open_hl_page(&m.coin),
+                    wall::CellAction::Pin => {
+                        let coin = m.coin.clone();
+                        self.open_coin_candle(coin);
+                    }
+                    wall::CellAction::None => {}
+                }
+            } else {
+                let painter = ui.painter_at(rect);
+                painter.rect(
+                    rect,
+                    8.0,
+                    pal.cell_bg,
+                    egui::Stroke::new(1.0_f32, pal.border),
+                    egui::StrokeKind::Inside,
+                );
+                // loading skeleton: pulsing placeholder bars
+                let t = ui.input(|i| i.time) as f32;
+                let alpha = (90.0 + 60.0 * (t * 2.4).sin()) as u8;
+                let skel = egui::Color32::from_rgba_unmultiplied(
+                    pal.muted.r(), pal.muted.g(), pal.muted.b(), alpha,
+                );
+                let inner = rect.shrink(10.0);
+                for (j, wfrac) in [0.45f32, 0.65, 0.85].iter().enumerate() {
+                    let y = inner.top() + 6.0 + j as f32 * 18.0;
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            Pos2::new(inner.left(), y),
+                            Vec2::new(inner.width() * wfrac, 10.0),
+                        ),
+                        4.0,
+                        skel,
+                    );
+                }
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    texts.loading,
+                    egui::FontId::proportional(13.0),
+                    pal.muted,
+                );
+            }
+        }
+        // Note clipped to its own strip (2.8.1): long text must
+        // not run under the page indicator on narrow walls.
+        let note_w = if mode != GridMode::Wall24 {
+            (avail.x - 170.0).max(80.0)
+        } else {
+            avail.x
+        };
+        let note_rect = Rect::from_min_size(
+            Pos2::new(origin.x, origin.y + avail.y - note_h),
+            Vec2::new(note_w, 20.0),
+        );
+        // Ellipsise to the strip width: painter text never wraps
+        // or truncates by itself, so measure and cut (2.9.8).
+        let note_font = egui::FontId::proportional(11.0);
+        let mut note_text = texts.rank_note.to_string();
+        let measure = |ui: &egui::Ui, t: &str| {
+            ui.fonts(|f| {
+                f.layout_no_wrap(t.to_string(), note_font.clone(), pal.muted)
+                    .size()
+                    .x
+            })
+        };
+        if measure(ui, &note_text) > note_w {
+            while !note_text.is_empty()
+                && measure(ui, &format!("{note_text}…")) > note_w
+            {
+                note_text.pop();
+            }
+            note_text.push('…');
+        }
+        ui.painter_at(note_rect).text(
+            Pos2::new(origin.x, origin.y + avail.y - note_h + 10.0),
+            egui::Align2::LEFT_CENTER,
+            &note_text,
+            note_font,
+            pal.muted,
+        );
+        if mode != GridMode::Wall24 {
+            // Page indicator + 10s countdown bar (Space pauses).
+            let label = format!(
+                "{} {} {}/{} {}",
+                mode.label(),
+                texts.page,
+                self.grid_page + 1,
+                pages,
+                if self.wall_paused { "⏸" } else { "" }
+            );
+            ui.painter().text(
+                Pos2::new(origin.x + avail.x, origin.y + avail.y - note_h + 10.0),
+                egui::Align2::RIGHT_CENTER,
+                &label,
+                egui::FontId::proportional(11.0),
+                pal.text,
+            );
+            // Countdown bar only while auto scroll runs
+            // (2.9.23): stopped = no bar at all.
+            if self.settings.wall_auto_scroll_on(mode) && !self.wall_paused {
+                let frac = (self.page_started.elapsed().as_secs_f32() / 10.0)
+                    .clamp(0.0, 1.0);
+                let bar = Rect::from_min_size(
+                    Pos2::new(origin.x, origin.y + avail.y - 4.0),
+                    Vec2::new(avail.x * frac, 3.0),
+                );
+                ui.painter().rect_filled(bar, 1.5, pal.accent);
+            }
+        }
+        // RPG cell cursor (2.9.2): always on the Wall, arrows
+        // move it, Enter opens that cell's Single chart.
+        {
+            if let Some(slot) = self.wall_cursor.checked_sub(range.start) {
+                if slot < mode.cells() {
+                    let (r, c) = (slot / cols, slot % cols);
+                    let rect = Rect::from_min_size(
+                        Pos2::new(
+                            origin.x + c as f32 * (cell_w + gap),
+                            origin.y + r as f32 * (cell_h + gap),
+                        ),
+                        Vec2::new(cell_w, cell_h),
+                    );
+                    ui.painter().rect_stroke(
+                        rect,
+                        8.0,
+                        egui::Stroke::new(2.5_f32, pal.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+        if let Some(coin) = copy_coin {
+            ui.ctx().copy_text(coin);
+        }
+        if let Some(i) = clicked {
+            self.wall_cursor = i;
+            self.pinned_focus_coin = None;
+            self.focus_idx = i;
+            self.switch_view(View::Focus);
+            self.chart_view.offset = 0; // keep user candle count (2.9.3)
+        }
+    }
+
+    // List mode (sidebar #2, 2.7): three market Top-48 tabs plus
+    // a watchlist tab, full-market search, clickable sort headers,
+    // star toggles, sparkline + window % per row. Clicking a row
+    // opens that coin's Single K-Line; wall scope follows.
+}
+

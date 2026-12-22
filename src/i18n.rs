@@ -249,7 +249,7 @@ pub fn t(lang: Lang) -> T {
             dock_monitor: "Dock 螢幕",
             desc_dock_monitor: "讀取而家接住嘅螢幕，揀 Dock 擺邊個；返 Dashboard 就喺同一螢幕最大化",
             dock_anchor: "Dock 位置",
-            desc_dock_anchor: "Dock 喺嗰個螢幕嘅上左／上中／上右／下左／下中／下右",
+            desc_dock_anchor: "Dock 喺嗰個螢幕嘅四角：上左／上右／下左／下右",
         },
         Lang::En => T {
             wall: "Wall",
@@ -372,7 +372,7 @@ pub fn t(lang: Lang) -> T {
             dock_monitor: "Dock monitor",
             desc_dock_monitor: "Pick which connected monitor the Dock sits on; Dashboard maximizes on the same monitor",
             dock_anchor: "Dock position",
-            desc_dock_anchor: "Top-left / top-centre / top-right / bottom-left / bottom-centre / bottom-right of that monitor",
+            desc_dock_anchor: "Four corners of that monitor: top-left / top-right / bottom-left / bottom-right",
         },
     }
 }

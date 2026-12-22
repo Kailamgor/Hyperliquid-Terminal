@@ -1,0 +1,335 @@
+//! App construction and settings restore.
+//! Split from main.rs in 2.10.0; behaviour unchanged.
+
+use crate::*;
+
+impl App {
+    pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> App {
+        load_cjk_font(&cc.egui_ctx);
+        let db_path = env_override("DB")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(default_db_path);
+        let mut db = match Db::open(db_path.clone()) {
+            Ok(db) => { startup_log(&format!("db open ok: {}", db_path.display())); db }
+            Err(e) => {
+                // Never die silently on a locked/corrupt DB: log it
+                // and fall back to a fresh DB in the temp dir.
+                startup_log(&format!("db open FAILED ({e}) at {}; falling back to temp db", db_path.display()));
+                let fallback = std::env::temp_dir().join("hyperliquid-terminal-fallback.db");
+                Db::open(fallback).expect("open fallback sqlite db")
+            }
+        };
+        let mut settings = Settings::load(&db);
+        // Dev/preview overrides (not persisted): HLTERMINAL_THEME=
+        // light|dark, HLTERMINAL_CHART=candle|line (HLWALL_* legacy ok).
+        match env_override("THEME").as_deref() {
+            Some("light") => settings.theme = ThemeMode::Light,
+            Some("dark") => settings.theme = ThemeMode::Dark,
+            _ => {}
+        }
+        if let Some(v) = env_override("ACCENT") {
+            settings.accent = AccentColor::from_key(&v);
+            settings.accent_hue = settings.accent.hue();
+        }
+        // HLTERMINAL_FONT=auto|small|medium|large, HLTERMINAL_POINTS=60..180
+        if let Some(v) = env_override("FONT") {
+            settings.font_size = FontSize::from_key(&v);
+            settings.font_auto = settings.font_size == FontSize::Auto;
+            settings.font_custom_pct =
+                (settings.font_size.fixed_scale() * 100.0).round() as i64;
+            settings.sync_font_tier();
+        }
+        if let Some(v) = env_override("POINTS") {
+            if let Ok(n) = v.parse::<usize>() {
+                settings.points = clamp_points(n);
+            }
+        }
+        // HLTERMINAL_GRID=24|1|2x2|2x4 preview override (not persisted)
+        if let Some(v) = env_override("GRID") {
+            settings.grid_mode = GridMode::from_key(&v);
+        }
+        // Prune off the startup path: own connection on a thread, so
+        // first paint never waits on a 180-day table scan.
+        {
+            let (path, days) = (db.path.clone(), settings.retention_days);
+            std::thread::spawn(move || {
+                if let Ok(bg) = Db::open(path) {
+                    bg.prune(days, now_ms());
+                }
+            });
+        }
+        // Layout memory (2.8): last scope/TF/view/tab restore;
+        // env preview overrides still win. Window rect restores
+        // in main() via the viewport builder.
+        let scope = db
+            .get_setting("layout_scope")
+            .map(|v| Scope::from_key(&v))
+            .unwrap_or(settings.default_scope);
+        let tf = db
+            .get_setting("layout_tf")
+            .filter(|v| TIMEFRAMES.contains(&v.as_str()))
+            .unwrap_or_else(|| settings.default_tf.clone());
+        let layout_view = db.get_setting("layout_view");
+        let layout_watch_tab = db.get_setting("layout_watch_tab").as_deref() == Some("1");
+        let dock_scope = db
+            .get_setting("dock_scope")
+            .map(|v| Scope::from_key(&v))
+            .unwrap_or(Scope::Hl);
+        // Instant display from DB, then background refresh.
+        let markets = db.load_last_markets(scope);
+        let coins: Vec<String> = markets.iter().map(|m| m.coin.clone()).collect();
+        let candles = db.load_candles_batch(&coins, &tf, settings.points);
+        let (tx, rx) = channel();
+        // Self-update (2.9.19): one quiet check at startup so the
+        // version button can badge a new release, Tailscale-style.
+        // Any HLTERMINAL_UPDATE preview state suppresses the
+        // startup check so screenshots keep the faked state.
+        if env_override("UPDATE").is_none() {
+            let txu = tx.clone();
+            std::thread::spawn(move || {
+                let _ = txu.send(Msg::UpdateCheck(update::check_latest()));
+            });
+        }
+        let (db_writer, db_writer_rx) = channel::<(String, String, Vec<Candle>)>();
+        {
+            let path = db.path.clone();
+            std::thread::spawn(move || {
+                if let Ok(mut wdb) = Db::open(path) {
+                    while let Ok((coin, tf, cs)) = db_writer_rx.recv() {
+                        if !cs.is_empty() {
+                            wdb.upsert_candles(&coin, &tf, &cs);
+                        }
+                    }
+                }
+            });
+        }
+        theme::apply(&cc.egui_ctx, theme::resolve_dark(settings.theme), settings.accent_hue);
+        cc.egui_ctx.set_pixels_per_point(if settings.font_auto {
+            1.0
+        } else {
+            settings.font_custom_pct as f32 / 100.0
+        });
+        // start_maximized: pending_maximize moves to the
+        // Dock monitor first (2.9.44).
+        let single_visible = db.get_setting("single_visible")
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(clamp_points)
+            .unwrap_or(chart::FOCUS_DEFAULT_VISIBLE);
+        let start_maximized = settings.start_maximized;
+        let mut app = App {
+            db,
+            settings,
+            view: match env_override("VIEW").as_deref() {
+                Some("settings") => View::Settings,
+                Some("focus") | Some("single") => View::Focus,
+                Some("top48") | Some("list") | Some("watchlist") => View::List,
+                Some(_) => View::Wall,
+                None => match layout_view.as_deref() {
+                    Some("list") => View::List,
+                    Some("single") => View::Focus,
+                    Some("settings") => View::Settings,
+                    _ => View::Wall,
+                },
+            },
+            scope,
+            tf,
+            markets,
+            candles,
+            focus_candles: HashMap::new(),
+            focus_fetched_at: HashMap::new(),
+            focus_attempt_at: HashMap::new(),
+            daily_hl: HashMap::new(),
+            focus_idx: 0,
+            chart_view: chart::ViewState {
+                visible: single_visible,
+                offset: 0,
+            },
+            hovered: None,
+            tx,
+            rx,
+            gen: 1,
+            meta_in_flight: false,
+            candle_in_flight: 0,
+            visible_in_flight: 0,
+            history_in_flight: 0,
+            last_visible_start: None,
+            last_history_start: None,
+            rate_cooldown_until: None,
+            rate_fail_streak: 0,
+            rate_tokens: CANDLE_BUDGET_INITIAL,
+            rate_tokens_at: Instant::now(),
+            candle_queue: Vec::new(),
+            candle_queued: HashSet::new(),
+            candle_fetched_at: HashMap::new(),
+            last_meta_at: None,
+            last_meta_ok: None,
+            last_switch: Instant::now(),
+            status_msg: String::new(),
+            applied_on_top: false,
+            frames: 0,
+            frame_ms_ema: 0.0,
+            frame_ms_peak: 0.0,
+            last_single_visible: 0,
+            poll_backlog: false,
+            saved_at: None,
+            settings_draft: None,
+            settings_backup: None,
+            settings_return_view: View::Wall,
+            settings_exit_armed: false,
+            settings_return_popup: false,
+            settings_return_sel_right: false,
+            applied_visuals: None,
+            applied_font_scale: 1.0,
+            candle_in_flight_set: HashSet::new(),
+            screenshot_path: env_override("SCREENSHOT"),
+            screenshot_sent: false,
+            ticker: Vec::new(),
+            ticker_offset: 0.0,
+            ticker_hovered: false,
+            db_writer,
+            pending_focus_coin: None,
+            grid_capacity_mode: GridMode::Wall24,
+            wall_watch: false,
+            grid_page: env_override("PAGE")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0),
+            page_started: Instant::now(),
+            wall_paused: false,
+            history_queue: Vec::new(),
+            history_queued: HashSet::new(),
+            backfill_started: false,
+            backfill_due: None,
+            top48_query: env_override("QUERY").unwrap_or_default(),
+            top48_wanted: true,
+            top48_lists: [Vec::new(), Vec::new(), Vec::new()],
+            all_markets: Vec::new(),
+            top48_scope: scope,
+            list_watch_tab: env_override("VIEW").as_deref() == Some("watchlist") || layout_watch_tab,
+            picker_open: match env_override("PICKER").as_deref() {
+                Some("hl") => Some(Scope::Hl),
+                Some("crypto") => Some(Scope::Crypto),
+                Some("xyz") => Some(Scope::Xyz),
+                _ => None,
+            },
+            picker_watch: false,
+            picker_query: env_override("PICKER_QUERY").unwrap_or_default(),
+            picker_sel: 0,
+            picker_scroll_to_sel: false,
+            focus_wheel_accum_px: 0.0,
+            toolbar_wheel: (0, 0.0),
+            pinned_focus_coin: None,
+            wheel_accum_px: 0.0,
+            points_fetch_due: None,
+            mini: env_override("MINI").as_deref() == Some("1"),
+            meta_fail_count: 0,
+            next_retry_at: None,
+            layout_saved_at: Instant::now(),
+            last_layout: String::new(),
+            focus_zone: match env_override("FOCUS").as_deref() {
+                Some("sidebar") => Some(FocusZone::Sidebar),
+                Some("market") => Some(FocusZone::Market),
+                Some("tf") => Some(FocusZone::Timeframe),
+                Some("points") => Some(FocusZone::PointsGrid),
+                Some("main") => Some(FocusZone::Main),
+                _ => None,
+            },
+            sidebar_sel: 0,
+            wall_cursor: env_override("CURSOR")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0)
+                .min(WALL_COUNT - 1),
+            wall_cols: 6,
+            list_sel: 0,
+            zone_rects: [None; 5],
+            sidebar_item_rects: Vec::new(),
+            panel_opened_at: Instant::now(),
+            picker_rect: None,
+            tab_down_at: None,
+            tab_shift: false,
+            cheatsheet: env_override("CHEATSHEET").as_deref() == Some("1"),
+            sidebar_drag: None,
+            last_esc_at: None,
+            esc_down_at: None,
+            esc_long_fired: false,
+            text_input_focused: false,
+            pending_letter: None,
+            list_scroll_to_sel: false,
+            prefetch_total: 0,
+            prefetch_done: 0,
+            daily_pending: HashSet::new(),
+            last_prefetch_at: None,
+            mini_snapshot: None,
+            mini_cycle_at: Instant::now(),
+            mini_wheel_accum: 0.0,
+            dock_scope,
+            win_anim: None,
+            firework: None,
+            check_started: None,
+            check_min_secs: 2.5,
+            pending_update: None,
+            dock_landed: false,
+            pending_maximize: if start_maximized { Some(Instant::now()) } else { None },
+            sidebar_toggle_rect: None,
+            version_rect: None,
+            version_hold_at: None,
+            version_hold_fired: false,
+            hold_toggle_at: None,
+            hold_toggle_source: 0,
+            hold_toggle_fired: false,
+            update_state: match env_override("UPDATE").as_deref() {
+                // Preview overrides: fake update states for
+                // screenshots (2.9.38: every version-button
+                // state, so label fit can be eyeballed).
+                Some("available") => UpdateState::Available(Release {
+                    version: "2.9.41".into(), tag: "v2.9.41".into(),
+                    html_url: String::new(), exe: None, zip: None,
+                }),
+                Some("checking") => UpdateState::Checking,
+                Some("uptodate") => UpdateState::UpToDate,
+                Some("downloading") => UpdateState::Downloading(Release {
+                    version: "2.9.41".into(), tag: "v2.9.41".into(),
+                    html_url: String::new(), exe: None, zip: None,
+                }, 100, 100),
+                Some("restart") => UpdateState::ReadyToRestart(
+                    "2.9.41".into(), std::path::PathBuf::new()),
+                Some("zip") => UpdateState::ZipDownloaded(
+                    std::path::PathBuf::new()),
+                Some("failed") => UpdateState::Failed(
+                    "preview failure".into()),
+                _ => UpdateState::Idle,
+            },
+            header_menu: match env_override("MENU").as_deref() {
+                Some("market") => Some(1),
+                Some("tf") => Some(2),
+                Some("points") => Some(3),
+                Some("grid") => Some(4),
+                Some("sort") => Some(25),
+                _ => None,
+            },
+            header_menu_anchor: None,
+        };
+        // Offline preview seed (2.9.45, env-gated): with no
+        // network the ticker/list/dock pools never arrive, so
+        // previews would show empty strips. Seed them from
+        // the cached DB markets (real data, stale-labelled)
+        // only when HLTERMINAL_SHOT_OFFLINE=1.
+        if env_override("SHOT_OFFLINE").as_deref() == Some("1")
+            && !app.markets.is_empty()
+        {
+            let items: Vec<TickerItem> = app.markets.iter().enumerate()
+                .map(|(i, m)| TickerItem {
+                    market: m.clone(),
+                    source: if m.is_xyz() { Scope::Xyz } else { Scope::Crypto },
+                    rank: i + 1,
+                }).collect();
+            app.ticker = items.clone();
+            app.all_markets = items.clone();
+            for list in app.top48_lists.iter_mut() {
+                *list = items.clone();
+            }
+        }
+        app
+    }
+
+}
+
