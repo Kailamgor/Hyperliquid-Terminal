@@ -87,7 +87,7 @@ fn polyline_mesh(pts: &[Pos2], width: f32, color: Color32) -> Mesh {
 /// (close >= open green, else red; same hues as the candles,
 /// alpha scales with bar size so big bars read stronger).
 /// One mesh total.
-pub fn draw_volume(ui: &Ui, rect: Rect, candles: &[Candle], pal: &Palette) {
+pub fn draw_volume(ui: &Ui, rect: Rect, candles: &[Candle], pal: &Palette, mode: hyperliquid_terminal::settings::VolumeColor) {
     if candles.is_empty() || rect.height() < 4.0 {
         return;
     }
@@ -102,10 +102,20 @@ pub fn draw_volume(ui: &Ui, rect: Rect, candles: &[Candle], pal: &Palette) {
     mesh.indices.reserve(candles.len() * 6);
     for (i, c) in candles.iter().enumerate() {
         let x = rect.left() + step * (i as f32 + 0.5);
-        let h = (c.volume / max_v) as f32 * rect.height();
+        // Sqrt scaling (2.9.47): height =
+        // sqrt(volume / window max) x 1000, normalised to
+        // the pane -- small bars stay visible next to spikes.
         let frac = (c.volume / max_v) as f32;
+        let h = frac.sqrt() * rect.height();
         let alpha = (80.0 + 150.0 * frac.sqrt()) as u8; // 80..=230
-        let base = if c.close >= c.open { pal.up } else { pal.down };
+        let up = c.close >= c.open;
+        let base = match mode {
+            hyperliquid_terminal::settings::VolumeColor::RedGreen => if up { pal.up } else { pal.down },
+            hyperliquid_terminal::settings::VolumeColor::RedBlue => {
+                if up { Color32::from_rgb(64, 140, 255) } else { pal.down }
+            }
+            hyperliquid_terminal::settings::VolumeColor::Theme => pal.accent,
+        };
         let col = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
         push_quad(
             &mut mesh,
@@ -120,7 +130,7 @@ pub fn draw_volume(ui: &Ui, rect: Rect, candles: &[Candle], pal: &Palette) {
 }
 
 /// Small wall-cell line chart with volume bars at the bottom (2 meshes).
-pub fn draw_mini(ui: &mut Ui, rect: Rect, candles: &[Candle], show_volume: bool, pal: &Palette) {
+pub fn draw_mini(ui: &mut Ui, rect: Rect, candles: &[Candle], show_volume: bool, pal: &Palette, mode: hyperliquid_terminal::settings::VolumeColor) {
     if candles.len() < 2 {
         return;
     }
@@ -136,10 +146,10 @@ pub fn draw_mini(ui: &mut Ui, rect: Rect, candles: &[Candle], show_volume: bool,
         let y = line_rect.bottom() - ((c.close - lo) / (hi - lo)) as f32 * line_rect.height();
         pts.push(Pos2::new(x, y));
     }
-    ui.painter_at(rect).add(Shape::mesh(polyline_mesh(&pts, 1.6, col)));
+    ui.painter_at(rect).add(Shape::mesh(polyline_mesh(&pts, 1.8, col)));
     if show_volume {
         let vol_rect = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - vol_h), rect.max);
-        draw_volume(ui, vol_rect, candles, pal);
+        draw_volume(ui, vol_rect, candles, pal, mode);
     }
 }
 
@@ -155,6 +165,7 @@ pub fn draw_focus(
     candles: &[Candle],
     show_volume: bool,
     pal: &Palette,
+    mode: hyperliquid_terminal::settings::VolumeColor,
     view: &mut ViewState,
 ) -> Option<usize> {
     if candles.len() < 2 {
@@ -199,7 +210,7 @@ pub fn draw_focus(
         let y = y_at(p);
         painter.line_segment(
             [Pos2::new(price_rect.left(), y), Pos2::new(price_rect.right(), y)],
-            Stroke::new(0.5_f32, pal.border),
+            Stroke::new(0.5_f32, pal.hairline),
         );
         painter.text(
             Pos2::new(price_rect.right() - 4.0, y.clamp(price_rect.top() + 8.0, price_rect.bottom() - 8.0)),
@@ -244,7 +255,7 @@ pub fn draw_focus(
     }
     if show_volume {
         let vol_rect = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - vol_h), rect.max);
-        draw_volume(ui, vol_rect, slice, pal);
+        draw_volume(ui, vol_rect, slice, pal, mode);
     }
     // crosshair snapped to nearest candle + tooltip kept inside the chart
     let mut hovered = None;
@@ -294,7 +305,7 @@ pub fn draw_focus(
             }
             let ty = (pos.y + 12.0).min(rect.bottom() - th - 4.0).max(rect.top() + 4.0);
             let tip = Rect::from_min_size(Pos2::new(tx, ty), egui::vec2(tw, th));
-            painter.rect(tip, 8.0, pal.cell_bg, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+            painter.rect(tip, 8.0, pal.raised_bg, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
             for (i, line) in lines.iter().enumerate() {
                 painter.text(
                     Pos2::new(tip.left() + 8.0, tip.top() + 12.0 + i as f32 * 15.0),

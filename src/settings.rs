@@ -354,6 +354,16 @@ pub fn hold_progress(start: f64, now: f64) -> f32 {
 
 /// All user settings, persisted in the SQLite `settings` table.
 /// Wall pool is fixed at Top 24; grid mode picks how many show at once.
+/// Volume-bar colour mode (2.9.47): follow candle
+/// red/green, red/blue, or the theme accent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeColor { RedGreen, RedBlue, Theme }
+impl VolumeColor {
+    pub fn key(self)->&'static str{match self{VolumeColor::RedGreen=>"red_green",VolumeColor::RedBlue=>"red_blue",VolumeColor::Theme=>"theme"}}
+    pub fn from_key(k:&str)->Self{match k{"red_blue"=>VolumeColor::RedBlue,"theme"=>VolumeColor::Theme,_=>VolumeColor::RedGreen}}
+    pub const ALL:[VolumeColor;3]=[VolumeColor::RedGreen,VolumeColor::RedBlue,VolumeColor::Theme];
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub lang: Lang,
@@ -365,6 +375,7 @@ pub struct Settings {
     pub refresh_secs: u64,
     pub points: usize, // wall line points: any 60..=180 (wheel up-10/down+10, presets 60/90/180)
     pub show_volume: bool,
+    pub volume_color: VolumeColor,
     pub retention_days: i64,
     pub always_on_top: bool,
     pub start_maximized: bool,
@@ -421,6 +432,7 @@ impl Default for Settings {
             refresh_secs: 20,
             points: 60,
             show_volume: true,
+            volume_color: VolumeColor::RedGreen,
             retention_days: 180, // long-term SQL cache (2.4); newest 300/series always kept
             always_on_top: false,
             start_maximized: false,
@@ -494,6 +506,7 @@ impl Settings {
             || self.default_tf != draft.default_tf
             || self.points != draft.points
             || self.show_volume != draft.show_volume
+            || self.volume_color != draft.volume_color
             || self.refresh_secs != draft.refresh_secs
             || self.retention_days != draft.retention_days
             || self.always_on_top != draft.always_on_top
@@ -522,6 +535,7 @@ impl Settings {
         self.default_tf = draft.default_tf.clone();
         self.points = draft.points;
         self.show_volume = draft.show_volume;
+        self.volume_color = draft.volume_color;
         self.refresh_secs = draft.refresh_secs;
         self.retention_days = draft.retention_days;
         self.always_on_top = draft.always_on_top;
@@ -590,6 +604,9 @@ impl Settings {
         }
         if let Some(v) = get("show_volume") {
             s.show_volume = v != "0";
+        }
+        if let Some(v) = get("volume_color") {
+            s.volume_color = VolumeColor::from_key(&v);
         }
         {
             // 2.4 long-term cache: old 3-day default migrates to 180 once.
@@ -692,6 +709,7 @@ impl Settings {
         db.set_setting("refresh_secs", &self.refresh_secs.to_string());
         db.set_setting("points", &self.points.to_string());
         db.set_setting("show_volume", if self.show_volume { "1" } else { "0" });
+        db.set_setting("volume_color", self.volume_color.key());
         db.set_setting("retention_days", &self.retention_days.to_string());
         db.set_setting("always_on_top", if self.always_on_top { "1" } else { "0" });
         db.set_setting("start_maximized", if self.start_maximized { "1" } else { "0" });

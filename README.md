@@ -1,15 +1,18 @@
-# Hyperliquid Terminal 2.9.44
+# Hyperliquid Terminal 2.9.47
 
 Hyperliquid 多圖牆桌面終端（Rust egui + wgpu，單一 exe，Windows 11 x64）。
 雙擊 `HyperliquidTerminal.exe` 就開，唔使安裝 runtime。未簽名，SmartScreen 彈提示時撳「其他資訊 → 仍要執行」。
 
-## 今版更新（2.9.44）
+## 今版更新（2.9.47）
 
-- **唔要光點**：版本掣 Checking 淨係顯示「Checking…」，冇光點旋轉、冇隨機等待，結果一到即顯示（完成小煙花照舊）。
-- **Dock 螢幕同位置自己揀**：設定「系統」讀取而家接住嘅螢幕清單，下拉揀 Dock 擺邊個螢幕，再揀上左／上中／上右／下左／下中／下右六個位置；每次入 Dock 精確落嗰個位，唔再記錄拖移位置（轉換唔再慢慢跑走）。返 Dashboard 就喺 Dock 嗰個螢幕最大化。
-- **右鍵選單圖標化**：Wall／List 右鍵第一項「去 Hyperliquid」主題色加右上箭頭，其餘項（開單圖圖表圖標／自選／釘住／複製）每項自繪圖標加文字。
-- **填充唔穿模**：色相拉桿彩虹軌道兩端收圓，唔再方角穿出圓角框；左邊 accent bar 收埋入圓角入面。
-- 其餘照舊：Dock 版面（頂部資訊一行含窗口%、全闊 16:9 圖表、五格 ticker 扁平橫排單行）、hover Market／TF／Points、hold to change、進度動畫基準加小煙花、卡頓修復、設定 Hermes 置中排版、亮色淺灰、weight 預算 99%、增量攞蠟燭。
+- **量柱平方根縮放**：Wall 量柱高度 = √(成交量 ÷ 窗口最大成交量) × 1000；設定「量柱顏色」可揀跟紅綠／跟紅藍／跟主題色。
+- **所有 hold-to-change 還原舊動畫**：線性填充；底部三掣 Back／Restore／Applied 舊樣式。
+- **統一 Icon**：全 mode 左上（Dock／Dashboard 標題列、側欄品牌位）直接用 exe icon A 版本身像素，唔係另畫近似版。
+- **Dock 跑馬燈上下居中**：五格 ticker 喺圖表同底部行之間上下居中，上下間距均勻（各 6px），唔再貼住底部行。
+- **icon 圓點縮細**：exe icon 同標題 logo 折線右上圓環半徑改 A 版（512 圖 r22），多尺寸 ico 重新嵌入。
+- **整體新界面**：全 app 一套設計語言——同一條表面階梯（底／側欄／卡／浮起／凹槽）、同一種 hairline、圓角 8、同一套字體層次（幣名／價／百分比／標籤），標題列、跑馬燈、側欄、頂部控制、Wall 卡、List、Single、設定、Dock、選單、狀態列全部跟同一規矩，光暗兩色一致。強調色只用喺焦點／選中／即時，唔再有大嚿實色 teal：設定 segmented／toggle、側欄選中、語言／主題選中全部改做淡染底加強調邊加強調字。
+- **icon 全面轉新**：Dashboard 同 Dock 標題列、側欄品牌位，全部用 exe icon 折線量柱設計（深色 tile、折線 ring 端點、紅綠量柱），標題列放大到睇得清（22px／Dock 20px），模式改做小 pill；舊實色方塊全 app 冇晒，Wall／List／Single／設定每一頁都係同一粒。
+- 其餘照舊：Dock 螢幕同六個位置自己揀、Dashboard 喺 Dock 螢幕最大化、Dock 版面（頂部資訊一行含窗口%、全闊 16:9 圖表、五格 ticker）、hover Market／TF／Points、hold to change、唔要光點、右鍵圖標選單、填充唔穿模、設定 Hermes 置中四種控件、亮色淺灰、weight 預算 99%、增量攞蠟燭。
 
 ## 功能
 

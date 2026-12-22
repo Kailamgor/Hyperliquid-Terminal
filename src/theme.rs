@@ -15,6 +15,15 @@ pub struct Palette {
     pub sidebar_bg: Color32,
     pub hover_bg: Color32,
     pub active_bg: Color32,
+    // 2.9.45 design-system tokens: one surface ladder for
+    // every surface (title / ticker / sidebar / header /
+    // cards / list / settings / dock / menus / status).
+    // bg < sidebar < cell < raised; inset is the recessed
+    // track behind segmented/slider/dropdown controls.
+    pub raised_bg: Color32,
+    pub inset_bg: Color32,
+    pub hairline: Color32,
+    pub faint: Color32,
     // Volume bars reuse up/down (red/green following each candle).
 }
 
@@ -30,32 +39,40 @@ pub fn palette(dark: bool, accent_hue: i64) -> Palette {
     if dark {
         Palette {
             dark: true,
-            bg: Color32::from_rgb(13, 17, 23),
-            cell_bg: Color32::from_rgb(22, 27, 34),
-            border: Color32::from_rgb(48, 54, 61),
-            text: Color32::from_rgb(230, 237, 243),
-            muted: Color32::from_rgb(139, 148, 158),
+            bg: Color32::from_rgb(10, 14, 19),
+            cell_bg: Color32::from_rgb(18, 24, 33),
+            border: Color32::from_rgb(42, 52, 66),
+            text: Color32::from_rgb(232, 238, 245),
+            muted: Color32::from_rgb(148, 160, 173),
             up: Color32::from_rgb(46, 189, 133), // vivid green (candles/line/%)
             down: Color32::from_rgb(246, 70, 93), // vivid red
             accent: accent_col,
-            sidebar_bg: Color32::from_rgb(16, 21, 28),
-            hover_bg: Color32::from_rgb(33, 41, 52),
-            active_bg: blend(accent_col, Color32::from_rgb(13, 17, 23), 0.78),
+            sidebar_bg: Color32::from_rgb(13, 18, 25),
+            hover_bg: Color32::from_rgb(30, 39, 51),
+            active_bg: blend(accent_col, Color32::from_rgb(18, 24, 33), 0.82),
+            raised_bg: Color32::from_rgb(26, 34, 45),
+            inset_bg: Color32::from_rgb(12, 17, 24),
+            hairline: Color32::from_rgb(32, 41, 53),
+            faint: Color32::from_rgb(102, 115, 129),
         }
     } else {
         Palette {
             dark: false,
-            bg: Color32::from_rgb(226, 230, 234), // light grey, no white (2.9.39)
-            cell_bg: Color32::from_rgb(236, 238, 241),
-            border: Color32::from_rgb(196, 204, 212),
-            text: Color32::from_rgb(31, 35, 40),
-            muted: Color32::from_rgb(101, 109, 118),
+            bg: Color32::from_rgb(221, 226, 232), // light grey, no white (2.9.39)
+            cell_bg: Color32::from_rgb(234, 237, 241),
+            border: Color32::from_rgb(178, 188, 199),
+            text: Color32::from_rgb(27, 33, 41),
+            muted: Color32::from_rgb(88, 100, 112),
             up: Color32::from_rgb(0, 150, 94), // vivid green on light
             down: Color32::from_rgb(211, 47, 47), // vivid red on light
             accent: accent_col,
-            sidebar_bg: Color32::from_rgb(216, 221, 226),
-            hover_bg: Color32::from_rgb(206, 213, 220),
-            active_bg: blend(accent_col, Color32::from_rgb(236, 238, 241), 0.82),
+            sidebar_bg: Color32::from_rgb(210, 216, 224),
+            hover_bg: Color32::from_rgb(204, 212, 220),
+            active_bg: blend(accent_col, Color32::from_rgb(234, 237, 241), 0.84),
+            raised_bg: Color32::from_rgb(239, 242, 245),
+            inset_bg: Color32::from_rgb(226, 230, 236),
+            hairline: Color32::from_rgb(198, 206, 215),
+            faint: Color32::from_rgb(120, 131, 142),
         }
     }
 }
@@ -96,14 +113,14 @@ pub fn apply(ctx: &egui::Context, dark: bool, accent_hue: i64) {
     let p = palette(dark, accent_hue);
     let mut v = if dark { Visuals::dark() } else { Visuals::light() };
     v.panel_fill = p.bg;
-    v.window_fill = p.cell_bg;
+    v.window_fill = p.raised_bg;
     // No stray black surfaces in light theme (panel separators, scroll
     // areas, extreme backgrounds all follow the palette).
-    v.extreme_bg_color = p.cell_bg;
+    v.extreme_bg_color = p.inset_bg;
     v.faint_bg_color = p.sidebar_bg;
     v.code_bg_color = p.cell_bg;
-    v.widgets.noninteractive.bg_fill = p.sidebar_bg;
-    v.widgets.inactive.bg_fill = p.hover_bg;
+    v.widgets.noninteractive.bg_fill = p.cell_bg;
+    v.widgets.inactive.bg_fill = p.cell_bg;
     v.widgets.inactive.fg_stroke.color = p.text;
     v.widgets.open.bg_fill = p.active_bg;
     v.override_text_color = Some(p.text);
@@ -118,7 +135,7 @@ pub fn apply(ctx: &egui::Context, dark: bool, accent_hue: i64) {
     v.menu_corner_radius = egui::CornerRadius::same(8);
     v.window_stroke = egui::Stroke::new(1.0_f32, p.border);
     v.selection.bg_fill = p.active_bg;
-    v.selection.stroke.color = p.muted;
+    v.selection.stroke.color = p.accent;
     // Button frame alignment (2.9.11): egui's default hovered
     // expansion (2px) made hovered buttons grow past their
     // neighbours and the border sit off the layout rect.
@@ -135,6 +152,15 @@ pub fn apply(ctx: &egui::Context, dark: bool, accent_hue: i64) {
         w.expansion = 0.0;
         w.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
     }
+    // Buttons paint weak_bg_fill, not bg_fill (2.9.45):
+    // without this every egui Button stayed default grey
+    // (60,60,60) while custom-drawn controls followed the
+    // palette -- the main source of the old mixed look.
+    v.widgets.noninteractive.weak_bg_fill = p.cell_bg;
+    v.widgets.inactive.weak_bg_fill = p.cell_bg;
+    v.widgets.hovered.weak_bg_fill = p.raised_bg;
+    v.widgets.active.weak_bg_fill = p.active_bg;
+    v.widgets.open.weak_bg_fill = p.active_bg;
     ctx.set_visuals(v);
     ctx.style_mut(|style| {
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
@@ -202,4 +228,36 @@ pub fn draw_theme_icon(
             );
         }
     }
+}
+
+/// The one app logo (2.9.47): the exe icon itself, not a
+/// redrawn approximation. Pixels are assets/icon.png
+/// (A version, ring radius 22) downscaled once to
+/// assets/icon-128.rgba and embedded; every logo in the
+/// UI -- Dashboard title bar, Dock title bar, sidebar
+/// brand block, all pages/modes top-left -- draws this
+/// same texture.
+pub fn draw_logo(painter: &egui::Painter, rect: Rect, _pal: &Palette) {
+    let w = rect.width().min(rect.height());
+    let tile = Rect::from_center_size(rect.center(), Vec2::splat(w));
+    let ctx = painter.ctx().clone();
+    let tex_id = egui::Id::new("exe_icon_a_texture");
+    let cached: Option<egui::TextureHandle> =
+        ctx.data(|d| d.get_temp::<egui::TextureHandle>(tex_id));
+    let tex = match cached {
+        Some(t) => t,
+        None => {
+            let bytes: &[u8] = include_bytes!("../assets/icon-128.rgba");
+            let img = egui::ColorImage::from_rgba_unmultiplied([128, 128], bytes);
+            let t = ctx.load_texture("exe_icon_a", img, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(tex_id, t.clone()));
+            t
+        }
+    };
+    painter.image(
+        tex.id(),
+        tile,
+        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
 }

@@ -111,7 +111,7 @@ fn draw_firework(painter: &egui::Painter, center: egui::Pos2, frac: f32, pal: &t
 fn draw_hold_icon(painter: &egui::Painter, center: egui::Pos2, r: f32, frac: f32, pal: &theme::Palette) {
     painter.circle_stroke(center, r, egui::Stroke::new(1.4_f32, pal.muted));
     painter.circle_filled(center, r * 0.34, pal.accent);
-    let sweep = if frac > 0.0 { ease_out_cubic(frac) } else { 0.22 };
+    let sweep = if frac > 0.0 { frac } else { 0.22 };
     let steps = 28;
     let mut prev: Option<egui::Pos2> = None;
     for i in 0..=steps {
@@ -135,10 +135,10 @@ fn draw_mode_toggle(
     label: &str,
     on: bool,
     hold_frac: f32,
-    ppp: f32,
+    _ppp: f32,
     pal: &theme::Palette,
 ) {
-    painter.rect_filled(rect, 8.0, pal.cell_bg);
+    painter.rect_filled(rect, 8.0, pal.raised_bg);
     let a = pal.accent;
     painter.rect_filled(
         rect,
@@ -147,7 +147,7 @@ fn draw_mode_toggle(
     );
     if hold_frac > 0.0 {
         let mut fill = rect;
-        fill.set_width(rect.width() * ease_out_cubic(hold_frac));
+        fill.set_width(rect.width() * hold_frac);
         painter.rect_filled(
             fill,
             8.0,
@@ -187,19 +187,6 @@ fn draw_mode_toggle(
         label,
         egui::FontId::proportional(13.0),
         pal.text,
-    );
-    let snap = |v: f32| (v * ppp.max(0.5)).round() / ppp.max(0.5);
-    let pill = Rect::from_center_size(
-        egui::Pos2::new(snap(rect.right() - 25.0), snap(rect.center().y)),
-        Vec2::new(34.0, 19.0),
-    );
-    painter.rect_filled(pill, 9.5, if on { pal.active_bg } else { pal.hover_bg });
-    painter.rect_stroke(pill, 9.5, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
-    let knob_x = if on { pill.right() - 9.5 } else { pill.left() + 9.5 };
-    painter.circle_filled(
-        egui::Pos2::new(knob_x, pill.center().y),
-        6.0,
-        if on { pal.accent } else { egui::Color32::WHITE },
     );
 }
 
@@ -698,7 +685,7 @@ impl App {
             .map(clamp_points)
             .unwrap_or(chart::FOCUS_DEFAULT_VISIBLE);
         let start_maximized = settings.start_maximized;
-        App {
+        let mut app = App {
             db,
             settings,
             view: match env_override("VIEW").as_deref() {
@@ -880,7 +867,28 @@ impl App {
                 _ => None,
             },
             header_menu_anchor: None,
+        };
+        // Offline preview seed (2.9.45, env-gated): with no
+        // network the ticker/list/dock pools never arrive, so
+        // previews would show empty strips. Seed them from
+        // the cached DB markets (real data, stale-labelled)
+        // only when HLTERMINAL_SHOT_OFFLINE=1.
+        if env_override("SHOT_OFFLINE").as_deref() == Some("1")
+            && !app.markets.is_empty()
+        {
+            let items: Vec<TickerItem> = app.markets.iter().enumerate()
+                .map(|(i, m)| TickerItem {
+                    market: m.clone(),
+                    source: if m.is_xyz() { Scope::Xyz } else { Scope::Crypto },
+                    rank: i + 1,
+                }).collect();
+            app.ticker = items.clone();
+            app.all_markets = items.clone();
+            for list in app.top48_lists.iter_mut() {
+                *list = items.clone();
+            }
         }
+        app
     }
 
     fn is_live(&self) -> bool {
@@ -2327,6 +2335,7 @@ fn picker_rows(
     points: usize,
     tf: &str,
     reorder: bool,
+    volume_color: hyperliquid_terminal::settings::VolumeColor,
 ) -> Option<RowAction> {
     // Fixed-pixel columns (2.8.1): the old fraction-of-width
     // columns squeezed the window-% label into the price at
@@ -2473,6 +2482,10 @@ fn picker_rows(
                 let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(width, 36.0), egui::Sense::click());
                 let painter = ui.painter_at(rect);
+                if this_idx % 2 == 1 && sel != Some(this_idx)
+                    && current_coin != Some(m.coin.as_str()) {
+                    painter.rect_filled(rect, 8.0, pal.inset_bg);
+                }
                 if sel == Some(this_idx) {
                     painter.rect(
                         rect,
@@ -2537,7 +2550,7 @@ fn picker_rows(
                     }
                     if let Some(sr) = col_rect(rect, Col::Spark) {
                         let spark_rect = sr.shrink2(Vec2::new(4.0, 5.0));
-                        chart::draw_mini(ui, spark_rect, slice, false, pal);
+                        chart::draw_mini(ui, spark_rect, slice, false, pal, volume_color);
                     }
                 }
                 // Text cells, each clipped to its own column rect.
@@ -2686,8 +2699,8 @@ fn theme_icon_button(
     } else {
         pal.cell_bg
     };
-    painter.rect(rect, 8.0, bg, egui::Stroke::new(1.0, if selected { pal.border } else { pal.border }), egui::StrokeKind::Inside);
-    let fg = if selected { pal.text } else { pal.muted };
+    painter.rect(rect, 8.0, bg, egui::Stroke::new(1.0, if selected { pal.accent } else { pal.border }), egui::StrokeKind::Inside);
+    let fg = if selected { pal.accent } else { pal.muted };
     theme::draw_theme_icon(&painter, mode, rect.center(), 18.0, fg, bg);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(label)
@@ -2717,20 +2730,24 @@ fn nav_item(
     if resp.is_pointer_button_down_on() {
         painter.rect_filled(rect, 8.0, pal.active_bg);
     } else if active {
-        painter.rect_filled(rect, 8.0, pal.active_bg);
-        // left accent bar
-        let bar = Rect::from_min_size(Pos2::new(rect.left(), rect.top() + 6.0), Vec2::new(3.0, height - 12.0));
+        // 2.9.45: active nav = active tint + hairline frame
+        // + accent bar inset inside the radius (never a
+        // solid accent slab, bar never pierces the corner).
+        painter.rect(rect, 8.0, pal.active_bg,
+            egui::Stroke::new(1.0_f32, pal.hairline), egui::StrokeKind::Inside);
+        let bar = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.top() + 9.0), Vec2::new(3.0, height - 18.0));
         painter.rect_filled(bar, 1.5, pal.accent);
     } else if resp.hovered() {
         painter.rect_filled(rect, 8.0, pal.hover_bg);
     }
     let fg = if active { pal.text } else { pal.muted };
+    let icon_fg = if active { pal.accent } else { pal.faint };
         painter.text(
             Pos2::new(rect.left() + 14.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             icon,
             egui::FontId::proportional(16.0),
-            fg,
+            icon_fg,
         );
         painter.text(
             Pos2::new(rect.left() + 42.0, rect.center().y),
@@ -3740,7 +3757,7 @@ impl eframe::App for App {
                     draw_mode_toggle(
                         &painter,
                         row,
-                        if self.mini { "Dock" } else { "Dashboard" },
+                        if self.mini { "Hold to Dashboard" } else { "Hold to Dock" },
                         self.mini,
                         self.hold_toggle_progress(),
                         ctx.pixels_per_point(),
@@ -3860,33 +3877,41 @@ impl eframe::App for App {
                         }
                     }
                 }
-                // Header: app name + LIVE/STALE dot
-                ui.horizontal(|ui| {
-                    {
-                        ui.label(
-                            RichText::new("Hyperliquid").strong().color(pal.accent).size(17.0),
-                        );
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                        ui.painter().circle_filled(
-                            rect.center(),
-                            4.5,
-                            if live { pal.up } else { pal.down },
-                        );
-                        ui.label(
-                            RichText::new(if live {
-                                if self.settings.lang == Lang::Zh { "即時" } else { "LIVE" }
-                            } else { texts.stale })
-                                .color(if live { pal.up } else { pal.down })
-                                .size(11.0)
-                                .strong(),
-                        );
-                    }
-                });
-                ui.label(
-                    RichText::new("T E R M I N A L").color(pal.muted).size(11.0).strong(),
-                );
-                ui.add_space(10.0);
+                // Brand block (2.9.45): the exe-icon logo
+                // tile + wordmark, same logo as the title
+                // bar. Name in text colour (accent is for
+                // focus/selected/live only), TERMINAL muted
+                // under it, live dot + label on the second
+                // line at the right.
+                {
+                    let (brect, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 44.0), egui::Sense::hover());
+                    let bp = ui.painter_at(brect);
+                    theme::draw_logo(&bp,
+                        Rect::from_center_size(
+                            Pos2::new(brect.left() + 17.0, brect.center().y),
+                            Vec2::splat(34.0)), &pal);
+                    bp.text(Pos2::new(brect.left() + 44.0, brect.top() + 13.0),
+                        egui::Align2::LEFT_CENTER, "Hyperliquid",
+                        egui::FontId::proportional(16.5), pal.text);
+                    bp.text(Pos2::new(brect.left() + 44.0, brect.top() + 32.0),
+                        egui::Align2::LEFT_CENTER, "T E R M I N A L",
+                        egui::FontId::proportional(10.0), pal.muted);
+                    let live_label = if live {
+                        if self.settings.lang == Lang::Zh { "即時" } else { "LIVE" }
+                    } else { texts.stale };
+                    let live_col = if live { pal.up } else { pal.down };
+                    bp.text(Pos2::new(brect.right(), brect.top() + 32.0),
+                        egui::Align2::RIGHT_CENTER, live_label,
+                        egui::FontId::proportional(10.5), live_col);
+                    let lw = ui.fonts(|f| f.layout_no_wrap(
+                        live_label.to_string(),
+                        egui::FontId::proportional(10.5), live_col).size().x);
+                    bp.circle_filled(
+                        Pos2::new(brect.right() - lw - 9.0, brect.top() + 32.0),
+                        3.5, live_col);
+                }
+                ui.add_space(12.0);
 
                 // Drag-reorderable entries: modes group,
                 // then tools group; Settings is pinned below,
@@ -4031,7 +4056,7 @@ impl eframe::App for App {
                         draw_mode_toggle(
                             &painter,
                             rect,
-                            if self.mini { "Dock" } else { "Dashboard" },
+                            if self.mini { "Hold to Dashboard" } else { "Hold to Dock" },
                             self.mini,
                             self.hold_toggle_progress(),
                             ctx.pixels_per_point(),
@@ -4740,7 +4765,7 @@ impl App {
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(pal.cell_bg)
+                    .fill(pal.raised_bg)
                     .stroke(egui::Stroke::new(1.0_f32, pal.border))
                     .corner_radius(8.0)
                     .inner_margin(egui::Margin::same(6))
@@ -4847,8 +4872,8 @@ impl App {
                 }
                 // Box 2: TF selector ‹ current ›
                 let box2 = egui::Frame::new()
-                    .fill(pal.hover_bg)
-                    .stroke(egui::Stroke::new(1.0_f32, pal.muted))
+                    .fill(pal.cell_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, pal.border))
                     .corner_radius(8.0)
                     .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {
@@ -4883,8 +4908,8 @@ impl App {
                 self.apply_zone_steps(2, steps);
                 // Box 3: points + grid (Wall) / shown + pause (K-Line)
                 let box3 = egui::Frame::new()
-                    .fill(pal.hover_bg)
-                    .stroke(egui::Stroke::new(1.0_f32, pal.muted))
+                    .fill(pal.cell_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, pal.border))
                     .corner_radius(8.0)
                     .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {
@@ -5060,8 +5085,8 @@ impl App {
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.label(RichText::new(label).color(pal.muted).size(11.0));
-                            ui.label(RichText::new(value).color(pal.text).size(13.0));
+                            ui.label(RichText::new(label).color(pal.faint).size(10.5));
+                            ui.label(RichText::new(value).color(pal.text).size(13.5));
                         },
                     );
                 };
@@ -5359,7 +5384,16 @@ impl App {
                 // Dock preview: wall/ticker readiness never
                 // completes in mini mode (only the showing coin
                 // is fetched), so gate on live + frames instead.
-                let ready = if self.mini {
+                // Offline preview (2.9.45): HLTERMINAL_SHOT_OFFLINE=1
+                // fires on cached DB data when the network is
+                // unavailable, so previews can still be generated
+                // from real (cached) market data; the UI honestly
+                // shows its stale state in that case.
+                let offline = env_override("SHOT_OFFLINE").as_deref() == Some("1");
+                let ready = if offline {
+                    self.frames > 90
+                        && (!self.markets.is_empty() || self.view == View::Settings)
+                } else if self.mini {
                     live && !self.markets.is_empty() && self.frames > 90
                 } else {
                     live && wall_ready && focus_ready && ticker_ready && self.frames > 30
@@ -5961,53 +5995,42 @@ impl App {
                 if drag.double_clicked() && !dock {
                     action = 4;
                 }
-                // Logo + name + mode. Logo = exe icon 1
-                // (2.9.44): dark tile, accent line over volume
-                // bars, drawn to match the .ico design.
+                // Logo + name + mode pill (2.9.45): the one
+                // exe-icon logo (theme::draw_logo) at a
+                // legible title size -- 22px Dashboard /
+                // 20px Dock -- identical tile and geometry
+                // on every page and in Dock. Mode is a small
+                // active-tint pill, not muted trailing text.
+                let logo_size = if dock { 20.0 } else { 22.0 };
                 let logo = egui::Rect::from_center_size(
-                    egui::Pos2::new(rect.left() + 18.0 * ts, rect.center().y),
-                    Vec2::splat(if dock { 16.0 } else { 18.0 }),
+                    egui::Pos2::new(rect.left() + 12.0 + logo_size / 2.0, rect.center().y),
+                    Vec2::splat(logo_size),
                 );
-                painter.rect_filled(logo, 4.0, pal.cell_bg);
-                painter.rect_stroke(logo, 4.0,
-                    egui::Stroke::new(1.0_f32, pal.border),
-                    egui::StrokeKind::Inside);
-                {
-                    let s = logo.width() / 18.0;
-                    let o = logo.min;
-                    let pt = |x: f32, y: f32| egui::Pos2::new(o.x + x * s, o.y + y * s);
-                    // Volume bars along the bottom.
-                    for (i, h) in [3.0_f32, 5.0, 4.0, 6.0].iter().enumerate() {
-                        let bx = 3.0 + i as f32 * 3.2;
-                        painter.rect_filled(
-                            egui::Rect::from_min_max(pt(bx, 15.0 - h), pt(bx + 2.0, 15.0)),
-                            0.5,
-                            egui::Color32::from_rgba_unmultiplied(
-                                pal.accent.r(), pal.accent.g(), pal.accent.b(), 110),
-                        );
-                    }
-                    // Price line over the bars.
-                    let pts = [pt(3.0, 10.0), pt(6.5, 6.0), pt(9.5, 8.0), pt(12.5, 4.0), pt(15.0, 5.5)];
-                    for w in pts.windows(2) {
-                        painter.line_segment([w[0], w[1]],
-                            egui::Stroke::new(1.6_f32, pal.accent));
-                    }
-                    painter.circle_filled(pts[4], 1.4, pal.accent);
-                }
-                painter.text(
-                    egui::Pos2::new(rect.left() + 32.0 * ts, rect.center().y),
+                theme::draw_logo(&painter, logo, pal);
+                let name_rect = painter.text(
+                    egui::Pos2::new(logo.right() + 9.0, rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     "Hyperliquid Terminal",
                     egui::FontId::proportional(if dock { 12.5 } else { 13.0 }),
                     pal.text,
                 );
-                let name_w = if dock { 124.0 } else { 132.0 };
+                let mode_label = if dock { "Dock" } else { "Dashboard" };
+                let mode_w = ui.fonts(|f| f.layout_no_wrap(
+                    mode_label.to_string(),
+                    egui::FontId::proportional(11.0), pal.accent).size().x);
+                let pill = egui::Rect::from_min_size(
+                    egui::Pos2::new(name_rect.right() + 8.0, rect.center().y - 9.0),
+                    Vec2::new(mode_w + 16.0, 18.0),
+                );
+                painter.rect(pill, 8.0, pal.active_bg,
+                    egui::Stroke::new(1.0_f32, pal.hairline),
+                    egui::StrokeKind::Inside);
                 painter.text(
-                    egui::Pos2::new(rect.left() + 32.0 * ts + name_w, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    if dock { "· Dock" } else { "· Dashboard" },
-                    egui::FontId::proportional(if dock { 11.5 } else { 12.0 }),
-                    pal.muted,
+                    pill.center(),
+                    egui::Align2::CENTER_CENTER,
+                    mode_label,
+                    egui::FontId::proportional(11.0),
+                    pal.accent,
                 );
                 // Window buttons, right-aligned, app palette.
                 let tips: [&str; 3] = if zh {
@@ -6418,12 +6441,12 @@ impl App {
                 egui::Pos2::new(chart_x, chart_y),
                 Vec2::new(chart_w, chart_h),
             );
-            painter.rect_filled(chart_rect, 8.0, pal.cell_bg);
+            painter.rect_filled(chart_rect, 8.0, pal.inset_bg);
             painter.rect_stroke(chart_rect, 8.0,
                 egui::Stroke::new(1.0_f32, pal.border),
                 egui::StrokeKind::Inside);
             if let Some(cs) = self.candles.get(&coin).filter(|c| c.len() >= 2) {
-                chart::draw_mini(ui, chart_rect.shrink(4.0), cs, true, pal);
+                chart::draw_mini(ui, chart_rect.shrink(4.0), cs, true, pal, self.settings.volume_color);
             }
         } else {
             painter.text(
@@ -6436,9 +6459,20 @@ impl App {
         // line each: -1, showing, +1, +2, +3 left to
         // right; showing always slot two. 2.9.36:
         // progress is the original left-to-right glow.
+        // 2.9.47: ticker centred vertically between the
+        // chart and the bottom row (Yip: too close to the
+        // bottom row, blank pixels above). Strip back to
+        // 30px; the 42px band between chart bottom and
+        // bottom-row top splits into equal 6px gaps above
+        // and below at design size, computed from the
+        // actual rects so it stays centred at any scale.
+        let strip_h = 30.0;
+        let band_top = chart_y + chart_h;
+        let band_bottom = full.bottom() - 34.0;
+        let strip_top = band_top + ((band_bottom - band_top) - strip_h) / 2.0;
         let strip = Rect::from_min_size(
-            egui::Pos2::new(full.left(), chart_y + chart_h + 6.0),
-            Vec2::new(full.width(), 30.0),
+            egui::Pos2::new(full.left(), strip_top),
+            Vec2::new(full.width(), strip_h),
         );
         let frac = (self.mini_cycle_at.elapsed().as_secs_f32() / 10.0).clamp(0.0, 1.0);
         let mut clicked_coin: Option<String> = None;
@@ -6553,7 +6587,7 @@ impl App {
                     }
                 }
                 painter.rect_stroke(rect, 8.0,
-                    egui::Stroke::new(if is_cur { 2.0_f32 } else { 1.0_f32 },
+                    egui::Stroke::new(if is_cur { 1.5_f32 } else { 1.0_f32 },
                         if is_cur { pal.accent } else { pal.border }),
                     egui::StrokeKind::Inside);
                 // Single-line flat ticker cell (2.9.43):
@@ -6615,7 +6649,7 @@ impl App {
         draw_mode_toggle(
             &painter,
             toggle,
-            "Dock",
+            "Hold to Dashboard",
             true,
             hold_frac,
             ui.ctx().pixels_per_point(),
@@ -6636,7 +6670,7 @@ impl App {
             };
             // Pure text, no circle icon (2.9.44).
             painter.text(
-                hint_rect.center(),
+                rect.center(),
                 egui::Align2::CENTER_CENTER,
                 hint,
                 egui::FontId::proportional(11.5), pal.muted);
@@ -6755,13 +6789,15 @@ impl App {
                 Pos2::new(chip_x, r.top() - 9.0),
                 Vec2::new(chip_w, 18.0),
             );
-            painter.rect_filled(chip, 8.0, pal.accent);
+            painter.rect(chip, 8.0, pal.active_bg,
+                egui::Stroke::new(1.0_f32, pal.accent),
+                egui::StrokeKind::Inside);
             painter.text(
                 chip.center(),
                 egui::Align2::CENTER_CENTER,
                 label,
                 egui::FontId::proportional(12.0),
-                egui::Color32::WHITE,
+                pal.accent,
             );
             let _ = texts;
         }
@@ -6949,6 +6985,7 @@ impl App {
                     self.settings.points,
                     &self.tf.clone(),
                     false,
+                    self.settings.volume_color,
                 );
                 self.picker_scroll_to_sel = false;
             });
@@ -7055,7 +7092,7 @@ impl App {
                 painter.rect(
                     cell,
                     8.0,
-                    if hovered_cell { pal.hover_bg } else { pal.cell_bg },
+                    if hovered_cell { pal.hover_bg } else { pal.raised_bg },
                     egui::Stroke::new(
                         1.0_f32,
                         if hovered_cell { pal.accent } else { pal.border },
@@ -7215,6 +7252,7 @@ impl App {
                     &self.tf.clone(),
                     self.settings.points,
                     self.settings.show_volume,
+                    self.settings.volume_color,
                     self.settings.clock_tz_min,
                     starred,
                     pal,
@@ -7544,6 +7582,7 @@ impl App {
             self.settings.points,
             &self.tf.clone(),
             reorder,
+            self.settings.volume_color,
         );
         self.list_scroll_to_sel = false;
         let pick_scope = if self.list_watch_tab {
@@ -7661,6 +7700,7 @@ impl App {
             cs,
             self.settings.show_volume,
             pal,
+            self.settings.volume_color,
             &mut view,
         );
         // draw_focus may reset on double-click (back to 100 shown).

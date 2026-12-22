@@ -115,6 +115,7 @@ pub fn draw_cell(
     tf: &str,
     points: usize,
     show_volume: bool,
+    volume_color: hyperliquid_terminal::settings::VolumeColor,
     tz_min: Option<i32>,
     starred: bool,
     pal: &Palette,
@@ -122,17 +123,15 @@ pub fn draw_cell(
 ) -> CellAction {
     let resp = ui.allocate_rect(rect, Sense::click());
     let painter = ui.painter_at(rect);
-    if resp.hovered() {
-        // soft shadow on hover (card-style lift, layout concept only)
-        let shadow = rect.translate(egui::vec2(0.0, 2.0));
-        painter.rect_filled(shadow, 8.0, egui::Color32::from_black_alpha(40));
-    }
-    let border = if resp.hovered() { pal.muted } else { pal.border };
+    // 2.9.45: hover lifts the surface one step (cell ->
+    // raised) with an accent frame exactly on the rect;
+    // no drop shadow (one flat surface ladder everywhere).
+    let border = if resp.hovered() { pal.accent } else { pal.hairline };
     let border_w = if resp.hovered() { 1.5_f32 } else { 1.0_f32 };
     painter.rect(
         rect,
         8.0,
-        pal.cell_bg,
+        if resp.hovered() { pal.raised_bg } else { pal.cell_bg },
         Stroke::new(border_w, border),
         egui::StrokeKind::Inside,
     );
@@ -157,7 +156,7 @@ pub fn draw_cell(
             .max_rect(Rect::from_min_size(inner.min, Vec2::new(inner.width(), head_h)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    child.label(RichText::new(format!("#{rank}")).color(pal.muted).size(12.0 * sc));
+    child.label(RichText::new(format!("#{rank}")).color(pal.faint).size(11.5 * sc));
     child.label(
         RichText::new(market.short_name())
             .color(pal.text)
@@ -214,7 +213,7 @@ pub fn draw_cell(
         Pos2::new(inner.right(), inner.bottom() - 16.0 * sc),
     );
     if candles.len() >= 2 {
-        chart::draw_mini(ui, chart_rect, candles, show_volume, pal);
+        chart::draw_mini(ui, chart_rect, candles, show_volume, pal, volume_color);
     } else {
         ui.painter_at(chart_rect).text(
             chart_rect.center(),

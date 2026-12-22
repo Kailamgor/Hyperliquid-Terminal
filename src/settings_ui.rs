@@ -91,7 +91,7 @@ fn row<R>(
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().line_segment(
         [line_rect.left_center(), line_rect.right_center()],
-        egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(128, 140, 155, 36)),
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(140, 155, 170, 44)),
     );
     ui.add_space(10.0);
     out
@@ -122,8 +122,8 @@ fn segmented<T: Copy + PartialEq>(
     let seg_w = total_w / options.len().max(1) as f32;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, SEG_H), Sense::hover());
     let painter = ui.painter_at(rect);
-    // track
-    painter.rect_filled(rect, 8.0, pal.hover_bg);
+    // track: recessed inset surface (2.9.45 control language)
+    painter.rect_filled(rect, 8.0, pal.inset_bg);
     painter.rect_stroke(rect, 8.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
     for (i, (value, label)) in options.iter().enumerate() {
         let seg = Rect::from_min_size(
@@ -133,15 +133,15 @@ fn segmented<T: Copy + PartialEq>(
         let resp = ui.interact(seg, ui.id().with(("seg", salt, i, label)), Sense::click());
         let active = *current == *value;
         if active {
-            painter.rect_filled(seg.shrink(2.0), 6.0, pal.accent);
+            // Active = tint + accent frame + accent text,
+            // never a solid accent slab (2.9.45).
+            painter.rect(seg.shrink(2.0), 6.0, pal.active_bg,
+                egui::Stroke::new(1.0_f32, pal.accent),
+                egui::StrokeKind::Inside);
         } else if resp.hovered() {
-            painter.rect_filled(seg.shrink(2.0), 6.0, pal.active_bg);
+            painter.rect_filled(seg.shrink(2.0), 6.0, pal.hover_bg);
         }
-        let color = if active {
-            if pal.dark { Color32::from_rgb(6, 24, 22) } else { Color32::WHITE }
-        } else {
-            pal.text
-        };
+        let color = if active { pal.accent } else { pal.muted };
         painter.text(
             seg.center(),
             egui::Align2::CENTER_CENTER,
@@ -185,7 +185,7 @@ fn segmented_theme(
     let h = SEG_H;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 8.0, pal.hover_bg);
+    painter.rect_filled(rect, 8.0, pal.inset_bg);
     painter.rect_stroke(rect, 8.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
     for (i, (value, label)) in options.iter().enumerate() {
         let seg = Rect::from_min_size(
@@ -195,19 +195,17 @@ fn segmented_theme(
         let resp = ui.interact(seg, ui.id().with(("seg", "theme", i, label)), Sense::click());
         let active = *current == *value;
         let seg_bg = if active {
-            painter.rect_filled(seg.shrink(2.0), 6.0, pal.accent);
-            pal.accent
-        } else if resp.hovered() {
-            painter.rect_filled(seg.shrink(2.0), 6.0, pal.active_bg);
+            painter.rect(seg.shrink(2.0), 6.0, pal.active_bg,
+                egui::Stroke::new(1.0_f32, pal.accent),
+                egui::StrokeKind::Inside);
             pal.active_bg
-        } else {
+        } else if resp.hovered() {
+            painter.rect_filled(seg.shrink(2.0), 6.0, pal.hover_bg);
             pal.hover_bg
-        };
-        let color = if active {
-            if pal.dark { Color32::from_rgb(6, 24, 22) } else { Color32::WHITE }
         } else {
-            pal.text
+            pal.inset_bg
         };
+        let color = if active { pal.accent } else { pal.muted };
         // Icon only (no text label), bigger, tooltip explains.
         theme::draw_theme_icon(&painter, *value, seg.center(), 17.0, color, seg_bg);
         let resp = resp.on_hover_text(*label);
@@ -266,9 +264,12 @@ fn switch_inner(ui: &mut Ui, pal: &theme::Palette, salt: &str, on: &mut bool, _w
         *on = !*on;
     }
     let painter = ui.painter_at(rect);
-    let track = if *on { pal.accent } else { pal.hover_bg };
+    // On = active tint + accent frame (2.9.45: accent is
+    // a signal, not a slab); knob carries the accent.
+    let track = if *on { pal.active_bg } else { pal.inset_bg };
     painter.rect_filled(rect, 14.0, track);
-    painter.rect_stroke(rect, 14.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    painter.rect_stroke(rect, 14.0, egui::Stroke::new(1.0_f32,
+        if *on { pal.accent } else { pal.border }), egui::StrokeKind::Inside);
     // knob slides with a short animation
     let t = ui.ctx().animate_value_with_time(
         ui.id().with(("switch-t", salt)),
@@ -285,7 +286,8 @@ fn switch_inner(ui: &mut Ui, pal: &theme::Palette, salt: &str, on: &mut bool, _w
         snap(rect.left() + knob_r + 3.0 + t.clamp(0.0, 1.0) * travel),
         snap(rect.center().y),
     );
-    painter.circle_filled(knob_c, knob_r, Color32::WHITE);
+    painter.circle_filled(knob_c, knob_r,
+        if *on { pal.accent } else { pal.muted });
     painter.circle_stroke(
         knob_c,
         knob_r,
@@ -365,7 +367,7 @@ fn value_slider(
         }
     }
     let painter = ui.painter_at(rect);
-    painter.rect_filled(track, 3.0, pal.hover_bg);
+    painter.rect_filled(track, 3.0, pal.inset_bg);
     painter.rect_stroke(track, 3.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
     let frac = if max > min {
         ((*value - min) as f32 / (max - min) as f32).clamp(0.0, 1.0)
@@ -393,7 +395,7 @@ fn value_slider(
         Pos2::new(rect.right() - value_w, rect.top()),
         Vec2::new(value_w, SEG_H),
     );
-    painter.rect_filled(pill, 8.0, pal.hover_bg);
+    painter.rect_filled(pill, 8.0, pal.raised_bg);
     painter.rect_stroke(pill, 8.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
     painter.text(
         pill.center(),
@@ -481,7 +483,7 @@ fn hue_slider(ui: &mut Ui, pal: &theme::Palette, hue: &mut i64, width: f32) -> b
     painter.circle_stroke(knob_c, knob_r + 1.0, egui::Stroke::new(1.0_f32, pal.border));
     // Value pill: swatch + degrees.
     let pill = Rect::from_min_size(Pos2::new(rect.right() - value_w, rect.top()), Vec2::new(value_w, SEG_H));
-    painter.rect_filled(pill, 8.0, pal.hover_bg);
+    painter.rect_filled(pill, 8.0, pal.raised_bg);
     painter.rect_stroke(pill, 8.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
     painter.circle_filled(Pos2::new(pill.left() + 14.0, pill.center().y), 7.0, col);
     painter.text(
@@ -529,8 +531,10 @@ fn dropdown(
     }
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, SEG_H), Sense::click());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 8.0, pal.hover_bg);
-    painter.rect_stroke(rect, 8.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    painter.rect_filled(rect, 8.0, pal.raised_bg);
+    painter.rect_stroke(rect, 8.0, egui::Stroke::new(1.0_f32,
+        if open || resp.hovered() { pal.accent } else { pal.border }),
+        egui::StrokeKind::Inside);
     let cur_label = options
         .iter()
         .find(|(v, _)| v == current)
@@ -570,7 +574,7 @@ fn dropdown(
         let list_h = SEG_H * options.len() as f32;
         let (list, _) = ui.allocate_exact_size(Vec2::new(total_w, list_h), Sense::hover());
         let painter = ui.painter_at(list);
-        painter.rect_filled(list, 8.0, pal.cell_bg);
+        painter.rect_filled(list, 8.0, pal.raised_bg);
         painter.rect_stroke(list, 8.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
         for (i, (value, label)) in options.iter().enumerate() {
             let row_r = Rect::from_min_size(
@@ -679,7 +683,7 @@ fn hold_action_button(
     if progress > 0.0 {
         let fill = Rect::from_min_size(
             rect.min,
-            Vec2::new(rect.width() * hyperliquid_terminal::model::ease_out_cubic(progress), rect.height()),
+            Vec2::new(rect.width() * progress, rect.height()),
         );
         painter.rect_filled(fill, 8.0, pal.accent);
     }
@@ -689,11 +693,6 @@ fn hold_action_button(
         egui::Stroke::new(1.0_f32, if accent_border { pal.accent } else { pal.border }),
         egui::StrokeKind::Inside,
     );
-    if fired {
-        // Completion firework (2.9.40), same small burst as
-        // the mode toggle landing.
-        crate::draw_firework(&painter, rect.center(), 0.35, pal);
-    }
     let color = if enabled { pal.text } else { pal.muted };
     painter.text(
         Pos2::new(rect.center().x, rect.center().y - 7.0),
@@ -961,6 +960,21 @@ fn draw_column(
             ui.add_space(10.0);
             row(ui, texts.show_volume, texts.desc_volume, |ui, w| {
                 if switch(ui, &pal, "show_volume", &mut s.show_volume, w) {
+                    changed = true;
+                }
+            });
+            row(ui, texts.volume_color, texts.desc_volume_color, |ui, w| {
+                use hyperliquid_terminal::settings::VolumeColor;
+                let labels: [&str; 3] = if s.lang == Lang::Zh {
+                    ["跟紅綠", "跟紅藍", "跟主題色"]
+                } else {
+                    ["Red / green", "Red / blue", "Theme accent"]
+                };
+                let opts: Vec<(i32, &str)> =
+                    labels.iter().enumerate().map(|(i, l)| (i as i32, *l)).collect();
+                let mut idx = VolumeColor::ALL.iter().position(|v| *v == s.volume_color).unwrap_or(0) as i32;
+                if dropdown(ui, &pal, "volume_color", &mut idx, &opts, w) {
+                    s.volume_color = VolumeColor::ALL[idx.clamp(0, 2) as usize];
                     changed = true;
                 }
             });
