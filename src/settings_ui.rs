@@ -436,10 +436,20 @@ fn hue_slider(ui: &mut Ui, pal: &theme::Palette, hue: &mut i64, width: f32) -> b
     }
     let painter = ui.painter_at(rect);
     // Rainbow gradient: 72 segments, same S/L family as accent.
+    // Rounded caps (2.9.44): square segment ends used to poke
+    // out of the radius-5 track frame at both ends. Segments
+    // now run only between the cap centres and each end is a
+    // circle of track radius, so the rainbow is clipped to
+    // exactly the rounded track shape.
     let segs = 72;
+    let cap_r = track.height() / 2.0;
+    let inner = Rect::from_min_max(
+        Pos2::new(track.left() + cap_r, track.top()),
+        Pos2::new((track.right() - cap_r).max(track.left() + cap_r), track.bottom()),
+    );
     for i in 0..segs {
-        let x0 = track.left() + track.width() * i as f32 / segs as f32;
-        let x1 = track.left() + track.width() * (i + 1) as f32 / segs as f32;
+        let x0 = inner.left() + inner.width() * i as f32 / segs as f32;
+        let x1 = inner.left() + inner.width() * (i + 1) as f32 / segs as f32;
         let rgb = hsl_to_rgb(i * 360 / segs, 0.65, 0.55);
         painter.rect_filled(
             Rect::from_min_max(Pos2::new(x0, track.top()), Pos2::new(x1 + 0.5, track.bottom())),
@@ -447,6 +457,18 @@ fn hue_slider(ui: &mut Ui, pal: &theme::Palette, hue: &mut i64, width: f32) -> b
             Color32::from_rgb(rgb.0, rgb.1, rgb.2),
         );
     }
+    let first = hsl_to_rgb(0, 0.65, 0.55);
+    let last = hsl_to_rgb((segs - 1) * 360 / segs, 0.65, 0.55);
+    painter.circle_filled(
+        Pos2::new(track.left() + cap_r, track.center().y),
+        cap_r,
+        Color32::from_rgb(first.0, first.1, first.2),
+    );
+    painter.circle_filled(
+        Pos2::new(track.right() - cap_r, track.center().y),
+        cap_r,
+        Color32::from_rgb(last.0, last.1, last.2),
+    );
     painter.rect_stroke(track, 5.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
     let frac = clamp_hue(*hue) as f32 / 359.0;
     let ppp = ui.ctx().pixels_per_point().max(0.5);
@@ -702,6 +724,7 @@ pub fn draw(
     db_path: &str,
     db_rows: i64,
     db_size: u64,
+    monitors: &[(String, String)],
 ) -> (bool, bool, SettingsAction) {
     // Hermes-style centred narrow column (2.9.39, layout
     // adapted from fathah/hermes-desktop settings, MIT — see
@@ -725,7 +748,7 @@ pub fn draw(
     ui.allocate_ui_at_rect(col_rect, |ui| {
         ui.set_width(col_w);
         ui.set_max_width(col_w);
-        out = draw_column(ui, applied, s, texts, db_path, db_rows, db_size);
+        out = draw_column(ui, applied, s, texts, db_path, db_rows, db_size, monitors);
     });
     out
 }
@@ -738,6 +761,7 @@ fn draw_column(
     db_path: &str,
     db_rows: i64,
     db_size: u64,
+    monitors: &[(String, String)],
 ) -> (bool, bool, SettingsAction) {
     let mut changed = false;
     let mut action = SettingsAction::None;
@@ -1027,6 +1051,41 @@ fn draw_column(
             });
             row(ui, texts.start_maximized, texts.desc_maximized, |ui, w| {
                 if switch(ui, &pal, "start_maximized", &mut s.start_maximized, w) {
+                    changed = true;
+                }
+            });
+            // Dock monitor + anchor (2.9.44): monitors are read
+            // live by the caller; dropdowns like every other
+            // multi-choice setting.
+            row(ui, texts.dock_monitor, texts.desc_dock_monitor, |ui, w| {
+                let opts: Vec<(i32, &str)> = monitors
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, label))| (i as i32, label.as_str()))
+                    .collect();
+                let mut idx = monitors
+                    .iter()
+                    .position(|(key, _)| *key == s.dock_monitor)
+                    .unwrap_or_else(|| monitors.len().saturating_sub(1))
+                    as i32;
+                if !opts.is_empty() && dropdown(ui, &pal, "dock_monitor", &mut idx, &opts, w) {
+                    if let Some((key, _)) = monitors.get(idx.clamp(0, monitors.len() as i32 - 1) as usize) {
+                        s.dock_monitor = key.clone();
+                        changed = true;
+                    }
+                }
+            });
+            row(ui, texts.dock_anchor, texts.desc_dock_anchor, |ui, w| {
+                let labels: [&str; 6] = if s.lang == Lang::Zh {
+                    ["上左", "上中", "上右", "下左", "下中", "下右"]
+                } else {
+                    ["Top-left", "Top-centre", "Top-right", "Bottom-left", "Bottom-centre", "Bottom-right"]
+                };
+                let opts: Vec<(i32, &str)> =
+                    labels.iter().enumerate().map(|(i, l)| (i as i32, *l)).collect();
+                let mut idx = s.dock_anchor.clamp(0, 5) as i32;
+                if dropdown(ui, &pal, "dock_anchor", &mut idx, &opts, w) {
+                    s.dock_anchor = idx.clamp(0, 5) as i64;
                     changed = true;
                 }
             });

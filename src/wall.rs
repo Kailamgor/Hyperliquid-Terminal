@@ -17,6 +17,93 @@ pub enum CellAction {
     Pin,
 }
 
+
+/// Context-menu item with a drawn icon (2.9.44): fixed
+/// 196x30 row, 18px icon slot, label, optional external
+/// arrow at the right. Icons are painter-drawn, no emoji:
+/// 0 external, 1 chart, 2 star, 3 pin, 4 copy.
+pub fn menu_item(
+    ui: &mut Ui,
+    pal: &Palette,
+    icon: u8,
+    label: &str,
+    accent: bool,
+    external: bool,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(196.0, 30.0), Sense::click());
+    let painter = ui.painter_at(rect);
+    if resp.hovered() {
+        painter.rect_filled(rect.shrink(2.0), 6.0, pal.active_bg);
+    }
+    let col = if accent { pal.accent } else { pal.text };
+    let icon_col = if accent { pal.accent } else { pal.muted };
+    let c = Pos2::new(rect.left() + 16.0, rect.center().y);
+    let stroke = Stroke::new(1.6_f32, icon_col);
+    match icon {
+        0 => {
+            // External: box with arrow leaving top-right.
+            painter.rect_stroke(
+                Rect::from_center_size(Pos2::new(c.x - 1.0, c.y + 1.0), Vec2::splat(11.0)),
+                2.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([Pos2::new(c.x - 1.0, c.y + 1.0), Pos2::new(c.x + 6.0, c.y - 6.0)], stroke);
+            painter.line_segment([Pos2::new(c.x + 1.0, c.y - 6.0), Pos2::new(c.x + 6.0, c.y - 6.0)], stroke);
+            painter.line_segment([Pos2::new(c.x + 6.0, c.y - 6.0), Pos2::new(c.x + 6.0, c.y - 1.0)], stroke);
+        }
+        1 => {
+            // Chart: axes + polyline.
+            painter.line_segment([Pos2::new(c.x - 6.0, c.y - 6.0), Pos2::new(c.x - 6.0, c.y + 6.0)], stroke);
+            painter.line_segment([Pos2::new(c.x - 6.0, c.y + 6.0), Pos2::new(c.x + 7.0, c.y + 6.0)], stroke);
+            let pts = [
+                Pos2::new(c.x - 4.0, c.y + 3.0),
+                Pos2::new(c.x - 1.0, c.y - 1.0),
+                Pos2::new(c.x + 2.0, c.y + 1.0),
+                Pos2::new(c.x + 6.0, c.y - 5.0),
+            ];
+            for w in pts.windows(2) {
+                painter.line_segment([w[0], w[1]], Stroke::new(1.8_f32, icon_col));
+            }
+        }
+        2 => {
+            painter.text(c, egui::Align2::CENTER_CENTER, "\u{2605}",
+                egui::FontId::proportional(14.0), icon_col);
+        }
+        3 => {
+            // Pin: head circle + stem.
+            painter.circle_stroke(Pos2::new(c.x, c.y - 3.0), 4.5, stroke);
+            painter.line_segment([Pos2::new(c.x, c.y + 1.0), Pos2::new(c.x, c.y + 7.0)], stroke);
+        }
+        _ => {
+            // Copy: two overlapping sheets.
+            painter.rect_stroke(
+                Rect::from_center_size(Pos2::new(c.x + 2.0, c.y - 2.0), Vec2::splat(10.0)),
+                2.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                Rect::from_center_size(Pos2::new(c.x - 2.0, c.y + 2.0), Vec2::splat(10.0)),
+                2.0, stroke, egui::StrokeKind::Inside);
+        }
+    }
+    painter.text(
+        Pos2::new(rect.left() + 32.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        col,
+    );
+    if external {
+        // Drawn north-east arrow at the right edge.
+        let a = Pos2::new(rect.right() - 16.0, rect.center().y);
+        let s = Stroke::new(1.8_f32, pal.accent);
+        painter.line_segment([Pos2::new(a.x - 4.0, a.y + 4.0), Pos2::new(a.x + 4.0, a.y - 4.0)], s);
+        painter.line_segment([Pos2::new(a.x - 1.0, a.y - 4.0), Pos2::new(a.x + 4.0, a.y - 4.0)], s);
+        painter.line_segment([Pos2::new(a.x + 4.0, a.y - 4.0), Pos2::new(a.x + 4.0, a.y + 1.0)], s);
+    }
+    resp.clicked()
+}
+
+
 /// Draw one wall cell inside `rect`. Left-click opens the single chart;
 /// right-click opens a small context menu (open / copy coin name).
 pub fn draw_cell(
@@ -213,26 +300,31 @@ pub fn draw_cell(
     }
     let mut action = if resp.clicked() { CellAction::Open } else { CellAction::None };
     resp.context_menu(|ui| {
-        if ui.button(texts.open_single).clicked() {
-            action = CellAction::Open;
-            ui.close();
-        }
-        if ui
-            .button(if starred { texts.remove_watch } else { texts.add_watch })
-            .clicked()
-        {
-            action = CellAction::ToggleWatch;
-            ui.close();
-        }
-        if ui.button(texts.pin_coin).clicked() {
-            action = CellAction::Pin;
-            ui.close();
-        }
-        if ui.button(texts.open_hl).clicked() {
+        // Open on Hyperliquid first, accent + arrow (2.9.44).
+        if menu_item(ui, pal, 0, texts.open_hl, true, true) {
             action = CellAction::OpenHl;
             ui.close();
         }
-        if ui.button(texts.copy_coin).clicked() {
+        if menu_item(ui, pal, 1, texts.open_single, false, false) {
+            action = CellAction::Open;
+            ui.close();
+        }
+        if menu_item(
+            ui,
+            pal,
+            2,
+            if starred { texts.remove_watch } else { texts.add_watch },
+            false,
+            false,
+        ) {
+            action = CellAction::ToggleWatch;
+            ui.close();
+        }
+        if menu_item(ui, pal, 3, texts.pin_coin, false, false) {
+            action = CellAction::Pin;
+            ui.close();
+        }
+        if menu_item(ui, pal, 4, texts.copy_coin, false, false) {
             action = CellAction::CopyCoin;
             ui.close();
         }

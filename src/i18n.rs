@@ -118,6 +118,10 @@ pub struct T {
     pub desc_clock: &'static str,
     pub clock_tz: &'static str,
     pub desc_clock_tz: &'static str,
+    pub dock_monitor: &'static str,
+    pub desc_dock_monitor: &'static str,
+    pub dock_anchor: &'static str,
+    pub desc_dock_anchor: &'static str,
 }
 
 pub fn t(lang: Lang) -> T {
@@ -227,7 +231,7 @@ pub fn t(lang: Lang) -> T {
             restore: "還原",
             alerts: "價格警報",
             set_alert: "設定價格警報",
-            open_hl: "開 Hyperliquid 網頁",
+            open_hl: "去 Hyperliquid",
             pin_coin: "釘住睇 K 線",
             reconnecting: "重連緊",
             data_age: "數據舊咗",
@@ -238,6 +242,10 @@ pub fn t(lang: Lang) -> T {
             desc_clock: "Dock 同 Dashboard 右下角顯示時間（時:分:秒），大小跟文字大小",
             clock_tz: "時鐘時區",
             desc_clock_tz: "下拉選單揀時區；本地跟系統，固定時區唔計夏令，格內時間一齊跟",
+            dock_monitor: "Dock 螢幕",
+            desc_dock_monitor: "讀取而家接住嘅螢幕，揀 Dock 擺邊個；返 Dashboard 就喺同一螢幕最大化",
+            dock_anchor: "Dock 位置",
+            desc_dock_anchor: "Dock 喺嗰個螢幕嘅上左／上中／上右／下左／下中／下右",
         },
         Lang::En => T {
             wall: "Wall",
@@ -355,6 +363,10 @@ pub fn t(lang: Lang) -> T {
             desc_clock: "Time (HH:MM:SS) at the bottom-right in Dock and Dashboard; size follows text size",
             clock_tz: "Clock timezone",
             desc_clock_tz: "Pick from the dropdown; Local follows the system, fixed zones ignore DST, wall cell times follow",
+            dock_monitor: "Dock monitor",
+            desc_dock_monitor: "Pick which connected monitor the Dock sits on; Dashboard maximizes on the same monitor",
+            dock_anchor: "Dock position",
+            desc_dock_anchor: "Top-left / top-centre / top-right / bottom-left / bottom-centre / bottom-right of that monitor",
         },
     }
 }

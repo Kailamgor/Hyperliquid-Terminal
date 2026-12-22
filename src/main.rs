@@ -17,7 +17,7 @@ use hyperliquid_terminal::api;
 use hyperliquid_terminal::update::{self, Release, VersionButtonState};
 use hyperliquid_terminal::db::{default_db_path, Db};
 use hyperliquid_terminal::model::{
-    clamp_window, cycle_tf, ease_out_cubic, cycle_tf_wrap, dock_top_right_pos_exact, dock_window_indices, rounded_rect_border_point, rounded_rect_perimeter, mini_next_idx, MINI_POOL, DOCK_W, DOCK_H, lerp_rect, rightmost_work_area, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
+    clamp_window, cycle_tf, ease_out_cubic, cycle_tf_wrap, dock_anchor_pos_exact, dock_window_indices, pick_dock_monitor, mini_next_idx, MINI_POOL, DOCK_W, DOCK_H, lerp_rect, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
     MIN_WINDOW_H, MIN_WINDOW_W,
     classify_first_letter, classify_tab, move_sidebar_item, move_wall_cursor, move_watchlist, wall_cell_at,
     resolve_pending_letter, search_markets, secs_to_next_funding, sort_items, tf_millis,
@@ -558,9 +558,9 @@ struct App {
     dock_scope: Scope,
     /// 2.9.23 mini/max shrink-grow window animation in flight.
     win_anim: Option<WinAnim>,
-    /// Maximize queued for the rightmost monitor (2.9.30):
+    /// Maximize queued for the Dock monitor (2.9.44):
     /// move into that work area first, maximize a beat later
-    /// so Windows maximizes on the rightmost screen.
+    /// so Windows maximizes on that screen.
     pending_maximize: Option<Instant>,
     /// Sidebar Mini/Max toggle row rect (window coords, last
     /// frame): the mini window aligns its own toggle row here.
@@ -573,23 +573,10 @@ struct App {
     hold_toggle_source: u8,
     hold_toggle_fired: bool,
     update_state: UpdateState,
-    /// Checking animation (2.9.34): light dot laps the version
-    /// button border; lap/hold duration random 2.0-3.7s per
-    /// check, result held until it elapses.
-    check_anim_start: Option<Instant>,
-    check_anim_dur: f32,
-    pending_update: Option<UpdateState>,
     /// Completion firework (2.9.40): started + centre point.
     firework: Option<(Instant, egui::Pos2)>,
-    /// Recorded Dock position (2.9.41): the Dock is freely
-    /// draggable and its outer position is persisted in the
-    /// DB (dock_x/dock_y); entering Dock restores it. None
-    /// (never moved) defaults to the top-right corner.
-    dock_pos: Option<(f32, f32)>,
-    dock_pos_saved_at: Instant,
-    /// True once the Dock has been seen sitting at its
-    /// default corner; moving away after that is a user
-    /// drag to record, not a placement to snap back.
+    /// True once this Dock entry has been corrected onto
+    /// the anchor spot (2.9.44); reset on every toggle.
     dock_landed: bool,
     /// 2.9.24 header dropdown list: kind (1 market, 2 TF,
     /// 3 points/candles, 4 grid, 25 sort) + anchor button rect.
@@ -670,17 +657,6 @@ impl App {
             .get_setting("dock_scope")
             .map(|v| Scope::from_key(&v))
             .unwrap_or(Scope::Hl);
-        // Recorded Dock position (2.9.41), sanity-clamped;
-        // absent = default top-right corner.
-        let dock_pos = match (
-            db.get_setting("dock_x").and_then(|v| v.parse::<f32>().ok()),
-            db.get_setting("dock_y").and_then(|v| v.parse::<f32>().ok()),
-        ) {
-            (Some(x), Some(y)) if x.is_finite() && y.is_finite() => {
-                Some((x.clamp(-4000.0, 12000.0), y.clamp(-200.0, 8000.0)))
-            }
-            _ => None,
-        };
         // Instant display from DB, then background refresh.
         let markets = db.load_last_markets(scope);
         let coins: Vec<String> = markets.iter().map(|m| m.coin.clone()).collect();
@@ -716,7 +692,7 @@ impl App {
             settings.font_custom_pct as f32 / 100.0
         });
         // start_maximized: pending_maximize moves to the
-        // rightmost monitor first (2.9.30).
+        // Dock monitor first (2.9.44).
         let single_visible = db.get_setting("single_visible")
             .and_then(|v| v.parse::<usize>().ok())
             .map(clamp_points)
@@ -866,8 +842,6 @@ impl App {
             dock_scope,
             win_anim: None,
             firework: None,
-            dock_pos,
-            dock_pos_saved_at: Instant::now(),
             dock_landed: false,
             pending_maximize: if start_maximized { Some(Instant::now()) } else { None },
             sidebar_toggle_rect: None,
@@ -897,12 +871,6 @@ impl App {
                     "preview failure".into()),
                 _ => UpdateState::Idle,
             },
-            // Preview: start the dot lap so screenshots show it.
-            check_anim_start: if env_override("UPDATE").as_deref() == Some("checking") {
-                Some(Instant::now())
-            } else { None },
-            check_anim_dur: 2.0,
-            pending_update: None,
             header_menu: match env_override("MENU").as_deref() {
                 Some("market") => Some(1),
                 Some("tf") => Some(2),
@@ -1944,15 +1912,9 @@ impl App {
     }
 
     fn start_update_check(&mut self) {
+        // No light-dot animation (2.9.44): plain Checking…
+        // label, result shows as soon as it arrives.
         self.update_state = UpdateState::Checking;
-        // Random 2.0-3.7s checking animation (2.9.34).
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(0);
-        self.check_anim_dur = 2.0 + (nanos % 1700) as f32 / 1000.0;
-        self.check_anim_start = Some(Instant::now());
-        self.pending_update = None;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(Msg::UpdateCheck(update::check_latest()));
@@ -1989,24 +1951,6 @@ impl App {
     }
 
     fn poll_messages(&mut self) {
-        if self.pending_update.is_some() {
-            let elapsed = self
-                .check_anim_start
-                .map(|t| t.elapsed().as_secs_f32())
-                .unwrap_or(99.0);
-            if elapsed >= self.check_anim_dur {
-                if let Some(next) = self.pending_update.take() {
-                    self.update_state = next;
-                    // Checking done: small firework at the
-                    // version button (sidebar bottom).
-                    self.firework = Some((
-                        Instant::now(),
-                        self.version_rect.map(|r| r.center()).unwrap_or(egui::Pos2::new(98.0, 700.0)),
-                    ));
-                }
-                self.check_anim_start = None;
-            }
-        }
         // Per-frame budget (2.9.40): a meta + candle burst
         // used to be processed whole in one frame, spiking
         // frame time exactly while data was loading.
@@ -2175,17 +2119,18 @@ impl App {
                         Ok(_) => UpdateState::UpToDate,
                         Err(e) => UpdateState::Failed(e),
                     };
-                    // Hold the result until the checking
-                    // animation has run its random duration.
-                    let elapsed = self
-                        .check_anim_start
-                        .map(|t| t.elapsed().as_secs_f32())
-                        .unwrap_or(99.0);
-                    if elapsed < self.check_anim_dur {
-                        self.pending_update = Some(next);
-                    } else {
-                        self.update_state = next;
-                        self.check_anim_start = None;
+                    let was_checking =
+                        matches!(self.update_state, UpdateState::Checking);
+                    self.update_state = next;
+                    if was_checking {
+                        // Checking done: small firework at the
+                        // version button (kept, 2.9.40).
+                        self.firework = Some((
+                            Instant::now(),
+                            self.version_rect
+                                .map(|r| r.center())
+                                .unwrap_or(egui::Pos2::new(98.0, 700.0)),
+                        ));
                     }
                 }
                 Msg::UpdateProgress(done, total) => {
@@ -2538,7 +2483,7 @@ fn picker_rows(
                     );
                 } else if current_coin == Some(m.coin.as_str()) {
                     painter.rect_filled(rect, 8.0, pal.active_bg);
-                    let bar = Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height()));
+                    let bar = Rect::from_min_size(Pos2::new(rect.left(), rect.top() + 6.0), Vec2::new(3.0, (rect.height() - 12.0).max(0.0)));
                     painter.rect_filled(bar, 1.5, pal.accent);
                 } else if resp.hovered() {
                     painter.rect_filled(rect, 8.0, pal.hover_bg);
@@ -2691,23 +2636,27 @@ fn picker_rows(
                     action = Some(RowAction::Pick(m.coin.clone(), item.source));
                 }
                 resp.context_menu(|ui| {
-                    if ui.button(texts.open_single).clicked() {
+                    if wall::menu_item(ui, &pal, 0, texts.open_hl, true, true) {
+                        action = Some(RowAction::OpenHl(m.coin.clone()));
+                        ui.close();
+                    }
+                    if wall::menu_item(ui, &pal, 1, texts.open_single, false, false) {
                         action = Some(RowAction::Pick(m.coin.clone(), item.source));
                         ui.close();
                     }
-                    if ui.button(texts.pin_coin).clicked() {
+                    if wall::menu_item(ui, &pal, 3, texts.pin_coin, false, false) {
                         action = Some(RowAction::Pin(m.coin.clone()));
                         ui.close();
                     }
-                    if ui
-                        .button(if starred { texts.remove_watch } else { texts.add_watch })
-                        .clicked()
-                    {
+                    if wall::menu_item(
+                        ui,
+                        &pal,
+                        2,
+                        if starred { texts.remove_watch } else { texts.add_watch },
+                        false,
+                        false,
+                    ) {
                         action = Some(RowAction::ToggleWatch(m.coin.clone()));
-                        ui.close();
-                    }
-                    if ui.button(texts.open_hl).clicked() {
-                        action = Some(RowAction::OpenHl(m.coin.clone()));
                         ui.close();
                     }
                 });
@@ -2770,7 +2719,7 @@ fn nav_item(
     } else if active {
         painter.rect_filled(rect, 8.0, pal.active_bg);
         // left accent bar
-        let bar = Rect::from_min_size(rect.min, Vec2::new(3.0, height));
+        let bar = Rect::from_min_size(Pos2::new(rect.left(), rect.top() + 6.0), Vec2::new(3.0, height - 12.0));
         painter.rect_filled(bar, 1.5, pal.accent);
     } else if resp.hovered() {
         painter.rect_filled(rect, 8.0, pal.hover_bg);
@@ -3819,9 +3768,11 @@ impl eframe::App for App {
                 .frame(
                     egui::Frame::new()
                         .fill(pal.bg)
-                        // 2.9.40: slim margins hand the height
-                        // back to the chart.
-                        .inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 8 }),
+                        // Side margins 16 (2.9.44): info text
+                        // and chart edge sat flush/clipped at
+                        // 8 on the real machine; 16 gives the
+                        // Dock breathing room both sides.
+                        .inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 8 }),
                 )
                 .show(ctx, |ui| self.ui_mini(ui, &pal, &texts));
             self.ui_cheatsheet(ctx, &pal, &texts);
@@ -4267,51 +4218,6 @@ impl eframe::App for App {
                     vp.rect_stroke(vrect, 8.0,
                         egui::Stroke::new(1.0_f32, pal.border),
                         egui::StrokeKind::Inside);
-                    // Checking: accent light dot laps the border
-                    // (2.9.34), one lap per random 2.0-3.7s, with
-                    // a short fading trail behind it. 2.9.38:
-                    // the dot rides the ROUNDED border (radius
-                    // 8 arcs, constant arc-length speed) instead
-                    // of the sharp square perimeter, so it
-                    // glides around corners without cutting
-                    // across or snapping direction; the trail
-                    // is spaced in arc length (5px) so it stays
-                    // even through the corners too.
-                    if matches!(self.update_state, UpdateState::Checking) {
-                        if let Some(start) = self.check_anim_start {
-                            ui.ctx().request_repaint();
-                            // Baseline curve (2.9.40): the lap
-                            // eases out like the mode transition;
-                            // lap duration stays random 2.0-3.7s.
-                            let frac = ease_out_cubic(
-                                (start.elapsed().as_secs_f32()
-                                    / self.check_anim_dur.max(0.1))
-                                .fract(),
-                            );
-                            let (bw, bh) = (vrect.width(), vrect.height());
-                            let per = rounded_rect_perimeter(bw, bh, 8.0);
-                            let head = frac * per;
-                            for k in 0..18 {
-                                let (px, py) = rounded_rect_border_point(
-                                    bw, bh, 8.0, head - k as f32 * 5.0,
-                                );
-                                let pos = egui::Pos2::new(
-                                    vrect.left() + px,
-                                    vrect.top() + py,
-                                );
-                                let a = pal.accent;
-                                let fade = 1.0 - k as f32 / 18.0;
-                                let alpha = (255.0 * fade * fade) as u8;
-                                vp.circle_filled(
-                                    pos,
-                                    if k == 0 { 3.2 } else { 2.2 },
-                                    egui::Color32::from_rgba_unmultiplied(
-                                        a.r(), a.g(), a.b(), alpha,
-                                    ),
-                                );
-                            }
-                        }
-                    }
                     if lines.len() == 1 {
                         vp.text(
                             egui::Pos2::new(vrect.left() + 12.0, vrect.center().y),
@@ -5578,96 +5484,15 @@ impl App {
         Self::primary_work_area(ctx)
     }
 
-    /// Work area of the RIGHTMOST monitor (2.9.30): Dock
-    /// always sits at its top-right and Dashboard maximizes
-    /// there, whichever screen the toggle was pressed on.
-    /// Windows: EnumDisplayMonitors + GetMonitorInfo rcWork
-    /// for every monitor, pick the largest right edge
-    /// (model::rightmost_work_area). Fallback: current.
-    fn rightmost_work_area(ctx: &egui::Context) -> (f32, f32, f32, f32) {
-        #[cfg(windows)]
-        {
-            #[repr(C)]
-            struct WinRect { left: i32, top: i32, right: i32, bottom: i32 }
-            #[repr(C)]
-            struct MonitorInfo {
-                cb_size: u32,
-                rc_monitor: WinRect,
-                rc_work: WinRect,
-                dw_flags: u32,
-            }
-            struct Collect { areas: Vec<(f32, f32, f32, f32)>, ppp: f32 }
-            unsafe extern "system" fn enum_cb(
-                mon: *mut core::ffi::c_void,
-                _hdc: *mut core::ffi::c_void,
-                _rect: *mut WinRect,
-                data: isize,
-            ) -> i32 {
-                #[link(name = "user32")]
-                extern "system" {
-                    fn GetMonitorInfoW(mon: *mut core::ffi::c_void, info: *mut MonitorInfo) -> i32;
-                }
-                let collect = &mut *(data as *mut Collect);
-                let mut info = MonitorInfo {
-                    cb_size: core::mem::size_of::<MonitorInfo>() as u32,
-                    rc_monitor: WinRect { left: 0, top: 0, right: 0, bottom: 0 },
-                    rc_work: WinRect { left: 0, top: 0, right: 0, bottom: 0 },
-                    dw_flags: 0,
-                };
-                if GetMonitorInfoW(mon, &mut info) != 0 {
-                    let r = &info.rc_work;
-                    if r.right > r.left && r.bottom > r.top {
-                        collect.areas.push((
-                            r.left as f32 / collect.ppp,
-                            r.top as f32 / collect.ppp,
-                            r.right as f32 / collect.ppp,
-                            r.bottom as f32 / collect.ppp,
-                        ));
-                    }
-                }
-                1
-            }
-            #[link(name = "user32")]
-            extern "system" {
-                fn EnumDisplayMonitors(
-                    hdc: *mut core::ffi::c_void,
-                    clip: *const WinRect,
-                    cb: unsafe extern "system" fn(
-                        *mut core::ffi::c_void,
-                        *mut core::ffi::c_void,
-                        *mut WinRect,
-                        isize,
-                    ) -> i32,
-                    data: isize,
-                ) -> i32;
-            }
-            let mut collect = Collect {
-                areas: Vec::new(),
-                ppp: ctx.pixels_per_point().max(0.5),
-            };
-            let ok = unsafe {
-                EnumDisplayMonitors(
-                    core::ptr::null_mut(),
-                    core::ptr::null(),
-                    enum_cb,
-                    &mut collect as *mut Collect as isize,
-                )
-            };
-            if ok != 0 {
-                if let Some(area) = rightmost_work_area(&collect.areas) {
-                    return area;
-                }
-            }
-        }
-        Self::current_work_area(ctx)
-    }
-
-    /// Rightmost monitor work area in PHYSICAL pixels plus that
-    /// monitor's own scale factor (2.9.34): exact Dock landing
-    /// on mixed-DPI setups needs the target monitor's DPI
-    /// (GetDpiForMonitor, shcore), not the current window's.
-    /// Fallback: current work area scaled back to physical.
-    fn rightmost_monitor_phys(ctx: &egui::Context) -> ((f32, f32, f32, f32), f32) {
+    /// All connected monitors (2.9.44): (work area physical
+    /// px, monitor rect physical px, scale, is_primary),
+    /// sorted left-to-right then top-to-bottom so the
+    /// settings list order is stable. Windows enumerates via
+    /// EnumDisplayMonitors + GetMonitorInfo + GetDpiForMonitor;
+    /// elsewhere one fallback entry from the current screen.
+    fn monitors(
+        ctx: &egui::Context,
+    ) -> Vec<((f32, f32, f32, f32), (f32, f32, f32, f32), f32, bool)> {
         let cur_ppp = ctx.pixels_per_point().max(0.5);
         #[cfg(windows)]
         {
@@ -5680,7 +5505,9 @@ impl App {
                 rc_work: WinRect,
                 dw_flags: u32,
             }
-            struct Collect { areas: Vec<((f32, f32, f32, f32), f32)> }
+            struct Collect {
+                areas: Vec<((f32, f32, f32, f32), (f32, f32, f32, f32), f32, bool)>,
+            }
             unsafe extern "system" fn enum_cb(
                 mon: *mut core::ffi::c_void,
                 _hdc: *mut core::ffi::c_void,
@@ -5709,8 +5536,8 @@ impl App {
                 };
                 if GetMonitorInfoW(mon, &mut info) != 0 {
                     let r = &info.rc_work;
+                    let m = &info.rc_monitor;
                     if r.right > r.left && r.bottom > r.top {
-                        // MDT_EFFECTIVE_DPI = 0; 96 dpi = 100%.
                         let (mut dx, mut dy) = (0u32, 0u32);
                         let ppp = if GetDpiForMonitor(mon, 0, &mut dx, &mut dy) == 0 && dx > 0 {
                             (dx as f32 / 96.0).max(0.5)
@@ -5719,7 +5546,9 @@ impl App {
                         };
                         collect.areas.push((
                             (r.left as f32, r.top as f32, r.right as f32, r.bottom as f32),
+                            (m.left as f32, m.top as f32, m.right as f32, m.bottom as f32),
                             ppp,
+                            info.dw_flags & 1 != 0, // MONITORINFOF_PRIMARY
                         ));
                     }
                 }
@@ -5748,37 +5577,88 @@ impl App {
                     &mut collect as *mut Collect as isize,
                 )
             };
-            if ok != 0 {
-                let rects: Vec<(f32, f32, f32, f32)> =
-                    collect.areas.iter().map(|a| a.0).collect();
-                if let Some(area) = rightmost_work_area(&rects) {
-                    let ppp = collect
-                        .areas
-                        .iter()
-                        .find(|a| a.0 == area)
-                        .map(|a| a.1)
-                        .unwrap_or(cur_ppp);
-                    return (area, ppp);
-                }
+            if ok != 0 && !collect.areas.is_empty() {
+                collect.areas.sort_by(|a, b| {
+                    a.1 .0
+                        .partial_cmp(&b.1 .0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(
+                            a.1 .1
+                                .partial_cmp(&b.1 .1)
+                                .unwrap_or(std::cmp::Ordering::Equal),
+                        )
+                });
+                return collect.areas;
             }
         }
         let work = Self::current_work_area(ctx);
-        (
-            (work.0 * cur_ppp, work.1 * cur_ppp, work.2 * cur_ppp, work.3 * cur_ppp),
-            cur_ppp,
+        let phys = (
+            work.0 * cur_ppp,
+            work.1 * cur_ppp,
+            work.2 * cur_ppp,
+            work.3 * cur_ppp,
+        );
+        vec![(phys, phys, cur_ppp, true)]
+    }
+
+    /// The user's chosen Dock monitor (2.9.44): settings key
+    /// match, else rightmost (old default). Returns
+    /// (work area physical px, that monitor's scale).
+    fn dock_monitor_phys(&self, ctx: &egui::Context) -> ((f32, f32, f32, f32), f32) {
+        let mons = Self::monitors(ctx);
+        let areas: Vec<(f32, f32, f32, f32)> = mons.iter().map(|m| m.0).collect();
+        let picked = pick_dock_monitor(&areas, &self.settings.dock_monitor)
+            .unwrap_or((0.0, 0.0, 1920.0, 1040.0));
+        let ppp = mons
+            .iter()
+            .find(|m| m.0 == picked)
+            .map(|m| m.2)
+            .unwrap_or_else(|| ctx.pixels_per_point().max(0.5));
+        (picked, ppp)
+    }
+
+    /// Dock monitor work area in egui points (for the
+    /// Dashboard grow animation target).
+    fn dock_work_area_points(&self, ctx: &egui::Context) -> (f32, f32, f32, f32) {
+        let (work, ppp) = self.dock_monitor_phys(ctx);
+        (work.0 / ppp, work.1 / ppp, work.2 / ppp, work.3 / ppp)
+    }
+
+    /// Authoritative Dock landing (2.9.44): chosen monitor +
+    /// anchor spot, exact physical-pixel maths. Every Dock
+    /// entry lands here; nothing is recorded from wherever
+    /// the window happened to settle, so transitions cannot
+    /// drift a few px further each time (the old recorded
+    /// position captured post-animation / DPI-rescale
+    /// settling and fed it back as the next target).
+    fn dock_target_pos(
+        &self,
+        ctx: &egui::Context,
+        outer_w: f32,
+        outer_h: f32,
+    ) -> (f32, f32) {
+        let (work_phys, target_ppp) = self.dock_monitor_phys(ctx);
+        dock_anchor_pos_exact(
+            work_phys,
+            outer_w,
+            outer_h,
+            self.settings.dock_anchor,
+            target_ppp,
+            ctx.pixels_per_point().max(0.5),
         )
     }
 
-    /// Maximize on the rightmost monitor (2.9.30): move the
-    /// window inside that work area first, then maximize a
-    /// beat later (step_pending_maximize) so Windows picks
-    /// the rightmost screen. Restore is immediate.
+    /// Maximize on the Dock monitor (2.9.44, replacing the
+    /// rightmost rule): move the window inside that work
+    /// area first, then maximize a beat later
+    /// (step_pending_maximize) so Windows picks that screen.
+    /// Restore is immediate.
     fn request_maximize_rightmost(&mut self, ctx: &egui::Context, maximized: bool) {
         if maximized {
             ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
             return;
         }
-        let work = Self::rightmost_work_area(ctx);
+        let work = self.dock_work_area_points(ctx);
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(work.0, work.1)));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
             (work.2 - work.0).max(MIN_WINDOW_W),
@@ -5802,16 +5682,18 @@ impl App {
         }
     }
 
-    /// Dock position (2.9.41): freely draggable, position
-    /// recorded in the DB and restored on entry; no snap
-    /// back. Only a never-moved Dock (no recorded position)
-    /// defaults to the top-right of the rightmost monitor,
-    /// with the exact physical-pixel landing (2.9.34).
+    /// Dock landing correction (2.9.44): once per entry,
+    /// after the shrink animation, if the window settled
+    /// off the authoritative anchor spot (DPI rescale while
+    /// crossing monitors), nudge it exactly onto the spot.
+    /// Then leave it alone -- free drag inside the session
+    /// still works, and the next entry lands on the anchor
+    /// again instead of wherever it was left, so position
+    /// can never walk away transition by transition.
     fn pin_dock(&mut self, ctx: &egui::Context) {
-        if !self.mini || self.win_anim.is_some() {
+        if !self.mini || self.win_anim.is_some() || self.dock_landed {
             return;
         }
-        // Keep the inner size exact.
         let inner = ctx.screen_rect().size();
         if (inner.x - DOCK_W).abs() > 1.0 || (inner.y - DOCK_H).abs() > 1.0 {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(DOCK_W, DOCK_H)));
@@ -5820,50 +5702,11 @@ impl App {
             return; // dragging: leave it alone
         }
         let Some(outer) = ctx.input(|i| i.viewport().outer_rect) else { return };
-        if self.dock_pos.is_some() {
-            // Recorded position: persist wherever the user
-            // leaves it (throttled, only when changed).
-            self.record_dock_pos(outer.min.x, outer.min.y, false);
-            return;
-        }
-        // No recorded position: default corner landing.
-        let (work_phys, target_ppp) = Self::rightmost_monitor_phys(ctx);
-        let cur_ppp = ctx.pixels_per_point().max(0.5);
-        let (tx, ty) = dock_top_right_pos_exact(
-            work_phys,
-            outer.width(),
-            target_ppp,
-            cur_ppp,
-        );
-        if (outer.min.x - tx).abs() <= 0.75 && (outer.min.y - ty).abs() <= 0.75 {
-            self.dock_landed = true;
-        } else if self.dock_landed {
-            // Was sitting at the corner, now elsewhere: the
-            // user dragged it — record, don't snap back.
-            self.record_dock_pos(outer.min.x, outer.min.y, true);
-        } else {
+        let (tx, ty) = self.dock_target_pos(ctx, outer.width(), outer.height());
+        if (outer.min.x - tx).abs() > 0.75 || (outer.min.y - ty).abs() > 0.75 {
             ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(tx, ty)));
         }
-    }
-
-    /// Persist the Dock outer position (dock_x/dock_y),
-    /// at most once a second and only when it moved.
-    fn record_dock_pos(&mut self, x: f32, y: f32, force: bool) {
-        // dock_pos holds the last SAVED position, so a
-        // throttled change stays pending until it writes.
-        let changed = self
-            .dock_pos
-            .map(|(px, py)| (px - x).abs() > 1.0 || (py - y).abs() > 1.0)
-            .unwrap_or(true);
-        if !changed
-            || (!force && self.dock_pos_saved_at.elapsed() < Duration::from_secs(1))
-        {
-            return;
-        }
-        self.dock_pos = Some((x, y));
-        self.dock_pos_saved_at = Instant::now();
-        self.db.set_setting("dock_x", &format!("{:.0}", x));
-        self.db.set_setting("dock_y", &format!("{:.0}", y));
+        self.dock_landed = true;
     }
 
     /// Hold-to-toggle progress 0..1 (2.9.23): Space held or
@@ -5913,6 +5756,15 @@ impl App {
         if t < 1.0 {
             return;
         }
+        // Land exactly on the target rect (2.9.44): the last
+        // interpolated frame can stop a point short, and
+        // that shortfall used to compound across transitions.
+        let (fx, fy, fw, fh) = anim.to;
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(fx.round(), fy.round())));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
+            fw.round().max(320.0),
+            fh.round().max(200.0),
+        )));
         let to_mini = anim.to_mini;
         self.win_anim = None;
         // Small firework where the toggle landed (2.9.40).
@@ -5954,7 +5806,7 @@ impl App {
         if self.win_anim.is_some() {
             return; // one shrink/grow at a time
         }
-        let work = Self::rightmost_work_area(ctx);
+        let work = self.dock_work_area_points(ctx);
         let outer = ctx.input(|i| i.viewport().outer_rect);
         let inner = ctx.screen_rect().size();
         let from = match outer {
@@ -5962,10 +5814,6 @@ impl App {
             None => (work.0, work.1, inner.x, inner.y),
         };
         if self.mini {
-            // Save the Dock position on the way out (2.9.41).
-            if let Some(r) = outer {
-                self.record_dock_pos(r.min.x, r.min.y, true);
-            }
             self.dock_landed = false;
             self.mini = false;
             // Restore the exact task left behind (2.9.4): mini
@@ -6051,27 +5899,12 @@ impl App {
             self.mini_wheel_accum = 0.0;
             // Mini is exempt from the 980x640 floor.
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(320.0, 200.0)));
-            // Dock landing (2.9.41): restore the recorded
-            // position when the user has moved it before;
-            // otherwise default to the top-right of the
-            // rightmost monitor with the exact corner maths
-            // (2.9.34: target-monitor DPI plus measured
-            // invisible-border delta, flush 12pt, unclipped).
-            let (mx, my) = match self.dock_pos {
-                Some(pos) => pos,
-                None => {
-                    let (work_phys, target_ppp) = Self::rightmost_monitor_phys(ctx);
-                    let border = outer
-                        .map(|r| (r.width() - inner.x).clamp(0.0, 32.0))
-                        .unwrap_or(0.0);
-                    dock_top_right_pos_exact(
-                        work_phys,
-                        DOCK_W + border,
-                        target_ppp,
-                        ctx.pixels_per_point().max(0.5),
-                    )
-                }
-            };
+            // Dock landing (2.9.44): authoritative anchor
+            // spot on the chosen monitor, every entry.
+            let border = outer
+                .map(|r| (r.width() - inner.x).clamp(0.0, 32.0))
+                .unwrap_or(0.0);
+            let (mx, my) = self.dock_target_pos(ctx, DOCK_W + border, DOCK_H + border);
             self.win_anim = Some(WinAnim {
                 started: Instant::now(),
                 from,
@@ -6128,12 +5961,39 @@ impl App {
                 if drag.double_clicked() && !dock {
                     action = 4;
                 }
-                // Logo + name + mode.
+                // Logo + name + mode. Logo = exe icon 1
+                // (2.9.44): dark tile, accent line over volume
+                // bars, drawn to match the .ico design.
                 let logo = egui::Rect::from_center_size(
                     egui::Pos2::new(rect.left() + 18.0 * ts, rect.center().y),
-                    Vec2::splat(if dock { 12.0 } else { 14.0 }),
+                    Vec2::splat(if dock { 16.0 } else { 18.0 }),
                 );
-                painter.rect_filled(logo, 4.0, pal.accent);
+                painter.rect_filled(logo, 4.0, pal.cell_bg);
+                painter.rect_stroke(logo, 4.0,
+                    egui::Stroke::new(1.0_f32, pal.border),
+                    egui::StrokeKind::Inside);
+                {
+                    let s = logo.width() / 18.0;
+                    let o = logo.min;
+                    let pt = |x: f32, y: f32| egui::Pos2::new(o.x + x * s, o.y + y * s);
+                    // Volume bars along the bottom.
+                    for (i, h) in [3.0_f32, 5.0, 4.0, 6.0].iter().enumerate() {
+                        let bx = 3.0 + i as f32 * 3.2;
+                        painter.rect_filled(
+                            egui::Rect::from_min_max(pt(bx, 15.0 - h), pt(bx + 2.0, 15.0)),
+                            0.5,
+                            egui::Color32::from_rgba_unmultiplied(
+                                pal.accent.r(), pal.accent.g(), pal.accent.b(), 110),
+                        );
+                    }
+                    // Price line over the bars.
+                    let pts = [pt(3.0, 10.0), pt(6.5, 6.0), pt(9.5, 8.0), pt(12.5, 4.0), pt(15.0, 5.5)];
+                    for w in pts.windows(2) {
+                        painter.line_segment([w[0], w[1]],
+                            egui::Stroke::new(1.6_f32, pal.accent));
+                    }
+                    painter.circle_filled(pts[4], 1.4, pal.accent);
+                }
                 painter.text(
                     egui::Pos2::new(rect.left() + 32.0 * ts, rect.center().y),
                     egui::Align2::LEFT_CENTER,
@@ -6761,7 +6621,7 @@ impl App {
             ui.ctx().pixels_per_point(),
             pal,
         );
-        // Hold hint: press icon + short destination text,
+        // Hold hint: pure text destination,
         // centred between toggle and clock.
         let clock_w = if self.settings.show_clock { 76.0 } else { 0.0 };
         let hint_rect = Rect::from_min_max(
@@ -6774,22 +6634,10 @@ impl App {
             } else {
                 "Hold Space \u{2192} Dashboard"
             };
-            let hint_w = ui.fonts(|f| {
-                f.layout_no_wrap(hint.to_string(), egui::FontId::proportional(11.5), pal.muted)
-                    .size().x
-            });
-            let group_w = 18.0 + 7.0 + hint_w;
-            let gx = hint_rect.center().x - group_w / 2.0;
-            draw_hold_icon(
-                &painter,
-                egui::Pos2::new(gx + 9.0, rect.center().y),
-                8.0,
-                hold_frac,
-                pal,
-            );
+            // Pure text, no circle icon (2.9.44).
             painter.text(
-                egui::Pos2::new(gx + 25.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
+                hint_rect.center(),
+                egui::Align2::CENTER_CENTER,
                 hint,
                 egui::FontId::proportional(11.5), pal.muted);
         }
@@ -7836,9 +7684,32 @@ impl App {
             self.settings_backup = Some(self.settings.clone());
         }
         let applied = self.settings_backup.clone().unwrap_or_else(|| self.settings.clone());
+        // Live monitor list for the Dock monitor dropdown
+        // (2.9.44): key = work rect, label = number + size.
+        let zh = self.settings.lang == hyperliquid_terminal::settings::Lang::Zh;
+        let monitors: Vec<(String, String)> = Self::monitors(ctx)
+            .iter()
+            .enumerate()
+            .map(|(i, (work, mon, _ppp, primary))| {
+                let key = format!("{:.0},{:.0},{:.0},{:.0}", work.0, work.1, work.2, work.3);
+                let label = format!(
+                    "{} {} · {:.0}×{:.0}{}",
+                    if zh { "螢幕" } else { "Monitor" },
+                    i + 1,
+                    mon.2 - mon.0,
+                    mon.3 - mon.1,
+                    if *primary {
+                        if zh { "（主）" } else { " (primary)" }
+                    } else {
+                        ""
+                    },
+                );
+                (key, label)
+            })
+            .collect();
         let draft = self.settings_draft.as_mut().unwrap();
         let (edited, confirmed, action) =
-            settings_ui::draw(ui, &applied, draft, texts, &db_path, rows, db_size);
+            settings_ui::draw(ui, &applied, draft, texts, &db_path, rows, db_size, &monitors);
         if edited {
             let draft_now = self.settings_draft.clone().unwrap();
             self.settings.apply_preview_fields(&draft_now);

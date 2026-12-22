@@ -401,6 +401,12 @@ pub struct Settings {
     /// Wall auto-scroll over time (2.9.13): None = default by
     /// grid (1/4/8 on, 24 off); Some = user's manual toggle.
     pub wall_auto_scroll: Option<bool>,
+    /// Dock monitor (2.9.44): stored work-rect key "l,t,r,b"
+    /// physical px; empty = rightmost (old default).
+    pub dock_monitor: String,
+    /// Dock anchor spot (2.9.44): 0..5 top-left/centre/right,
+    /// bottom-left/centre/right. Default 2 (top-right).
+    pub dock_anchor: i64,
 }
 
 impl Default for Settings {
@@ -433,6 +439,8 @@ impl Default for Settings {
             show_clock: true,
             clock_tz_min: None,
             wall_auto_scroll: None,
+            dock_monitor: String::new(),
+            dock_anchor: 2,
         }
     }
 }
@@ -490,6 +498,8 @@ impl Settings {
             || self.retention_days != draft.retention_days
             || self.always_on_top != draft.always_on_top
             || self.start_maximized != draft.start_maximized
+            || self.dock_monitor != draft.dock_monitor
+            || self.dock_anchor != draft.dock_anchor
     }
 
     /// Copy only the settings-page fields from a confirmed
@@ -516,6 +526,8 @@ impl Settings {
         self.retention_days = draft.retention_days;
         self.always_on_top = draft.always_on_top;
         self.start_maximized = draft.start_maximized;
+        self.dock_monitor = draft.dock_monitor.clone();
+        self.dock_anchor = draft.dock_anchor.clamp(0, 5);
     }
 
     /// Live preview (2.9.27): copy only the fields visible on
@@ -661,6 +673,12 @@ impl Settings {
         if let Some(v) = get("wall_auto_scroll") {
             s.wall_auto_scroll = Some(v == "1");
         }
+        if let Some(v) = get("dock_monitor") {
+            s.dock_monitor = v;
+        }
+        if let Some(v) = get("dock_anchor") {
+            s.dock_anchor = v.parse::<i64>().unwrap_or(2).clamp(0, 5);
+        }
         s
     }
 
@@ -697,6 +715,8 @@ impl Settings {
         if let Some(v) = self.wall_auto_scroll {
             db.set_setting("wall_auto_scroll", if v { "1" } else { "0" });
         }
+        db.set_setting("dock_monitor", &self.dock_monitor);
+        db.set_setting("dock_anchor", &self.dock_anchor.clamp(0, 5).to_string());
     }
 }
 

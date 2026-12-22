@@ -713,6 +713,63 @@ pub fn dock_top_right_pos_exact(
     (x_phys / cp, y_phys / cp)
 }
 
+/// Dock anchor (2.9.44): six spots on the chosen monitor --
+/// 0 top-left, 1 top-centre, 2 top-right, 3 bottom-left,
+/// 4 bottom-centre, 5 bottom-right.
+pub fn dock_anchor_pos_exact(
+    work_phys: (f32, f32, f32, f32),
+    outer_w: f32,
+    outer_h: f32,
+    anchor: i64,
+    target_ppp: f32,
+    current_ppp: f32,
+) -> (f32, f32) {
+    let (left, top, right, bottom) = work_phys;
+    let tp = target_ppp.max(0.5);
+    let cp = current_ppp.max(0.5);
+    let w_phys = outer_w * tp;
+    let h_phys = outer_h * tp;
+    let m = 12.0 * tp;
+    let x_phys = match anchor.clamp(0, 5) % 3 {
+        0 => left + m,
+        1 => (left + right - w_phys) / 2.0,
+        _ => right - w_phys - m,
+    }
+    .clamp(left, (right - w_phys).max(left))
+    .round();
+    let y_phys = if anchor.clamp(0, 5) < 3 {
+        top + m
+    } else {
+        bottom - h_phys - m
+    }
+    .clamp(top, (bottom - h_phys).max(top))
+    .round();
+    (x_phys / cp, y_phys / cp)
+}
+
+/// Pick the user's Dock monitor (2.9.44) by its stored work
+/// rect key "l,t,r,b" (physical px); no key / monitor gone
+/// falls back to the rightmost screen (the old default).
+pub fn pick_dock_monitor(
+    areas: &[(f32, f32, f32, f32)],
+    key: &str,
+) -> Option<(f32, f32, f32, f32)> {
+    if !key.is_empty() {
+        let want: Vec<f32> = key.split(',').filter_map(|v| v.parse().ok()).collect();
+        if want.len() == 4 {
+            if let Some(a) = areas.iter().find(|a| {
+                (a.0 - want[0]).abs() < 1.0
+                    && (a.1 - want[1]).abs() < 1.0
+                    && (a.2 - want[2]).abs() < 1.0
+                    && (a.3 - want[3]).abs() < 1.0
+            }) {
+                return Some(*a);
+            }
+        }
+    }
+    rightmost_work_area(areas)
+}
+
 /// Point at arc-length `d` along a rounded rect's border
 /// (2.9.38), clockwise from the top edge's left end of the
 /// straight run. The Checking light dot used to travel the
@@ -2278,5 +2335,21 @@ mod focus_loop_tests {
         assert_eq!(esc_action(Panel::None, true, false), EscAction::BlurFocus);
         assert_eq!(esc_action(Panel::None, false, false), EscAction::BackToWall);
         assert_eq!(esc_action(Panel::None, false, true), EscAction::None);
+    }
+
+    #[test]
+    fn dock_anchor_six_spots_and_monitor_pick() {
+        let work = (1920.0, 0.0, 3840.0, 1040.0);
+        // 660x515 dock, 12pt margin, ppp 1.
+        assert_eq!(dock_anchor_pos_exact(work, 660.0, 515.0, 0, 1.0, 1.0), (1932.0, 12.0));
+        assert_eq!(dock_anchor_pos_exact(work, 660.0, 515.0, 1, 1.0, 1.0), (2550.0, 12.0));
+        assert_eq!(dock_anchor_pos_exact(work, 660.0, 515.0, 2, 1.0, 1.0), (3168.0, 12.0));
+        assert_eq!(dock_anchor_pos_exact(work, 660.0, 515.0, 3, 1.0, 1.0), (1932.0, 513.0));
+        assert_eq!(dock_anchor_pos_exact(work, 660.0, 515.0, 4, 1.0, 1.0), (2550.0, 513.0));
+        assert_eq!(dock_anchor_pos_exact(work, 660.0, 515.0, 5, 1.0, 1.0), (3168.0, 513.0));
+        let areas = vec![(0.0, 0.0, 1920.0, 1040.0), work];
+        assert_eq!(pick_dock_monitor(&areas, "0,0,1920,1040"), Some(areas[0]));
+        assert_eq!(pick_dock_monitor(&areas, ""), Some(work));
+        assert_eq!(pick_dock_monitor(&areas, "9,9,9,9"), Some(work));
     }
 }
