@@ -121,6 +121,7 @@ pub fn draw_cell(
     pal: &Palette,
     texts: &T,
     sync_ts: Option<i64>,
+    signal: (i32, f32), // (1m rank delta, 1m price move %)
 ) -> (CellAction, Option<i64>) {
     let resp = ui.allocate_rect(rect, Sense::click());
     let painter = ui.painter_at(rect);
@@ -198,6 +199,24 @@ pub fn draw_cell(
                 .size(11.0 * sc),
         );
     }
+    // 1m anomaly + rank move right of price (2.10.12).
+    if inner.width() >= 190.0 && (signal.0.abs() >= 3 || signal.1.abs() >= 0.30) {
+        if signal.1.abs() >= 0.30 {
+            let (fr, _) = child2.allocate_exact_size(
+                Vec2::splat(14.0 * sc), egui::Sense::hover());
+            crate::theme::draw_flame(child2.painter(), fr.center(), 14.0 * sc,
+                (ui.ctx().input(|i| i.time) % 1.0) as f32);
+            ui.ctx().request_repaint();
+        }
+        let mut label = format!("1m {:+.2}%", signal.1);
+        if signal.0.abs() >= 3 {
+            label += &format!(" {}{}", if signal.0 > 0 { "\u{25b2}" } else { "\u{25bc}" },
+                signal.0.abs());
+        }
+        child2.label(RichText::new(label)
+            .color(if signal.1 >= 0.0 { pal.up } else { pal.down })
+            .size(11.0 * sc));
+    }
     if inner.width() >= 300.0 {
         child2.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
@@ -232,7 +251,7 @@ pub fn draw_cell(
         });
         hover_ts = chart::draw_crosshair_pill(
             ui, chart_rect, candles, show_volume, pal, tf,
-            tz_min, fx_pos, sync_ts, 11.0 * sc.max(0.85));
+            tz_min, fx_pos, sync_ts, 11.0 * sc.max(0.85), false);
     } else {
         ui.painter_at(chart_rect).text(
             chart_rect.center(),
@@ -323,10 +342,6 @@ pub fn draw_cell(
             action = CellAction::OpenHl;
             ui.close();
         }
-        if menu_item(ui, pal, 1, texts.open_single, false, false) {
-            action = CellAction::Open;
-            ui.close();
-        }
         if menu_item(
             ui,
             pal,
@@ -336,6 +351,10 @@ pub fn draw_cell(
             false,
         ) {
             action = CellAction::ToggleWatch;
+            ui.close();
+        }
+        if menu_item(ui, pal, 1, texts.open_single, false, false) {
+            action = CellAction::Open;
             ui.close();
         }
         if menu_item(ui, pal, 3, texts.pin_coin, false, false) {

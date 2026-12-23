@@ -370,6 +370,20 @@ impl App {
         }
     }
 
+
+    /// 1x1 back button (2.10.10): square icon-only button
+    /// before the coin name in Single, returns to Wall
+    /// (switch_view keeps candle/points sync, 2.10.9).
+    pub(crate) fn ui_back_to_wall(&mut self, ui: &mut egui::Ui, pal: &theme::Palette, size: f32) {
+        // Unified back button (2.10.13): theme::back_button is
+        // the single drawing point for every back control.
+        let resp = theme::back_button(ui, pal, size);
+        let resp = resp.on_hover_text(if self.settings.lang == Lang::Zh { "返 Wall" } else { "Back to Wall" });
+        if resp.clicked() {
+            self.switch_view(View::Wall);
+        }
+    }
+
     pub(crate) fn ui_header(&mut self, ui: &mut egui::Ui, pal: &theme::Palette, texts: &i18n::T, live: bool) {
         let current = self
             .markets
@@ -381,8 +395,12 @@ impl App {
         // shown/pause] — no overlap, no clipped text. Breakpoint
         // aligns with the auto-grid downgrade (capacity <= 8).
         if ui.available_width() * ui.ctx().pixels_per_point() < 980.0 {
-            let box_w = (ui.available_width() - 28.0) / 3.0;
+            let back_w = if self.view == View::Focus { 46.0 } else { 0.0 };
+            let box_w = (ui.available_width() - 28.0 - back_w) / 3.0;
             ui.horizontal(|ui| {
+                if self.view == View::Focus {
+                    self.ui_back_to_wall(ui, pal, 38.0);
+                }
                 // Box 1: coin / market selector + price/24h%
                 let label = match &current {
                     Some(m) => format!(
@@ -513,6 +531,9 @@ impl App {
         }
         // ---- Row 1: coin + price + 24h stats ----
         ui.horizontal(|ui| {
+            if self.view == View::Focus {
+                self.ui_back_to_wall(ui, pal, 32.0);
+            }
             let coin_label = match &current {
                 Some(m) => format!(
                     "#{} {} · {} ▼",

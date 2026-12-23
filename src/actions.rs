@@ -449,6 +449,26 @@ impl App {
         self.request_meta();
     }
 
+    /// Daily update check (2.10.12): once per UTC day --
+    /// at/after 00:00 UTC, or on first launch that day if
+    /// the app was closed at midnight. Old version tells
+    /// the user via version button + status line; never
+    /// auto-downloads.
+    pub(crate) fn maybe_daily_update_check(&mut self) {
+        if matches!(self.update_state,
+            UpdateState::Checking | UpdateState::Downloading(..)
+            | UpdateState::Available(_) | UpdateState::ReadyToRestart(..)) {
+            return;
+        }
+        let utc_day = now_ms() / 86_400_000;
+        let last: i64 = self.db.get_setting("update_check_utc_day")
+            .and_then(|v| v.parse().ok()).unwrap_or(-1);
+        if utc_day != last {
+            self.db.set_setting("update_check_utc_day", &utc_day.to_string());
+            self.start_update_check();
+        }
+    }
+
     pub(crate) fn start_update_check(&mut self) {
         // Checking wave runs a random 2.0-3.0s minimum
         // (2.10.0, Yip: wave at least ~2.3s, random 2-3s);
@@ -505,6 +525,13 @@ impl App {
             Ok(_) => UpdateState::UpToDate,
             Err(e) => UpdateState::Failed(e),
         };
+        if let UpdateState::Available(rel) = &next {
+            self.status_msg = if self.settings.lang == Lang::Zh {
+                format!("有新版 v{} · 撳版本掣更新", rel.version)
+            } else {
+                format!("Update v{} available · click version button", rel.version)
+            };
+        }
         let was_checking = matches!(self.update_state, UpdateState::Checking);
         self.update_state = next;
         self.check_started = None;
@@ -518,6 +545,29 @@ impl App {
                     Vec2::new(172.0, 30.0),
                 )),
             ));
+        }
+    }
+
+    /// WS candle push for Single (2.10.12): subscribe the
+    /// focus coin+TF while on Single; leaving / switching
+    /// bumps the generation and the old thread exits.
+    pub(crate) fn ensure_ws_candle(&mut self, ctx: &egui::Context) {
+        let want = if self.view == View::Focus && !self.mini {
+            self.pinned_focus_coin.clone()
+                .or_else(|| self.markets.get(self.focus_idx).map(|m| m.coin.clone()))
+                .map(|c| (c, self.tf.clone()))
+        } else { None };
+        if want != self.ws_sub {
+            let g = self.ws_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if let Some((coin, tf)) = &want {
+                ws::spawn_candle(coin.clone(), tf.clone(), self.tx.clone(), self.ws_gen.clone(), g);
+            }
+            self.ws_sub = want;
+        }
+        if self.ws_sub.is_some() {
+            // Push updates repaint on arrival; a 1s tick
+            // guarantees the 5s freshness bound visibly.
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
     }
 
@@ -547,6 +597,28 @@ impl App {
                     match result {
                         Ok((markets, ticker, lists, all)) => {
                             if !ticker.is_empty() {
+                                // Ticker signals vs ~1m ago
+                                // (2.10.12): volume-rank move +
+                                // 1m price move, from meta
+                                // snapshots -- zero extra fetch.
+                                let now = now_ms();
+                                let snap: HashMap<String, (usize, f64)> = ticker.iter()
+                                    .map(|t| (t.market.coin.clone(), (t.rank, t.market.price)))
+                                    .collect();
+                                if let Some((_, old)) = self.ticker_hist.iter()
+                                    .find(|(ts, _)| now - ts >= 55_000) {
+                                    self.ticker_signals = snap.iter().filter_map(|(coin, (rank, price))| {
+                                        old.get(coin).map(|(orank, oprice)| {
+                                            (coin.clone(), (*orank as i32 - *rank as i32,
+                                                if *oprice > 0.0 { ((price / oprice - 1.0) * 100.0) as f32 } else { 0.0 }))
+                                        })
+                                    }).collect();
+                                }
+                                self.ticker_hist.push_back((now, snap));
+                                while self.ticker_hist.front()
+                                    .map(|(ts, _)| now - ts > 90_000).unwrap_or(false) {
+                                    self.ticker_hist.pop_front();
+                                }
                                 self.ticker = ticker;
                             }
                             if lists.iter().any(|l| !l.is_empty()) {
@@ -701,6 +773,19 @@ impl App {
                                     let merged = merge_candles(&existing, &cs, points);
                                     self.candles.insert(coin.clone(), merged);
                                     self.candle_fetched_at.insert(coin, Instant::now());
+                                }
+                            }
+                        }
+                    }
+                }
+                Msg::WsCandle { coin, tf, candle } => {
+                    if tf == self.tf {
+                        for map in [&mut self.focus_candles, &mut self.candles] {
+                            if let Some(cs) = map.get_mut(&coin) {
+                                match cs.last_mut() {
+                                    Some(last) if last.ts == candle.ts => *last = candle.clone(),
+                                    Some(last) if candle.ts > last.ts => cs.push(candle.clone()),
+                                    _ => {}
                                 }
                             }
                         }
@@ -867,7 +952,14 @@ impl App {
             // Entering Single from List/Settings keeps the
             // user's own candle count (2.9.3).
             let from_wall = self.view == View::Wall;
+            let from_focus = self.view == View::Focus;
             self.view = target;
+            // Single -> Wall (2.10.9): reverse of 2.10.6 —
+            // however many candles Single shows, Wall points
+            // take the same value on the way back.
+            if from_focus && target == View::Wall {
+                self.set_points(self.chart_view.visible);
+            }
             if target == View::Focus {
                 if from_wall {
                     self.chart_view.visible = clamp_points(self.settings.points);

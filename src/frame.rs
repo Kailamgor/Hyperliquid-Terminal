@@ -68,6 +68,8 @@ impl eframe::App for App {
                 });
             });
         }
+        self.maybe_daily_update_check();
+        self.ensure_ws_candle(ctx);
         self.step_win_anim(ctx);
         // Completion firework overlay (2.9.40), foreground so
         // it sits over whichever panel is showing.
@@ -89,7 +91,7 @@ impl eframe::App for App {
                 ));
                 anim::border_firework(&painter, rect, 0.45, &pal_fw);
             } else if let Some((started, rect)) = self.firework {
-                let frac = started.elapsed().as_secs_f32() / 0.55;
+                let frac = started.elapsed().as_secs_f32() / 1.1;
                 if frac >= 1.0 {
                     self.firework = None;
                 } else {
@@ -176,10 +178,34 @@ impl eframe::App for App {
             // Paced queue / cooldown wakeup (2.9.7).
             ctx.request_repaint_after(Duration::from_millis(60));
         }
-        if self.settings.ticker_enabled && !self.ticker.is_empty() && !self.ticker_hovered {
-            // ~30fps is plenty for the tape; uncapped repaint redraws
-            // the whole wall at display rate for a scrolling label.
-            ctx.request_repaint_after(Duration::from_millis(33));
+        // Settings scroll smoothness (2.10.11): egui emits
+        // smooth-scroll deltas over time; at the 33ms ticker
+        // (or 250ms idle) repaint cadence they arrive lumped
+        // and the page judders. While the wheel is active on
+        // Settings (and 400ms after), repaint at display
+        // rate so each delta lands in its own frame.
+        if self.view == View::Settings && !self.mini {
+            let scrolling = ctx.input(|i| {
+                i.raw_scroll_delta.y.abs() > 0.01
+                    || i.smooth_scroll_delta.y.abs() > 0.01
+                    || i.pointer.is_decidedly_dragging()
+            });
+            if scrolling {
+                self.settings_scroll_until =
+                    Some(Instant::now() + Duration::from_millis(400));
+            }
+        }
+        if self.settings_scroll_until
+            .map(|t| Instant::now() < t)
+            .unwrap_or(false)
+        {
+            ctx.request_repaint();
+        } else if self.settings.ticker_enabled && !self.ticker.is_empty() && !self.ticker_hovered {
+            // Ticker smoothness (2.10.11): at 33ms repaint the
+            // tape moved ~2px per frame and read as stepping
+            // cell by cell. Repaint at display rate while it
+            // scrolls so motion is continuous.
+            ctx.request_repaint();
         } else {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -1549,7 +1575,10 @@ impl eframe::App for App {
                     if matches!(self.update_state, UpdateState::Checking) {
                         // Checking: button wave (2.9.48), then
                         // border firework on completion.
-                        anim::checking_wave(&vp, vrect, ui.ctx().input(|i| i.time), &pal);
+                        let progress = self.check_started
+                            .map(|t| (t.elapsed().as_secs_f32() / self.check_min_secs.max(0.1)).clamp(0.0, 1.0))
+                            .unwrap_or(0.0);
+                        anim::checking_wave(&vp, vrect, ui.ctx().input(|i| i.time), progress, &pal);
                         ui.ctx().request_repaint();
                     }
                     if lines.len() == 1 {
@@ -1638,143 +1667,143 @@ impl eframe::App for App {
                 });
         }
 
-        // ---- Bottom shortcut hints (2.9.2) + status bar ----
-        // One small line with the current mode's keys (settings
-        // can hide it), above frame time / transient messages.
-        let hint_h = if self.settings.show_shortcut_hints { 22.0 } else { 0.0 };
+        // ---- Bottom bar (2.10.13): ONE row at the very bottom --
+        // shortcut keycaps left, status + clock right, same row,
+        // vertically centred. Replaces the old two stacked rows
+        // (hints above status/clock). Wall/List/Single/Settings
+        // share this bar; Dock keeps its own bottom row.
+        // Narrow windows shed secondary items in order: shortcut
+        // labels first, then frame-ms, then trailing hint
+        // segments; status message truncates in the middle.
+        // Clock and LIVE/STALE are never dropped.
         egui::TopBottomPanel::bottom("statusbar")
-            .exact_height(46.0 + hint_h)
+            .exact_height(40.0)
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(pal.sidebar_bg)
-                    .inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 12 }),
+                    .inner_margin(egui::Margin { left: 12, right: 12, top: 7, bottom: 9 }),
             )
             .show(ctx, |ui| {
-                if self.settings.show_shortcut_hints {
-                    let zh = self.settings.lang == Lang::Zh;
-                    let hint = if self.focus_zone == Some(FocusZone::Sidebar) {
-                        if zh { "側欄 ↑↓ · Enter · Tab／Esc 返" }
-                        else { "Sidebar Up/Down · Enter · Tab/Esc back" }
-                    } else if self.picker_open.is_some() {
-                        if zh { "↑↓ 揀幣 · Enter · Esc 閂" }
-                        else { "Up/Down · Enter · Esc close" }
-                    } else {
-                        match self.view {
-                            View::Wall => if zh {
-                                "方向揀格 · Enter · T TF · +/− 折點 · Tab 切頁"
-                            } else {
-                                "Arrows · Enter · T TF · +/- points · Tab page"
-                            },
-                            View::Focus => if zh {
-                                "←→ 換幣 · 滾輪縮放 · T TF · Tab 切頁"
-                            } else {
-                                "Left/Right coin · wheel zoom · T TF · Tab page"
-                            },
-                            View::List => if zh {
-                                "↑↓ 揀行 · Enter · +/− 折點 · Tab 切頁 · L 多圖牆"
-                            } else {
-                                "Up/Down · Enter · +/- points · Tab page · L Wall"
-                            },
-                            View::Settings => if zh {
-                                "快捷鍵已停 · 離開會彈窗確認 · ←→＋Enter"
-                            } else {
-                                "Shortcuts off · leaving asks first · Left/Right + Enter"
-                            },
-                        }
-                    };
-                    let hint = match self.pending_letter {
-                        Some((c, _, _)) => format!(
-                            "{hint}    ·    {} … {}",
-                            c.to_ascii_uppercase(),
-                            if zh { "再打一字搜尋" } else { "one more letter searches" }
-                        ),
-                        None => hint.to_string(),
-                    };
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&hint).color(pal.muted).size(11.0),
-                            )
-                            .truncate(),
+                let zh = self.settings.lang == Lang::Zh;
+                let measure = |ui: &egui::Ui, text: &str, size: f32| {
+                    ui.painter()
+                        .layout_no_wrap(
+                            text.to_string(),
+                            egui::FontId::proportional(size),
+                            egui::Color32::WHITE,
                         )
-                        .on_hover_text(&hint);
-                    });
-                }
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(168.0, 16.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} {:.1}/{:.0} ms \u{00b7} {}",
-                                    texts.frame,
-                                    self.frame_ms_ema,
-                                    self.frame_ms_peak,
-                                    if RENDERER_GLOW.load(std::sync::atomic::Ordering::Relaxed) {
-                                        "glow"
-                                    } else {
-                                        "wgpu"
-                                    }
-                                ))
-                                .color(pal.muted)
-                                .size(11.0),
-                            );
-                        },
-                    );
-                    if live {
-                        ui.label(
-                            RichText::new(
-                                if self.settings.lang == Lang::Zh { "● 即時" } else { "● LIVE" },
-                            )
-                            .color(pal.up)
-                            .size(11.0)
-                            .strong(),
-                        );
+                        .size()
+                        .x
+                };
+                let mut segs: Vec<(&str, &str)> = if !self.settings.show_shortcut_hints {
+                    Vec::new()
+                } else if self.focus_zone == Some(FocusZone::Sidebar) {
+                    vec![("↑↓", if zh {"側欄"} else {"Sidebar"}), ("Enter", ""), ("Tab", ""), ("Esc", if zh {"返"} else {"back"})]
+                } else if self.picker_open.is_some() {
+                    vec![("↑↓", if zh {"揀幣"} else {"coin"}), ("Enter", ""), ("Esc", if zh {"閂"} else {"close"})]
+                } else {
+                    match self.view {
+                        View::Wall => vec![("↑↓←→", if zh {"揀格"} else {"cell"}), ("Enter", ""), ("T", "TF"), ("+/−", if zh {"折點"} else {"points"}), ("Tab", if zh {"切頁"} else {"page"})],
+                        View::Focus => vec![("←→", if zh {"換幣"} else {"coin"}), (if zh {"滾輪"} else {"Wheel"}, if zh {"縮放"} else {"zoom"}), ("T", "TF"), ("Tab", if zh {"切頁"} else {"page"})],
+                        View::List => vec![("↑↓", if zh {"揀行"} else {"row"}), ("Enter", ""), ("+/−", if zh {"折點"} else {"points"}), ("Tab", if zh {"切頁"} else {"page"}), ("L", if zh {"多圖牆"} else {"Wall"})],
+                        View::Settings => vec![("", if zh {"快捷鍵已停 · 離開會彈窗確認"} else {"Shortcuts off · leaving asks first"}), ("←→", ""), ("Enter", "")],
                     }
-                    if !live {
-                        let age = self
-                            .last_meta_ok
-                            .map(|t| t.elapsed().as_secs())
-                            .unwrap_or(0);
-                        let retry = self
-                            .next_retry_at
-                            .map(|t| {
-                                t.saturating_duration_since(Instant::now()).as_secs()
-                            })
-                            .unwrap_or(0);
-                        ui.label(
-                            RichText::new(format!(
-                                "● {} {}s · ×{} · {}s",
-                                texts.stale,
-                                age,
-                                self.meta_fail_count,
-                                retry
-                            ))
-                            .color(pal.down)
-                            .size(11.0)
-                            .strong(),
-                        );
-                    }
-                    if let Some(t) = self.saved_at {
-                        if t.elapsed() < Duration::from_secs(3) {
-                            ui.label(
-                                RichText::new(texts.saved.to_string())
-                                    .color(pal.up)
-                                    .size(11.0),
-                            );
+                };
+                let seg_w = |ui: &egui::Ui, segs: &[(&str, &str)], labels: bool| -> f32 {
+                    let mut w = 0.0f32;
+                    let mut first = true;
+                    for (key, label) in segs {
+                        if !key.is_empty() {
+                            if !first { w += 6.0; }
+                            w += theme::keycap_width(ui.painter(), key);
+                            first = false;
+                        }
+                        if labels && !label.is_empty() {
+                            if !first { w += 6.0; }
+                            w += measure(ui, label, 11.0);
+                            first = false;
                         }
                     }
-                    if !self.status_msg.is_empty() {
-                        // Single line, ellipsised: a long message must
-                        // never wrap and overlap the frame-time label
-                        // or spill over the content above. Width is
-                        // capped so it never runs under the clock.
-                        let reserve = if self.settings.show_clock { CLOCK_FONT_PT * 7.5 + 16.0 } else { 0.0 };
-                        let cap = (ui.available_width() - reserve).max(40.0);
+                    w
+                };
+                let frame_text = format!(
+                    "{} {:.1}/{:.0} ms \u{00b7} {}",
+                    texts.frame,
+                    self.frame_ms_ema,
+                    self.frame_ms_peak,
+                    if RENDERER_GLOW.load(std::sync::atomic::Ordering::Relaxed) {
+                        "glow"
+                    } else {
+                        "wgpu"
+                    }
+                );
+                let live_text = if live {
+                    if zh { "● 即時".to_string() } else { "● LIVE".to_string() }
+                } else {
+                    let age = self.last_meta_ok.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                    let retry = self.next_retry_at
+                        .map(|t| t.saturating_duration_since(Instant::now()).as_secs())
+                        .unwrap_or(0);
+                    format!("● {} {}s · ×{} · {}s", texts.stale, age, self.meta_fail_count, retry)
+                };
+                let clock_str = if self.settings.show_clock {
+                    clock_text(self.settings.clock_tz_min)
+                } else {
+                    String::new()
+                };
+                let saved = self.saved_at
+                    .map(|t| t.elapsed() < Duration::from_secs(3))
+                    .unwrap_or(false);
+                let frame_w = measure(ui, &frame_text, 11.0);
+                let live_w = measure(ui, &live_text, 11.0);
+                let clock_w = if clock_str.is_empty() {
+                    0.0
+                } else {
+                    measure(ui, &clock_str, CLOCK_FONT_PT)
+                };
+                let saved_w = if saved { measure(ui, texts.saved, 11.0) + 10.0 } else { 0.0 };
+                let avail = ui.available_width();
+                let mut show_labels = true;
+                let mut show_frame = true;
+                let right_w = |show_frame: bool| {
+                    clock_w + live_w + saved_w
+                        + if show_frame { frame_w } else { 0.0 }
+                        + 10.0 * (1.0 + if show_frame { 1.0 } else { 0.0 }
+                            + if clock_w > 0.0 { 1.0 } else { 0.0 })
+                };
+                if seg_w(ui, &segs, true) + right_w(true) + 16.0 > avail {
+                    show_labels = false;
+                }
+                if seg_w(ui, &segs, show_labels) + right_w(true) + 16.0 > avail {
+                    show_frame = false;
+                }
+                while segs.len() > 2
+                    && seg_w(ui, &segs, show_labels) + right_w(show_frame) + 16.0 > avail
+                {
+                    segs.pop();
+                }
+                let left_w = seg_w(ui, &segs, show_labels);
+                let status_cap = avail - left_w - right_w(show_frame) - 28.0;
+
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (key, label) in &segs {
+                        if !key.is_empty() { theme::keycap(ui, &pal, key); }
+                        if show_labels && !label.is_empty() {
+                            ui.label(RichText::new(*label).color(pal.muted).size(11.0));
+                        }
+                    }
+                    if let Some((c, _, _)) = self.pending_letter {
+                        theme::keycap(ui, &pal, &c.to_ascii_uppercase().to_string());
+                        if show_labels {
+                            ui.label(RichText::new(if zh {"再打一字搜尋"} else {"one more letter searches"}).color(pal.muted).size(11.0));
+                        }
+                    }
+                    if !self.status_msg.is_empty() && status_cap >= 60.0 {
+                        ui.add_space(12.0);
                         ui.allocate_ui_with_layout(
-                            Vec2::new(cap, 16.0),
+                            Vec2::new(status_cap, 18.0),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.add(
@@ -1789,21 +1818,42 @@ impl eframe::App for App {
                             },
                         );
                     }
-                    // Bottom-right clock (2.9.26), Max mode: right
-                    // end of the status row.
-                    if self.settings.show_clock {
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
+                    // Right cluster, right-aligned on the same row:
+                    // [saved] [frame ms] [LIVE/STALE] [clock]
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if !clock_str.is_empty() {
                                 ui.label(
-                                    RichText::new(clock_text(self.settings.clock_tz_min))
+                                    RichText::new(&clock_str)
                                         .color(pal.text)
                                         .size(CLOCK_FONT_PT)
                                         .strong(),
                                 );
-                            },
-                        );
-                    }
+                            }
+                            ui.label(
+                                RichText::new(&live_text)
+                                    .color(if live { pal.up } else { pal.down })
+                                    .size(11.0)
+                                    .strong(),
+                            );
+                            if show_frame {
+                                ui.label(
+                                    RichText::new(&frame_text)
+                                        .color(pal.muted)
+                                        .size(11.0),
+                                );
+                            }
+                            if saved {
+                                ui.label(
+                                    RichText::new(texts.saved.to_string())
+                                        .color(pal.up)
+                                        .size(11.0),
+                                );
+                            }
+                        },
+                    );
                 });
             });
 

@@ -388,6 +388,8 @@ pub struct Settings {
     /// Custom text size percent (2.9.29), 80..=140.
     pub font_custom_pct: i64,
     pub ticker_enabled: bool,
+    /// Ticker hover card (2.10.12): mini candle + signals.
+    pub ticker_hover_card: bool,
     pub ticker_speed: u64, // px per second
     pub grid_mode: GridMode,
     pub accent: AccentColor,
@@ -451,6 +453,7 @@ impl Default for Settings {
             font_auto: true,
             font_custom_pct: 100,
             ticker_enabled: true,
+            ticker_hover_card: true,
             ticker_speed: 60,
             grid_mode: GridMode::Wall24,
             accent: AccentColor::Teal,
@@ -509,6 +512,7 @@ impl Settings {
             || self.font_auto != draft.font_auto
             || self.font_custom_pct != draft.font_custom_pct
             || self.ticker_enabled != draft.ticker_enabled
+            || self.ticker_hover_card != draft.ticker_hover_card
             || self.show_shortcut_hints != draft.show_shortcut_hints
             || self.show_clock != draft.show_clock
             || self.clock_tz_min != draft.clock_tz_min
@@ -538,6 +542,7 @@ impl Settings {
         self.font_auto = draft.font_auto;
         self.font_custom_pct = draft.font_custom_pct;
         self.ticker_enabled = draft.ticker_enabled;
+        self.ticker_hover_card = draft.ticker_hover_card;
         self.show_shortcut_hints = draft.show_shortcut_hints;
         self.show_clock = draft.show_clock;
         self.clock_tz_min = draft.clock_tz_min;
@@ -571,6 +576,7 @@ impl Settings {
         self.font_auto = draft.font_auto;
         self.font_custom_pct = draft.font_custom_pct;
         self.ticker_enabled = draft.ticker_enabled;
+        self.ticker_hover_card = draft.ticker_hover_card;
         self.ticker_speed = draft.ticker_speed;
         self.show_shortcut_hints = draft.show_shortcut_hints;
         self.show_clock = draft.show_clock;
@@ -656,6 +662,9 @@ impl Settings {
         if let Some(v) = get("ticker_enabled") {
             s.ticker_enabled = v != "0";
         }
+        if let Some(v) = get("ticker_hover_card") {
+            s.ticker_hover_card = v != "0";
+        }
         if let Some(v) = get("ticker_speed") {
             s.ticker_speed = v.parse::<u64>().unwrap_or(60).clamp(10, 240);
         }
@@ -728,6 +737,7 @@ impl Settings {
         db.set_setting("font_auto", if self.font_auto { "1" } else { "0" });
         db.set_setting("font_custom_pct", &clamp_font_pct(self.font_custom_pct).to_string());
         db.set_setting("ticker_enabled", if self.ticker_enabled { "1" } else { "0" });
+        db.set_setting("ticker_hover_card", if self.ticker_hover_card { "1" } else { "0" });
         db.set_setting("ticker_speed", &self.ticker_speed.to_string());
         db.set_setting("grid_mode", self.grid_mode.key());
         db.set_setting("accent", AccentColor::nearest_hue(self.accent_hue).key());

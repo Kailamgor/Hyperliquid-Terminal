@@ -56,6 +56,39 @@ impl App {
         }
     }
 
+    /// List/picker visible rows first (2.10.12): rows the
+    /// user actually scrolled to queue immediately (DB cache
+    /// first) and join pump priority band 1. Before this,
+    /// only the first 24 rows / selection neighbourhood ever
+    /// queued, so scrolled-to coins (YZY/YGG/XTEN) showed
+    /// a dash forever -- not a queue backlog, never queued.
+    pub(crate) fn queue_list_visible(
+        &mut self,
+        items: &[TickerItem],
+        range: std::ops::Range<usize>,
+    ) {
+        let fresh_after = now_ms() - tf_millis(&self.tf);
+        let mut coins = Vec::new();
+        for item in items.get(range).unwrap_or(&[]) {
+            let coin = item.market.coin.clone();
+            if !self.candles.contains_key(&coin) {
+                let cs = self.db.load_candles(&coin, &self.tf.clone(), self.settings.points);
+                if !cs.is_empty() {
+                    self.candles.insert(coin.clone(), cs);
+                }
+            }
+            let fresh = self.candles.get(&coin).map(|cs| {
+                cs.len() >= self.settings.points
+                    && cs.last().map(|c| c.ts > fresh_after).unwrap_or(false)
+            }).unwrap_or(false);
+            if !fresh {
+                self.queue_candles(&coin, self.settings.points, false);
+            }
+            coins.push(coin);
+        }
+        self.list_visible_coins = coins;
+    }
+
     pub(crate) fn queue_candles(&mut self, coin: &str, points: usize, focus: bool) {
         self.queue_candles_tf(coin, &self.tf.clone(), points, focus, false);
     }
@@ -398,9 +431,11 @@ impl App {
         if self.candle_queue.len() > 1 {
             let pool_n = self.markets.len().min(WALL_COUNT);
             let range = self.effective_grid().page_range(self.grid_page, pool_n);
-            let visible: Vec<String> = range
+            let mut visible: Vec<String> = range
                 .filter_map(|i| self.markets.get(i).map(|m| m.coin.clone()))
                 .collect();
+            // List/picker rows on screen share band 1 (2.10.12).
+            visible.extend(self.list_visible_coins.iter().cloned());
             let pool: Vec<String> = self
                 .markets
                 .iter()

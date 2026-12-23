@@ -128,32 +128,6 @@ impl App {
             ui.label(texts.loading);
             return;
         }
-        // Sparkline candles for visible rows: DB cache first, then
-        // queue the short ones (deduped, 8-concurrent pump).
-        // Sparkline candles on demand (2.9.3): only the first
-        // screen + around the selection, queue capped so the
-        // full-market list never floods the HL rate limit;
-        // background pump + 429 backoff in api.rs do the rest.
-        let sel = self.list_sel;
-        for (idx, item) in items.iter().enumerate() {
-            if idx >= 24 && idx.abs_diff(sel) > 24 {
-                continue;
-            }
-            if self.candle_queue.len() > 32 {
-                break;
-            }
-            let coin = &item.market.coin;
-            if !self.candles.contains_key(coin) {
-                let cs = self.db.load_candles(coin, &self.tf.clone(), self.settings.points);
-                if !cs.is_empty() {
-                    self.candles.insert(coin.clone(), cs);
-                }
-            }
-            let have = self.candles.get(coin).map(|c| c.len()).unwrap_or(0);
-            if have < self.settings.points {
-                self.queue_candles(coin, self.settings.points, false);
-            }
-        }
         let current_coin = self
             .pinned_focus_coin
             .clone()
@@ -161,7 +135,7 @@ impl App {
         let reorder = self.list_watch_tab
             && !searching
             && self.settings.sort_mode == SortMode::Custom;
-        let (action, pill_hover) = picker_rows(
+        let (action, pill_hover, vis_range) = picker_rows(
             ui,
             pal,
             texts,
@@ -179,6 +153,7 @@ impl App {
             self.pill_sync_ts,
             self.settings.clock_tz_min,
         );
+        self.queue_list_visible(&items, vis_range);
         // Pill sync (2.10.8); picker overlay owns it while
         // open, same as the Wall guard.
         let next_sync = if pill_hover.is_some() {

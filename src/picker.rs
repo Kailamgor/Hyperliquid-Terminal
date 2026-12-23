@@ -36,7 +36,7 @@ pub(crate) fn picker_rows(
     volume_color: hyperliquid_terminal::settings::VolumeColor,
     sync_ts: Option<i64>,
     tz_min: Option<i32>,
-) -> (Option<RowAction>, Option<i64>) {
+) -> (Option<RowAction>, Option<i64>, std::ops::Range<usize>) {
     // Fixed-pixel columns (2.8.1): the old fraction-of-width
     // columns squeezed the window-% label into the price at
     // narrow widths ("60x15m -0$46915"). Numeric columns are
@@ -161,7 +161,9 @@ pub(crate) fn picker_rows(
                 (s as f32 * 36.0 - viewport_h / 2.0).max(0.0));
         }
     }
+    let mut visible_range = 0..0;
     scroll_area.show_rows(ui, 36.0, list.len().max(1), |ui, range| {
+            visible_range = range.clone();
             let width = ui.available_width();
             let cols = layout(width);
             let col_rect = |rect: Rect, col: Col| -> Option<Rect> {
@@ -259,7 +261,7 @@ pub(crate) fn picker_rows(
                             .filter(|pos| spark_rect.contains(*pos));
                         if let Some(ts) = chart::draw_crosshair_pill(
                             ui, spark_rect, slice, false, pal, tf,
-                            tz_min, direct, sync_ts, 9.5)
+                            tz_min, direct, sync_ts, 9.5, true)
                         {
                             pill_hover = Some(ts);
                         }
@@ -365,14 +367,6 @@ pub(crate) fn picker_rows(
                         action = Some(RowAction::OpenHl(m.coin.clone()));
                         ui.close();
                     }
-                    if wall::menu_item(ui, &pal, 1, texts.open_single, false, false) {
-                        action = Some(RowAction::Pick(m.coin.clone(), item.source));
-                        ui.close();
-                    }
-                    if wall::menu_item(ui, &pal, 3, texts.pin_coin, false, false) {
-                        action = Some(RowAction::Pin(m.coin.clone()));
-                        ui.close();
-                    }
                     if wall::menu_item(
                         ui,
                         &pal,
@@ -384,10 +378,18 @@ pub(crate) fn picker_rows(
                         action = Some(RowAction::ToggleWatch(m.coin.clone()));
                         ui.close();
                     }
+                    if wall::menu_item(ui, &pal, 1, texts.open_single, false, false) {
+                        action = Some(RowAction::Pick(m.coin.clone(), item.source));
+                        ui.close();
+                    }
+                    if wall::menu_item(ui, &pal, 3, texts.pin_coin, false, false) {
+                        action = Some(RowAction::Pin(m.coin.clone()));
+                        ui.close();
+                    }
                 });
             }
         });
-    (action, pill_hover)
+    (action, pill_hover, visible_range)
 }
 
 /// Sidebar theme button: painter-drawn sun/moon/monitor icon only
@@ -461,11 +463,9 @@ impl App {
                         .color(pal.muted)
                         .size(12.0),
                     );
-                    ui.label(
-                        RichText::new("↑↓ · Enter · 1/2/3/4")
-                            .color(pal.muted)
-                            .size(11.0),
-                    );
+                    for k in ["↑↓", "Enter", "1/2/3/4"] {
+                        theme::keycap(ui, pal, k);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_sized(Vec2::new(64.0, 36.0), egui::Button::new("× Esc")).clicked() {
                             close = true;
@@ -479,7 +479,7 @@ impl App {
                 }
                 let sel = self.picker_sel;
                 let scroll = self.picker_scroll_to_sel;
-                let (row_action, pill_hover) = picker_rows(
+                let (row_action, pill_hover, vis_range) = picker_rows(
                     ui,
                     pal,
                     texts,
@@ -498,6 +498,7 @@ impl App {
                     self.settings.clock_tz_min,
                 );
                 action = row_action;
+                self.queue_list_visible(&items, vis_range);
                 // Picker owns sync while pointer is inside
                 // it; outside, the page behind keeps owning
                 // it (no per-frame clear flicker).

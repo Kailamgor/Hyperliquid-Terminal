@@ -277,3 +277,180 @@ pub fn draw_check(painter: &egui::Painter, center: Pos2, accent: Color32, on_acc
     painter.line_segment([b, c], stroke);
     painter.circle_filled(b, 0.9, on_accent);
 }
+
+/// Keycap chip (2.10.12): THE single drawing point for every
+/// key reminder app-wide -- popup, bottom hints, cheatsheet,
+/// picker, Dock. Same inset fill, hairline, radius 8, 11pt.
+pub fn keycap_width(painter: &egui::Painter, key: &str) -> f32 {
+    let g = painter.layout_no_wrap(
+        key.to_string(), egui::FontId::proportional(11.0), Color32::WHITE);
+    (g.size().x + 14.0).max(20.0)
+}
+pub fn draw_keycap(painter: &egui::Painter, rect: Rect, pal: &Palette, key: &str) {
+    painter.rect(rect, 8.0, pal.inset_bg,
+        Stroke::new(1.0_f32, pal.hairline), egui::StrokeKind::Inside);
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, key,
+        egui::FontId::proportional(11.0), pal.muted);
+}
+/// Allocate + draw a keycap in a Ui row; returns its rect.
+pub fn keycap(ui: &mut egui::Ui, pal: &Palette, key: &str) -> Rect {
+    let w = keycap_width(ui.painter(), key);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), egui::Sense::hover());
+    draw_keycap(ui.painter(), rect, pal, key);
+    rect
+}
+
+/// Flame icon (2.10.12): layered vector flame in the app
+/// style (no emoji glyph -- tofu risk, style mismatch).
+/// Outer orange teardrop + inner yellow core, flicker by
+/// phase 0..1 (tip sway), drawn at any size.
+pub fn draw_flame(painter: &egui::Painter, center: Pos2, size: f32, phase: f32) {
+    let sway = (phase * std::f32::consts::TAU).sin() * size * 0.08;
+    let h = size; let w = size * 0.72;
+    let tip = Pos2::new(center.x + sway, center.y - h * 0.5);
+    let base = center.y + h * 0.42;
+    let mut outer = vec![tip];
+    for i in 1..=8 {
+        let t = i as f32 / 8.0;
+        let y = tip.y + (base - tip.y) * t;
+        let bulge = (t * std::f32::consts::PI).sin() * w * 0.5;
+        outer.push(Pos2::new(center.x + bulge, y));
+    }
+    for i in (1..8).rev() {
+        let t = i as f32 / 8.0;
+        let y = tip.y + (base - tip.y) * t;
+        let bulge = (t * std::f32::consts::PI).sin() * w * 0.5;
+        outer.push(Pos2::new(center.x - bulge, y));
+    }
+    painter.add(egui::Shape::convex_polygon(outer,
+        Color32::from_rgb(245, 124, 32), Stroke::NONE));
+    painter.circle_filled(Pos2::new(center.x, center.y + h * 0.18),
+        size * 0.20, Color32::from_rgb(255, 193, 7));
+}
+
+/// Wall grid icon (2.10.13): self-drawn vector version of
+/// the sidebar Wall (多圖牆) nav icon (the grid glyph),
+/// no font dependency. THE back-button icon app-wide --
+/// user: return key uses the Wall button icon, not an arrow.
+pub fn draw_wall_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let half = 7.0;
+    let rect = Rect::from_center_size(center, Vec2::splat(half * 2.0));
+    let stroke = Stroke::new(1.6_f32, color);
+    painter.rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
+    // Orthogonal crosshatch: thirds, like the grid glyph.
+    for i in 1..3 {
+        let t = -half + (half * 2.0) * i as f32 / 3.0;
+        painter.line_segment(
+            [Pos2::new(center.x + t, rect.top() + 1.0),
+             Pos2::new(center.x + t, rect.bottom() - 1.0)],
+            Stroke::new(1.2_f32, color),
+        );
+        painter.line_segment(
+            [Pos2::new(rect.left() + 1.0, center.y + t),
+             Pos2::new(rect.right() - 1.0, center.y + t)],
+            Stroke::new(1.2_f32, color),
+        );
+    }
+}
+
+/// THE back button (2.10.13): every back/return control in
+/// every window uses this one surface -- the Single "back to
+/// Wall" square button language: cell fill, raised on hover,
+/// 1px border turning accent on hover/selected, radius 8,
+/// Wall grid icon (accent on hover/selected).
+/// No page draws its own back button any more.
+pub fn back_button_surface(
+    painter: &egui::Painter,
+    rect: Rect,
+    pal: &Palette,
+    hovered: bool,
+    selected: bool,
+) {
+    let fill = if selected {
+        pal.active_bg
+    } else if hovered {
+        pal.raised_bg
+    } else {
+        pal.cell_bg
+    };
+    painter.rect_filled(rect, 8.0, fill);
+    painter.rect_stroke(
+        rect,
+        8.0,
+        Stroke::new(
+            if selected { 1.5_f32 } else { 1.0_f32 },
+            if hovered || selected { pal.accent } else { pal.border },
+        ),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// Square icon-only back button (Single back-to-Wall).
+/// Returns the response; caller handles the click.
+pub fn back_button(ui: &mut egui::Ui, pal: &Palette, size: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
+    let hovered = resp.hovered();
+    back_button_surface(ui.painter(), rect, pal, hovered, false);
+    draw_wall_icon(
+        ui.painter(),
+        rect.center(),
+        if hovered { pal.accent } else { pal.text },
+    );
+    resp
+}
+
+/// Wide back button with label (+ optional hint line under
+/// it): Settings Back and the leave/restore popup return
+/// choice. Same surface + Wall grid icon as the square back
+/// button, icon+label centred as one group. `selected`
+/// is the popup keyboard selection state.
+pub fn back_action_button(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    label: &str,
+    hint: &str,
+    width: f32,
+    height: f32,
+    selected: bool,
+) -> bool {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(width.max(0.0), height), egui::Sense::click());
+    let hovered = resp.hovered();
+    let painter = ui.painter_at(rect);
+    back_button_surface(&painter, rect, pal, hovered, selected);
+    let fg = if hovered || selected { pal.accent } else { pal.text };
+    let label_w = painter
+        .layout_no_wrap(
+            label.to_string(),
+            egui::FontId::proportional(14.0),
+            Color32::WHITE,
+        )
+        .size()
+        .x;
+    // icon slot 18 + 6 gap + label, centred as a group
+    let group_w = 18.0 + 6.0 + label_w;
+    let gx = rect.center().x - group_w / 2.0;
+    let label_y = if hint.is_empty() {
+        rect.center().y
+    } else {
+        rect.center().y - 7.0
+    };
+    draw_wall_icon(&painter, Pos2::new(gx + 9.0, label_y), fg);
+    painter.text(
+        Pos2::new(gx + 24.0, label_y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(14.0),
+        fg,
+    );
+    if !hint.is_empty() {
+        painter.text(
+            Pos2::new(rect.center().x, rect.center().y + 9.0),
+            egui::Align2::CENTER_CENTER,
+            hint,
+            egui::FontId::proportional(10.5),
+            pal.muted,
+        );
+    }
+    resp.clicked()
+}

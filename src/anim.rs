@@ -67,21 +67,36 @@ pub fn hold_surface(painter: &egui::Painter, rect: Rect, frac: f32, accent_borde
     );
 }
 
-/// Checking wave (2.9.48): a gentle sine wave travelling across
-/// the button while the update check runs — the button itself
-/// undulates, no dot, no spinner. Two layered waves (soft body
-/// + bright crest) clipped to the button.
-pub fn checking_wave(painter: &egui::Painter, rect: Rect, time: f64, pal: &Palette) {
+/// Checking wave (2.9.48, 2.10.11 calm -> agitated):
+/// progress 0..1 over the random 2-3s minimum. Starts as a
+/// slow shallow swell and builds: amplitude, frequency,
+/// speed and brightness all rise, a second harmonic chop
+/// fades in late, and the border breathing quickens — the
+/// button visibly gets restless before it completes.
+pub fn checking_wave(painter: &egui::Painter, rect: Rect, time: f64, progress: f32, pal: &Palette) {
     let p = painter.with_clip_rect(rect.shrink(1.0));
     let a = pal.accent;
-    let phase = (time * 2.6) as f32;
-    for (amp, alpha, width, lag) in [(4.5_f32, 16.0_f32, 5.0_f32, 0.0_f32), (3.2, 64.0, 1.4, 0.7)] {
-        let steps = 48;
+    let g = progress.clamp(0.0, 1.0);
+    let ease = g * g * (3.0 - 2.0 * g); // smoothstep build-up
+    let speed = 1.6 + 5.2 * ease;
+    let phase = (time * speed as f64) as f32;
+    let waves = [
+        (2.2 + 4.6 * ease, 10.0 + 26.0 * ease, 5.0_f32, 0.0_f32),
+        (1.6 + 3.4 * ease, 40.0 + 90.0 * ease, 1.4, 0.7),
+        // Late chop: only appears in the last half.
+        (2.6 * (ease - 0.45).max(0.0) * 1.8, 70.0 * (ease - 0.45).max(0.0) * 1.8, 1.1, 1.9),
+    ];
+    for (amp, alpha, width, lag) in waves {
+        if amp < 0.05 || alpha < 1.0 { continue; }
+        let steps = 64;
         let mut prev: Option<Pos2> = None;
         for i in 0..=steps {
             let u = i as f32 / steps as f32;
             let env = (u * std::f32::consts::PI).sin(); // calm at both edges
-            let y = rect.center().y + amp * env * (phase - lag + u * 5.2).sin();
+            let freq = 3.4 + 5.4 * ease;
+            let y = rect.center().y
+                + amp * env * (phase - lag + u * freq).sin()
+                + amp * 0.35 * ease * env * (phase * 1.7 - lag + u * freq * 2.3).sin();
             let pos = Pos2::new(rect.left() + 4.0 + u * (rect.width() - 8.0), y);
             if let Some(pr) = prev {
                 p.line_segment([pr, pos], Stroke::new(width, rgba(a, alpha)));
@@ -89,12 +104,12 @@ pub fn checking_wave(painter: &egui::Painter, rect: Rect, time: f64, pal: &Palet
             prev = Some(pos);
         }
     }
-    // Border breathing in the same rhythm.
-    let breathe = 0.5 + 0.5 * phase.sin();
+    // Border breathing quickens and brightens with agitation.
+    let breathe = 0.5 + 0.5 * (phase * (1.0 + ease)).sin();
     painter.rect_stroke(
         rect,
         8.0,
-        Stroke::new(1.0_f32, rgba(a, 70.0 + 90.0 * breathe)),
+        Stroke::new(1.0 + 0.8 * ease, rgba(a, 50.0 + 60.0 * ease + 110.0 * breathe * (0.4 + 0.6 * ease))),
         StrokeKind::Inside,
     );
 }
@@ -130,10 +145,12 @@ fn perimeter_point(rect: Rect, u: f32) -> (Pos2, Vec2) {
     (Pos2::new(rect.left(), rect.bottom() - d), Vec2::new(-1.0, 0.0))
 }
 
-/// Firework bursting from the button frame (2.9.48): sparks are
-/// emitted along the whole perimeter and fly outward along the
-/// frame normal with seeded spread, drag and gravity — not from
-/// the centre. 28 sparks, ~550ms.
+/// Firework bursting from the button frame (2.9.48,
+/// 2.10.11 luxurious): three staggered waves of sparks
+/// from the whole perimeter — gold/accent/green/white/
+/// pink — with glow halos, long trails, star sparkles on
+/// the brightest heads and gravity fall. ~1.1s total
+/// (caller frac), still seeded/deterministic.
 pub fn border_firework(painter: &egui::Painter, rect: Rect, frac: f32, pal: &Palette) {
     let f = frac.clamp(0.0, 1.0);
     let colors = [
@@ -141,56 +158,112 @@ pub fn border_firework(painter: &egui::Painter, rect: Rect, frac: f32, pal: &Pal
         pal.up,
         Color32::from_rgb(245, 197, 66),
         Color32::WHITE,
+        Color32::from_rgb(244, 114, 182),
     ];
-    for i in 0..28u32 {
-        let u = (i as f32 + seed_rand(i * 7 + 1) * 0.8) / 28.0;
-        let (origin, normal) = perimeter_point(rect, u);
-        let tangent = Vec2::new(-normal.y, normal.x);
-        let speed = 26.0 + 30.0 * seed_rand(i * 13 + 5);
-        let drift = (seed_rand(i * 29 + 3) - 0.5) * 22.0;
-        // Closed-form drag: distance eases out; gravity adds fall.
-        let travel = speed * (1.0 - (1.0 - f).powi(2));
-        let pos = origin
-            + normal * travel
-            + tangent * (drift * f)
-            + Vec2::new(0.0, 14.0 * f * f);
-        let alpha = 235.0 * (1.0 - f).powf(1.4);
-        let c = colors[(i % 4) as usize];
-        let tail = origin
-            + normal * (travel * 0.72)
-            + tangent * (drift * f * 0.72)
-            + Vec2::new(0.0, 14.0 * f * f * 0.72);
-        painter.line_segment([tail, pos], Stroke::new(1.1_f32, rgba(c, alpha * 0.55)));
-        painter.circle_filled(pos, 1.7 - 0.8 * f, rgba(c, alpha));
+    // (wave delay, spark count, speed scale)
+    for (wave, delay, count, scale) in
+        [(0u32, 0.0_f32, 36u32, 1.0_f32), (1, 0.18, 28, 0.78), (2, 0.38, 20, 0.58)]
+    {
+        let lf = ((f - delay) / (1.0 - delay)).clamp(0.0, 1.0);
+        if lf <= 0.0 { continue; }
+        for i in 0..count {
+            let seed = wave * 1000 + i;
+            let u = (i as f32 + seed_rand(seed * 7 + 1) * 0.8) / count as f32;
+            let (origin, normal) = perimeter_point(rect, u);
+            let tangent = Vec2::new(-normal.y, normal.x);
+            let speed = (34.0 + 52.0 * seed_rand(seed * 13 + 5)) * scale;
+            let drift = (seed_rand(seed * 29 + 3) - 0.5) * 34.0;
+            let travel = speed * (1.0 - (1.0 - lf).powi(2));
+            let pos = origin
+                + normal * travel
+                + tangent * (drift * lf)
+                + Vec2::new(0.0, 26.0 * lf * lf);
+            let alpha = 245.0 * (1.0 - lf).powf(1.25);
+            let c = colors[((seed + wave) % 5) as usize];
+            let tail = origin
+                + normal * (travel * 0.62)
+                + tangent * (drift * lf * 0.62)
+                + Vec2::new(0.0, 26.0 * lf * lf * 0.62);
+            // Glow halo + trail + bright head.
+            painter.circle_filled(pos, 4.2 - 2.2 * lf, rgba(c, alpha * 0.16));
+            painter.line_segment([tail, pos], Stroke::new(1.3_f32, rgba(c, alpha * 0.55)));
+            painter.circle_filled(pos, 2.0 - 0.9 * lf, rgba(c, alpha));
+            // Star sparkle on every fifth head, late twinkle.
+            if i % 5 == 0 && lf > 0.25 {
+                let r = 3.0 + 3.0 * (lf * 9.0 + seed_rand(seed) * 6.28).sin().abs();
+                let sa = alpha * 0.7;
+                painter.line_segment(
+                    [pos + Vec2::new(-r, 0.0), pos + Vec2::new(r, 0.0)],
+                    Stroke::new(1.0_f32, rgba(c, sa)));
+                painter.line_segment(
+                    [pos + Vec2::new(0.0, -r), pos + Vec2::new(0.0, r)],
+                    Stroke::new(1.0_f32, rgba(c, sa)));
+            }
+        }
     }
 }
 
-/// Border beam (2.10.5, kylig-fx AnimatedBorder::beam pattern
-/// self-written): a bright accent head with a fading tail
-/// travels the frame perimeter. Used on the Dock showing
-/// cell only — one beam at a time, accent as signal.
+/// Point on a rounded-rect frame (2.10.9): arc-length
+/// parametrised, corners follow the frame radius exactly
+/// so the beam head never cuts across or floats off the
+/// rounded border.
+fn rounded_perimeter_point(rect: Rect, radius: f32, u: f32) -> Pos2 {
+    let r = radius.min(rect.width() / 2.0).min(rect.height() / 2.0).max(0.0);
+    let sw = (rect.width() - 2.0 * r).max(0.0);
+    let sh = (rect.height() - 2.0 * r).max(0.0);
+    let arc = std::f32::consts::FRAC_PI_2 * r;
+    let per = 2.0 * (sw + sh) + 4.0 * arc;
+    let mut d = u.rem_euclid(1.0) * per;
+    if d < sw { return Pos2::new(rect.left() + r + d, rect.top()); }
+    d -= sw;
+    if d < arc {
+        let a = -std::f32::consts::FRAC_PI_2 + d / r.max(0.001);
+        return Pos2::new(rect.right() - r + r * a.cos(), rect.top() + r + r * a.sin());
+    }
+    d -= arc;
+    if d < sh { return Pos2::new(rect.right(), rect.top() + r + d); }
+    d -= sh;
+    if d < arc {
+        let a = d / r.max(0.001);
+        return Pos2::new(rect.right() - r + r * a.cos(), rect.bottom() - r + r * a.sin());
+    }
+    d -= arc;
+    if d < sw { return Pos2::new(rect.right() - r - d, rect.bottom()); }
+    d -= sw;
+    if d < arc {
+        let a = std::f32::consts::FRAC_PI_2 + d / r.max(0.001);
+        return Pos2::new(rect.left() + r + r * a.cos(), rect.bottom() - r + r * a.sin());
+    }
+    d -= arc;
+    if d < sh { return Pos2::new(rect.left(), rect.bottom() - r - d); }
+    d -= sh;
+    let a = std::f32::consts::PI + d / r.max(0.001);
+    Pos2::new(rect.left() + r + r * a.cos(), rect.top() + r + r * a.sin())
+}
+
+/// Border beam (2.10.5 pattern self-written): accent head
+/// with fading tail travels the frame perimeter, following
+/// the rounded corners (2.10.9). Dock showing cell only.
 pub fn border_beam(painter: &egui::Painter, rect: Rect, time: f64, pal: &Palette) {
-    let per = 2.0 * (rect.width() + rect.height());
+    let frame = rect.shrink(0.75);
+    let radius = 8.0 - 0.75;
+    let per = 2.0 * (frame.width() + frame.height());
     let head = ((time / 3.2) % 1.0) as f32;
-    let tail_len = 0.22_f32; // fraction of perimeter
-    let steps = 26;
+    let steps = 40;
     let mut prev: Option<Pos2> = None;
     for i in 0..=steps {
-        let u = head - tail_len * (i as f32 / steps as f32);
-        let (pos, _) = perimeter_point(rect.shrink(0.75), u);
+        let u = head - 0.22 * (i as f32 / steps as f32);
+        let pos = rounded_perimeter_point(frame, radius, u);
         if let Some(pr) = prev {
-            // Only join neighbours: skip the wrap jump.
             if (pos - pr).length() < per * 0.05 {
                 let f = 1.0 - i as f32 / steps as f32;
-                painter.line_segment(
-                    [pr, pos],
-                    Stroke::new(1.6_f32, rgba(pal.accent, 30.0 + 200.0 * f * f)),
-                );
+                painter.line_segment([pr, pos],
+                    Stroke::new(1.6_f32, rgba(pal.accent, 30.0 + 200.0 * f * f)));
             }
         }
         prev = Some(pos);
     }
-    let (hp, _) = perimeter_point(rect.shrink(0.75), head);
+    let hp = rounded_perimeter_point(frame, radius, head);
     painter.circle_filled(hp, 2.2, rgba(pal.accent, 235.0));
 }
 

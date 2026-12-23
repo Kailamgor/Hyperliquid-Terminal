@@ -62,6 +62,8 @@ pub(crate) enum Msg {
     },
     /// Self-update (2.9.19): GitHub Releases check result.
     UpdateCheck(Result<Release, String>),
+    /// WebSocket candle push for Single (2.10.12).
+    WsCandle { coin: String, tf: String, candle: Candle },
     UpdateProgress(u64, u64),
     /// (is_exe, version, result path)
     UpdateDownloaded(bool, String, Result<std::path::PathBuf, String>),

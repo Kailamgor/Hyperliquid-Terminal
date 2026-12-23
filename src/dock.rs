@@ -21,7 +21,9 @@ impl App {
         if self.dock_carousel_on
             && self.mini_cycle_at.elapsed() >= Duration::from_secs(10)
         {
-            self.mini_cycle_coin(1, true); // auto carousel wraps
+            // Grid pages turn together (2.10.9): 8-grid
+            // advances 8, 4-grid advances 4, 1-grid 1.
+            self.mini_cycle_coin(self.dock_grid.max(1) as i32, true);
             self.mini_cycle_at = Instant::now();
         }
         let (raw_x, raw_y) = ui.ctx().input(|i| (i.raw_scroll_delta.x, i.raw_scroll_delta.y));
@@ -83,7 +85,15 @@ impl App {
         // the rank inside that market's Top 48.
         let pool_rows: Vec<(usize, String, f64)> = self.dock_pool_rows();
         let cur_idx = pool_rows.iter().position(|r| r.1 == coin).unwrap_or(0);
-        let window = dock_window_indices(cur_idx, pool_rows.len());
+        // Ticker cells follow the grid (2.10.9): 4-grid
+        // shows the page's 4 coins, 8-grid its 8; 1-grid
+        // keeps the five-slot -1/showing/+1..+3 strip.
+        let window: Vec<usize> = if self.dock_grid >= 4 && !pool_rows.is_empty() {
+            (0..self.dock_grid.min(pool_rows.len()))
+                .map(|i| (cur_idx + i) % pool_rows.len()).collect()
+        } else {
+            dock_window_indices(cur_idx, pool_rows.len())
+        };
         // Geometry: main area over a 34px bottom row. Toggle
         // is short (148px, 2.9.31) — hint and clock share the
         // rest of the row instead of one full-width toggle.
@@ -91,7 +101,8 @@ impl App {
         // Mode cell width == first ticker cell width
         // (2.10.2): five cells, 6px gaps, full content
         // width -- one formula for both rows.
-        let cell_w = (full.width() - 6.0 * 4.0) / 5.0;
+        let ticker_cols = if self.dock_grid >= 4 { 4.0 } else { 5.0 };
+        let cell_w = (full.width() - 6.0 * (ticker_cols - 1.0)) / ticker_cols;
         let toggle_rect = Rect::from_min_size(
             egui::Pos2::new(full.left(), full.bottom() - 34.0),
             Vec2::new(cell_w, 34.0),
@@ -124,7 +135,17 @@ impl App {
         // chart_h = content - info - 6 - gap - strip
         // - gap - bottom row.
         let ticker_gap = 2.6;
-        let strip_h = 30.0;
+        // 8-grid adds a second ticker row above the
+        // original strip (2.10.9); chart height shrinks
+        // smoothly (340ms baseline) to make room, bottom
+        // row of cells stays in its original place.
+        let extra_target = if self.dock_grid >= 8 { 36.0 } else { 0.0 };
+        let extra = ui.ctx().animate_value_with_time(
+            ui.id().with("dock_ticker_extra"), extra_target, 0.34);
+        if (extra - extra_target).abs() > 0.1 {
+            ui.ctx().request_repaint();
+        }
+        let strip_h = 30.0 + extra;
         let chart_h = (full.height() - info_h - 6.0 - ticker_gap - strip_h - ticker_gap - 34.0)
             .max(120.0);
         let chart_x = full.left();
@@ -425,7 +446,7 @@ impl App {
                     pill_hover = chart::draw_crosshair_pill(
                         ui, inner, slice, true, pal, &self.tf.clone(),
                         self.settings.clock_tz_min, direct,
-                        self.pill_sync_ts, 11.5);
+                        self.pill_sync_ts, 11.5, false);
                 }
             } else {
                 // Dock grid 4 / 8 (2.10.7): mini charts from
@@ -488,7 +509,7 @@ impl App {
                         if let Some(ts) = chart::draw_crosshair_pill(
                             ui, inner, slice, true, pal, &self.tf.clone(),
                             self.settings.clock_tz_min, direct,
-                            self.pill_sync_ts, 10.5)
+                            self.pill_sync_ts, 10.5, false)
                         {
                             pill_hover = Some(ts);
                         }
@@ -549,12 +570,20 @@ impl App {
             // short pool the cells keep that width instead
             // of stretching.
             let cell_w = cell_w;
-            let cell_h = strip.height();
+            let cell_h = 30.0;
+            let cols = ticker_cols as usize;
             for (slot, &idx) in window.iter().enumerate() {
                 let (rank, row_coin, pct) = &pool_rows[idx];
-                let is_cur = slot == 1 && *row_coin == coin;
+                let is_cur = *row_coin == coin;
+                // Rows stack upward from the original
+                // strip place: last row anchored at strip
+                // bottom, added row sits above it.
+                let row = slot / cols;
+                let rows_total = (window.len() + cols - 1) / cols;
                 let rect = Rect::from_min_size(
-                    egui::Pos2::new(strip.left() + slot as f32 * (cell_w + gap), strip.top()),
+                    egui::Pos2::new(
+                        strip.left() + (slot % cols) as f32 * (cell_w + gap),
+                        strip.bottom() - (rows_total - row) as f32 * (cell_h + gap) + gap),
                     Vec2::new(cell_w, cell_h),
                 );
                 let resp = ui.interact(rect, ui.id().with(("dock_row", slot)), egui::Sense::click());
@@ -653,17 +682,27 @@ impl App {
             egui::Pos2::new(rect.right() - clock_w, rect.bottom()),
         );
         if hint_rect.width() > 120.0 {
-            let hint = if self.settings.lang == Lang::Zh {
-                "長按空格 \u{2192} Dashboard"
+            // Keycap chip + destination (2.10.12 unified).
+            let (pre, key) = if self.settings.lang == Lang::Zh {
+                ("長按", "空格")
             } else {
-                "Hold Space \u{2192} Dashboard"
+                ("Hold", "Space")
             };
-            // Pure text, no circle icon (2.9.44).
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                hint,
-                egui::FontId::proportional(11.5), pal.muted);
+            let tail = "\u{2192} Dashboard";
+            let font = egui::FontId::proportional(11.5);
+            let w_pre = painter.layout_no_wrap(pre.into(), font.clone(), pal.muted).size().x;
+            let w_key = theme::keycap_width(&painter, key);
+            let w_tail = painter.layout_no_wrap(tail.into(), font.clone(), pal.muted).size().x;
+            let total = w_pre + 6.0 + w_key + 6.0 + w_tail;
+            let mut x = rect.center().x - total / 2.0;
+            painter.text(egui::Pos2::new(x, rect.center().y),
+                egui::Align2::LEFT_CENTER, pre, font.clone(), pal.muted);
+            x += w_pre + 6.0;
+            theme::draw_keycap(&painter, Rect::from_min_size(
+                egui::Pos2::new(x, rect.center().y - 9.0), Vec2::new(w_key, 18.0)), pal, key);
+            x += w_key + 6.0;
+            painter.text(egui::Pos2::new(x, rect.center().y),
+                egui::Align2::LEFT_CENTER, tail, font, pal.muted);
         }
         if self.settings.show_clock {
             painter.text(

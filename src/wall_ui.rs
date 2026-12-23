@@ -134,6 +134,7 @@ impl App {
                     pal,
                     texts,
                     self.pill_sync_ts,
+                    self.ticker_signals.get(&m.coin).copied().unwrap_or((0, 0.0)),
                 );
                 if cell_hover_ts.is_some() {
                     pill_hover = cell_hover_ts;

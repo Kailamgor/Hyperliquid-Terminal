@@ -937,6 +937,15 @@ fn draw_column(
                     changed = true;
                 }
             });
+            row(ui,
+                if s.lang == Lang::Zh { "跑馬燈懸停卡" } else { "Ticker hover card" },
+                if s.lang == Lang::Zh { "鼠標擺上跑馬燈顯示迷你蠟燭、異動同排名" }
+                else { "Hover ticker: mini candle, anomaly, rank" },
+                |ui, w| {
+                if switch(ui, &pal, "ticker_hover_card", &mut s.ticker_hover_card, w) {
+                    changed = true;
+                }
+            });
             row(ui, texts.shortcut_hints, texts.desc_shortcut_hints, |ui, w| {
                 if switch(ui, &pal, "show_shortcut_hints", &mut s.show_shortcut_hints, w) {
                     changed = true;
@@ -1166,7 +1175,10 @@ fn draw_column(
         // Back / Restore: click opens the confirm popup
         // (2.10.3, hold cancelled for both). Confirm stays
         // hold-to-save.
-        if click_action_button(ui, &pal, back.0, back.1, true, btn_w) {
+        // Back uses the unified Wall back-button language
+        // (2.10.13): same surface/Wall grid icon as Single back-to-Wall,
+        // not the dark hold surface Restore/Confirm keep.
+        if theme::back_action_button(ui, &pal, back.0, back.1, btn_w, 38.0, false) {
             action = SettingsAction::Back;
         }
         if click_action_button(ui, &pal, restore.0, restore.1, dirty, btn_w) {

@@ -21,6 +21,7 @@ mod sidebar;
 mod single_ui;
 mod util;
 mod wall_ui;
+mod ws;
 mod window;
 mod chart;
 mod i18n;
@@ -104,6 +105,10 @@ pub(crate) struct App {
     /// Single Chart long window per coin (300), fetched ONLY in candle
     /// mode — line mode reuses the wall batch and never fetches this.
     pub(crate) focus_candles: HashMap<String, Vec<Candle>>,
+    /// WS candle push (2.10.12): generation + subscribed
+    /// (coin, tf); bump gen to stop the old thread.
+    pub(crate) ws_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) ws_sub: Option<(String, String)>,
     pub(crate) focus_fetched_at: HashMap<String, Instant>,
     pub(crate) focus_attempt_at: HashMap<String, Instant>,
     pub(crate) daily_hl: HashMap<String, (f64, f64)>,
@@ -187,6 +192,11 @@ pub(crate) struct App {
     /// Single) sets this candle timestamp; every other
     /// chart draws its same-time dashed line + pill.
     pub(crate) pill_sync_ts: Option<i64>,
+    /// Settings scroll smoothness (2.10.11): repaint at
+    /// display rate until this instant after wheel input,
+    /// so egui smooth-scroll deltas are not lumped into
+    /// the 33ms ticker / 250ms idle repaint cadence.
+    pub(crate) settings_scroll_until: Option<Instant>,
     /// Last theme/accent pushed into egui visuals, so preview
     /// and revert both re-apply without explicit call sites.
     pub(crate) applied_visuals: Option<(bool, i64)>,
@@ -198,6 +208,11 @@ pub(crate) struct App {
     pub(crate) ticker: Vec<TickerItem>,
     pub(crate) ticker_offset: f32,
     pub(crate) ticker_hovered: bool,
+    /// Ticker signals (2.10.12): snapshots (ts_ms, coin ->
+    /// (volume rank, price)) for ~1m rank-move / price-move.
+    pub(crate) ticker_hist: std::collections::VecDeque<(i64, HashMap<String, (usize, f64)>)>,
+    /// coin -> (rank delta vs ~1m ago, 1m price move %)
+    pub(crate) ticker_signals: HashMap<String, (i32, f32)>,
     /// Background SQLite writer: candle upserts (incl. 5000-row
     /// history) never block the UI thread.
     pub(crate) db_writer: Sender<(String, String, Vec<Candle>)>,
@@ -261,6 +276,9 @@ pub(crate) struct App {
     pub(crate) wall_cursor: usize,
     pub(crate) wall_cols: usize,
     pub(crate) list_sel: usize,
+    /// Coins on screen in List/picker this frame (2.10.12):
+    /// pump priority band 1, so scrolled-to rows load first.
+    pub(crate) list_visible_coins: Vec<String>,
     /// Last frame's zone rects (Sidebar/Market/TF/PointsGrid/Main)
     /// for the breathing focus frame.
     pub(crate) zone_rects: [Option<Rect>; 5],

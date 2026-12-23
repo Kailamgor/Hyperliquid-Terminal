@@ -130,6 +130,28 @@ pub fn draw_volume(ui: &Ui, rect: Rect, candles: &[Candle], pal: &Palette, mode:
 }
 
 /// Small wall-cell line chart with volume bars at the bottom (2 meshes).
+/// Mini candles for ticker hover card (2.10.12).
+pub fn draw_mini_candles(ui: &Ui, rect: Rect, candles: &[Candle], pal: &Palette) {
+    if candles.len() < 2 { return; }
+    let hi = candles.iter().map(|c| c.high).fold(f64::MIN, f64::max);
+    let lo = candles.iter().map(|c| c.low).fold(f64::MAX, f64::min);
+    if !(hi > lo) { return; }
+    let p = ui.painter_at(rect);
+    let step = rect.width() / candles.len() as f32;
+    let y = |v: f64| rect.bottom() - ((v - lo) / (hi - lo)) as f32 * rect.height();
+    for (i, c) in candles.iter().enumerate() {
+        let cx = rect.left() + step * (i as f32 + 0.5);
+        let col = if c.close >= c.open { pal.up } else { pal.down };
+        p.line_segment([Pos2::new(cx, y(c.high)), Pos2::new(cx, y(c.low))],
+            Stroke::new(1.0_f32, col));
+        let (yt, yb) = (y(c.open.max(c.close)), y(c.open.min(c.close)));
+        let body = Rect::from_min_max(
+            Pos2::new(cx - step * 0.32, yt),
+            Pos2::new(cx + step * 0.32, yb.max(yt + 1.0)));
+        p.rect_filled(body, 0.0, col);
+    }
+}
+
 pub fn draw_mini(ui: &mut Ui, rect: Rect, candles: &[Candle], show_volume: bool, pal: &Palette, mode: hyperliquid_terminal::settings::VolumeColor) {
     if candles.len() < 2 {
         return;
@@ -176,6 +198,7 @@ pub fn draw_crosshair_pill(
     direct_pos: Option<Pos2>,
     sync_ts: Option<i64>,
     font_pt: f32,
+    time_only: bool,
 ) -> Option<i64> {
     if candles.len() < 2 || rect.width() < 24.0 || rect.height() < 18.0 {
         return None;
@@ -216,12 +239,7 @@ pub fn draw_crosshair_pill(
         pal.muted.r(), pal.muted.g(), pal.muted.b(), 190);
     crate::anim::dashed_line(&painter,
         Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom()), line_col);
-    let hy = direct_pos
-        .filter(|_| direct_idx.is_some())
-        .map(|pos| pos.y)
-        .unwrap_or(y);
-    crate::anim::dashed_line(&painter,
-        Pos2::new(rect.left(), hy), Pos2::new(rect.right(), hy), line_col);
+    // Vertical only (2.10.9): no horizontal dashed line.
     painter.circle_filled(Pos2::new(x, y), 3.0, pal.accent);
     painter.circle_stroke(Pos2::new(x, y), 3.0, Stroke::new(1.0_f32, pal.bg));
     // Time + close pill at the chart bottom, clamped inside
@@ -231,9 +249,16 @@ pub fn draw_crosshair_pill(
     let fmt = if tf == "1d" { "%m-%d" }
         else if span_ms >= 2 * 24 * 3600 * 1000 { "%m-%d %H:%M" }
         else { "%H:%M" };
-    let label = format!("{}  {}",
-        crate::fmt_ts_tz(c.ts, tz_min, fmt),
-        hyperliquid_terminal::model::fmt_price(c.close));
+    // List sparkline pill shows time only (2.10.9):
+    // narrow row, price already in its own column —
+    // a short pill occludes far less of the line.
+    let label = if time_only {
+        crate::fmt_ts_tz(c.ts, tz_min, fmt)
+    } else {
+        format!("{}  {}",
+            crate::fmt_ts_tz(c.ts, tz_min, fmt),
+            hyperliquid_terminal::model::fmt_price(c.close))
+    };
     let mut pt = font_pt;
     let mut tw = ui.fonts(|f| f.layout_no_wrap(
         label.clone(), egui::FontId::proportional(pt), pal.text).size().x) + 14.0;
@@ -384,10 +409,6 @@ pub fn draw_focus(
                 pal.muted.r(), pal.muted.g(), pal.muted.b(), 190);
             crate::anim::dashed_line(&painter,
                 Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom()), line_col);
-            if price_rect.contains(pos) {
-                crate::anim::dashed_line(&painter,
-                    Pos2::new(rect.left(), pos.y), Pos2::new(rect.right(), pos.y), line_col);
-            }
             // OHLCV tooltip following the cursor, clamped in-bounds
             let c = &slice[idx];
             let when = chrono::DateTime::from_timestamp_millis(c.ts)
@@ -465,8 +486,6 @@ pub fn draw_focus(
                     pal.muted.r(), pal.muted.g(), pal.muted.b(), 190);
                 crate::anim::dashed_line(&painter,
                     Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom()), line_col);
-                crate::anim::dashed_line(&painter,
-                    Pos2::new(rect.left(), y), Pos2::new(rect.right(), y), line_col);
                 painter.circle_filled(Pos2::new(x, y), 3.0, pal.accent);
                 painter.circle_stroke(Pos2::new(x, y), 3.0,
                     Stroke::new(1.0_f32, pal.bg));
