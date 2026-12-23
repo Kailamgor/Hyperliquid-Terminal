@@ -99,7 +99,7 @@ impl App {
             Vec2::new(avail.x, avail.y.max(120.0)),
         );
         let mut view = self.chart_view;
-        self.hovered = chart::draw_focus(
+        let (hovered, pill_hover) = chart::draw_focus(
             ui,
             chart_rect,
             cs,
@@ -107,7 +107,26 @@ impl App {
             pal,
             self.settings.volume_color,
             &mut view,
+            self.pill_sync_ts,
+            &self.tf.clone(),
+            self.settings.clock_tz_min,
         );
+        self.hovered = hovered;
+        // Pill sync (2.10.8): direct hover sets the sync
+        // time for every other chart; a sync time carried
+        // in from Wall/Dock/List stays while the pointer is
+        // on this page, clears when it leaves the page.
+        let next_sync = if pill_hover.is_some() {
+            pill_hover
+        } else if pointer_over {
+            self.pill_sync_ts
+        } else {
+            None
+        };
+        if next_sync != self.pill_sync_ts {
+            self.pill_sync_ts = next_sync;
+            ui.ctx().request_repaint();
+        }
         // draw_focus may reset on double-click (back to 100 shown).
         view.visible = clamp_points(view.visible);
         self.chart_view = view;

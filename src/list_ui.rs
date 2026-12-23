@@ -161,7 +161,7 @@ impl App {
         let reorder = self.list_watch_tab
             && !searching
             && self.settings.sort_mode == SortMode::Custom;
-        let action = picker_rows(
+        let (action, pill_hover) = picker_rows(
             ui,
             pal,
             texts,
@@ -176,7 +176,22 @@ impl App {
             &self.tf.clone(),
             reorder,
             self.settings.volume_color,
+            self.pill_sync_ts,
+            self.settings.clock_tz_min,
         );
+        // Pill sync (2.10.8); picker overlay owns it while
+        // open, same as the Wall guard.
+        let next_sync = if pill_hover.is_some() {
+            pill_hover
+        } else if self.picker_open.is_none() {
+            None
+        } else {
+            self.pill_sync_ts
+        };
+        if next_sync != self.pill_sync_ts {
+            self.pill_sync_ts = next_sync;
+            ui.ctx().request_repaint();
+        }
         self.list_scroll_to_sel = false;
         let pick_scope = if self.list_watch_tab {
             Scope::Hl // watchlist/search picks: HL contains both dexes

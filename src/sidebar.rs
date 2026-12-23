@@ -105,8 +105,8 @@ pub(crate) fn nav_item(
         // solid accent slab, bar never pierces the corner).
         painter.rect(rect, 8.0, pal.active_bg,
             egui::Stroke::new(1.0_f32, pal.hairline), egui::StrokeKind::Inside);
-        let bar = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.top() + 9.0), Vec2::new(3.0, height - 18.0));
-        painter.rect_filled(bar, 1.5, pal.accent);
+        // Accent bar is the sliding shared indicator
+        // drawn in frame.rs (2.10.5), not per-row.
     } else if resp.hovered() {
         painter.rect_filled(rect, 8.0, pal.hover_bg);
     }

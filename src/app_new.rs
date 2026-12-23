@@ -75,6 +75,17 @@ impl App {
             .get_setting("dock_scope")
             .map(|v| Scope::from_key(&v))
             .unwrap_or(Scope::Hl);
+        let dock_grid = match env_override("DOCK_GRID").as_deref() {
+            Some("4") => 4,
+            Some("8") => 8,
+            Some(_) => 1,
+            None => match db.get_setting("dock_grid").as_deref() {
+                Some("4") => 4,
+                Some("8") => 8,
+                _ => 1,
+            },
+        };
+        let dock_carousel_on = db.get_setting("dock_carousel").as_deref() != Some("0");
         // Instant display from DB, then background refresh.
         let markets = db.load_last_markets(scope);
         let coins: Vec<String> = markets.iter().map(|m| m.coin.clone()).collect();
@@ -180,6 +191,12 @@ impl App {
             settings_return_sel_right: false,
             settings_return_target: View::Wall,
             settings_popup_restore: false,
+            fx_nav_y: None,
+            fx_price_coin: String::new(),
+            fx_price_val: 0.0,
+            fx_price_flash_at: None,
+            fx_price_flash_up: true,
+            pill_sync_ts: None,
             applied_visuals: None,
             applied_font_scale: 1.0,
             candle_in_flight_set: HashSet::new(),
@@ -264,6 +281,8 @@ impl App {
             mini_cycle_at: Instant::now(),
             mini_wheel_accum: 0.0,
             dock_scope,
+            dock_grid,
+            dock_carousel_on,
             win_anim: None,
             firework: None,
             check_started: None,

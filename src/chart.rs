@@ -153,6 +153,108 @@ pub fn draw_mini(ui: &mut Ui, rect: Rect, candles: &[Candle], show_volume: bool,
     }
 }
 
+
+/// Synchronised crosshair + time/price pill (2.10.8).
+/// One drawing point for every mini chart (Wall cells, Dock
+/// 1/4/8, List / picker sparklines): hovering one chart
+/// returns that candle's timestamp; the caller stores it as
+/// the app-wide sync time and every other chart draws the
+/// same-time vertical dashed line, close dot and pill with
+/// its own close. Direct hover also draws the horizontal
+/// dashed line at the mouse; synced charts draw it at the
+/// close. Returns Some(ts) only for the directly hovered
+/// chart, so the caller can update / clear the sync time.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_crosshair_pill(
+    ui: &Ui,
+    rect: Rect,
+    candles: &[Candle],
+    show_volume: bool,
+    pal: &Palette,
+    tf: &str,
+    tz_min: Option<i32>,
+    direct_pos: Option<Pos2>,
+    sync_ts: Option<i64>,
+    font_pt: f32,
+) -> Option<i64> {
+    if candles.len() < 2 || rect.width() < 24.0 || rect.height() < 18.0 {
+        return None;
+    }
+    let n = candles.len();
+    let direct_idx = direct_pos
+        .filter(|pos| rect.contains(*pos))
+        .map(|pos| {
+            let u = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            (u * (n - 1) as f32).round() as usize
+        });
+    let sync_idx = sync_ts.and_then(|ts| {
+        // Nearest candle to the sync time; only show it when
+        // that candle really is the synced bar (within half a
+        // bar step), never clamp an out-of-window time onto
+        // the edge candle and label it with a different time.
+        let pos = candles.partition_point(|c| c.ts < ts);
+        let cand = [pos.checked_sub(1), (pos < n).then_some(pos)]
+            .into_iter()
+            .flatten()
+            .min_by_key(|&i| (candles[i].ts - ts).abs())?;
+        let step = (candles[n - 1].ts - candles[0].ts).abs() / (n - 1) as i64;
+        ((candles[cand].ts - ts).abs() * 2 <= step.max(1)).then_some(cand)
+    });
+    let idx = direct_idx.or(sync_idx)?;
+    let c = &candles[idx];
+    let x = rect.left() + rect.width() * idx as f32 / (n - 1) as f32;
+    let vol_h = if show_volume { rect.height() * 0.20 } else { 0.0 };
+    let line_bottom = rect.bottom() - vol_h;
+    let (lo, hi) = price_range(candles);
+    let y = if hi > lo {
+        line_bottom - ((c.close - lo) / (hi - lo)) as f32 * (line_bottom - rect.top())
+    } else {
+        rect.center().y
+    };
+    let painter = ui.painter_at(rect);
+    let line_col = Color32::from_rgba_unmultiplied(
+        pal.muted.r(), pal.muted.g(), pal.muted.b(), 190);
+    crate::anim::dashed_line(&painter,
+        Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom()), line_col);
+    let hy = direct_pos
+        .filter(|_| direct_idx.is_some())
+        .map(|pos| pos.y)
+        .unwrap_or(y);
+    crate::anim::dashed_line(&painter,
+        Pos2::new(rect.left(), hy), Pos2::new(rect.right(), hy), line_col);
+    painter.circle_filled(Pos2::new(x, y), 3.0, pal.accent);
+    painter.circle_stroke(Pos2::new(x, y), 3.0, Stroke::new(1.0_f32, pal.bg));
+    // Time + close pill at the chart bottom, clamped inside
+    // the chart; font shrinks so narrow sparklines still fit
+    // the whole label without truncation.
+    let span_ms = candles[n - 1].ts - candles[0].ts;
+    let fmt = if tf == "1d" { "%m-%d" }
+        else if span_ms >= 2 * 24 * 3600 * 1000 { "%m-%d %H:%M" }
+        else { "%H:%M" };
+    let label = format!("{}  {}",
+        crate::fmt_ts_tz(c.ts, tz_min, fmt),
+        hyperliquid_terminal::model::fmt_price(c.close));
+    let mut pt = font_pt;
+    let mut tw = ui.fonts(|f| f.layout_no_wrap(
+        label.clone(), egui::FontId::proportional(pt), pal.text).size().x) + 14.0;
+    while tw > rect.width() - 4.0 && pt > 8.0 {
+        pt *= 0.9;
+        tw = ui.fonts(|f| f.layout_no_wrap(
+            label.clone(), egui::FontId::proportional(pt), pal.text).size().x) + 14.0;
+    }
+    let th = (pt + 7.0).min(rect.height() - 4.0).max(14.0);
+    let px = (x - tw / 2.0).clamp(
+        rect.left() + 2.0,
+        (rect.right() - tw - 2.0).max(rect.left() + 2.0));
+    let py = (rect.bottom() - th - 2.0).max(rect.top() + 2.0);
+    let pill = Rect::from_min_size(Pos2::new(px, py), egui::vec2(tw, th));
+    painter.rect(pill, 6.0, pal.raised_bg,
+        Stroke::new(1.0_f32, pal.accent), egui::StrokeKind::Inside);
+    painter.text(pill.center(), egui::Align2::CENTER_CENTER,
+        label, egui::FontId::proportional(pt), pal.text);
+    direct_idx.map(|_| c.ts)
+}
+
 /// Focus chart: pure candles (2.6, line mode removed — mini
 /// exchange K-line), volume pane, crosshair snapped to the nearest
 /// candle with an in-bounds OHLCV tooltip, clamped drag pan,
@@ -167,9 +269,12 @@ pub fn draw_focus(
     pal: &Palette,
     mode: hyperliquid_terminal::settings::VolumeColor,
     view: &mut ViewState,
-) -> Option<usize> {
+    sync_ts: Option<i64>,
+    tf: &str,
+    tz_min: Option<i32>,
+) -> (Option<usize>, Option<i64>) {
     if candles.len() < 2 {
-        return None;
+        return (None, None);
     }
     let resp = ui.allocate_rect(rect, Sense::click_and_drag());
     let total = candles.len();
@@ -193,7 +298,7 @@ pub fn draw_focus(
     let start = end.saturating_sub(visible);
     let slice = &candles[start..end];
     if slice.len() < 2 {
-        return None;
+        return (None, None);
     }
 
     let vol_h = if show_volume { rect.height() * 0.18 } else { 0.0 };
@@ -275,15 +380,13 @@ pub fn draw_focus(
                 );
                 painter.rect_stroke(hl, 8.0, Stroke::new(1.0_f32, pal.text), egui::StrokeKind::Outside);
             }
-            painter.line_segment(
-                [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-                Stroke::new(0.7_f32, pal.muted),
-            );
+            let line_col = Color32::from_rgba_unmultiplied(
+                pal.muted.r(), pal.muted.g(), pal.muted.b(), 190);
+            crate::anim::dashed_line(&painter,
+                Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom()), line_col);
             if price_rect.contains(pos) {
-                painter.line_segment(
-                    [Pos2::new(rect.left(), pos.y), Pos2::new(rect.right(), pos.y)],
-                    Stroke::new(0.7_f32, pal.muted),
-                );
+                crate::anim::dashed_line(&painter,
+                    Pos2::new(rect.left(), pos.y), Pos2::new(rect.right(), pos.y), line_col);
             }
             // OHLCV tooltip following the cursor, clamped in-bounds
             let c = &slice[idx];
@@ -317,5 +420,59 @@ pub fn draw_focus(
             }
         }
     }
-    hovered
+    // Time/price pill (2.10.8), synchronised with Wall /
+    // Dock / List: direct hover sets the sync time; with
+    // no direct hover, a sync time carried in from another
+    // chart draws the same-time dashed line + pill here.
+    let draw_pill = |x: f32, c: &Candle| {
+        let span_ms = slice[slice.len() - 1].ts - slice[0].ts;
+        let fmt = if tf == "1d" { "%m-%d" }
+            else if span_ms >= 2 * 24 * 3600 * 1000 { "%m-%d %H:%M" }
+            else { "%H:%M" };
+        let label = format!("{}  {}",
+            crate::fmt_ts_tz(c.ts, tz_min, fmt),
+            hyperliquid_terminal::model::fmt_price(c.close));
+        let font = egui::FontId::proportional(11.5);
+        let tw = ui.fonts(|f| f.layout_no_wrap(
+            label.clone(), font.clone(), pal.text).size().x) + 14.0;
+        let th = 19.0;
+        let px = (x - tw / 2.0).clamp(
+            rect.left() + 2.0,
+            (rect.right() - tw - 2.0).max(rect.left() + 2.0));
+        let pill = Rect::from_min_size(
+            Pos2::new(px, rect.bottom() - th - 2.0), egui::vec2(tw, th));
+        painter.rect(pill, 6.0, pal.raised_bg,
+            Stroke::new(1.0_f32, pal.accent), egui::StrokeKind::Inside);
+        painter.text(pill.center(), egui::Align2::CENTER_CENTER,
+            label, font, pal.text);
+    };
+    let mut direct_ts: Option<i64> = None;
+    if let Some(idx) = hovered {
+        let local = idx - start;
+        direct_ts = Some(slice[local].ts);
+        draw_pill(x_at(local), &slice[local]);
+    } else if let Some(ts) = sync_ts {
+        let pos = slice.partition_point(|c| c.ts < ts);
+        let cand = [pos.checked_sub(1), (pos < n).then_some(pos)]
+            .into_iter().flatten()
+            .min_by_key(|&i| (slice[i].ts - ts).abs());
+        if let Some(local) = cand {
+            let step = (slice[n - 1].ts - slice[0].ts).abs() / (n - 1) as i64;
+            if (slice[local].ts - ts).abs() * 2 <= step.max(1) {
+                let x = x_at(local);
+                let y = y_at(slice[local].close);
+                let line_col = Color32::from_rgba_unmultiplied(
+                    pal.muted.r(), pal.muted.g(), pal.muted.b(), 190);
+                crate::anim::dashed_line(&painter,
+                    Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom()), line_col);
+                crate::anim::dashed_line(&painter,
+                    Pos2::new(rect.left(), y), Pos2::new(rect.right(), y), line_col);
+                painter.circle_filled(Pos2::new(x, y), 3.0, pal.accent);
+                painter.circle_stroke(Pos2::new(x, y), 3.0,
+                    Stroke::new(1.0_f32, pal.bg));
+                draw_pill(x, &slice[local]);
+            }
+        }
+    }
+    (hovered, direct_ts)
 }

@@ -78,8 +78,16 @@ impl App {
     /// Left/Right + Enter handled in frame.rs.
     pub(crate) fn ui_settings_return_popup(&mut self, ctx: &egui::Context, pal: &theme::Palette) {
         if !self.settings_return_popup {
+            ctx.data_mut(|d| d.remove::<f64>(egui::Id::new("fx_popup")));
             return;
         }
+        // Entrance pop (2.10.5): rises 8px + fades in.
+        let now = ctx.input(|i| i.time);
+        let started: f64 = ctx.data_mut(|d| {
+            *d.get_temp_mut_or_insert_with(egui::Id::new("fx_popup"), || now)
+        });
+        let fx = anim::entrance((now - started) as f32);
+        if fx < 1.0 { ctx.request_repaint(); }
         let zh = self.settings.lang == Lang::Zh;
         let restore = self.settings_popup_restore;
         let mut choice: Option<bool> = None; // false=confirm true=留低
@@ -88,8 +96,9 @@ impl App {
         } else if zh { "離開設定" } else { "Leave Settings" })
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, (1.0 - fx) * 8.0))
             .show(ctx, |ui| {
+                ui.set_opacity(0.35 + 0.65 * fx);
                 ui.label(if restore {
                     if zh { "未確認改動會棄掉，還原做已保存版本。" }
                     else { "Unconfirmed changes will be discarded." }

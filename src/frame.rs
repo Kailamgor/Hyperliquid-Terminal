@@ -1220,6 +1220,7 @@ impl eframe::App for App {
                 let modes: Vec<(usize, SidebarItem)> = order.iter().copied().enumerate()
                     .filter(|(_, i)| *i != SidebarItem::Mini).collect();
                 let mut drag_move: Option<(usize, usize)> = None;
+                let mut fx_active_rect: Option<Rect> = None;
                 let mut drag_end = false;
                 for (pos, (idx, item)) in modes.iter().enumerate() {
                     let (idx, item) = (*idx, item);
@@ -1234,6 +1235,7 @@ impl eframe::App for App {
                     };
                     let (c, r, dragged, stopped, pointer) =
                         nav_item(ui, icon, label, sub.as_deref(), active, &pal, false);
+                    if active { fx_active_rect = Some(r); }
                     self.sidebar_item_rects.push(r);
                     if dragged {
                         self.sidebar_drag = Some(idx);
@@ -1341,8 +1343,25 @@ impl eframe::App for App {
                     self.view == View::Settings, &pal, false,
                 );
                 self.sidebar_item_rects.push(r);
+                if self.view == View::Settings { fx_active_rect = Some(r); }
                 if c {
                     self.switch_view(View::Settings);
+                }
+                // Shared-element sidebar indicator (2.10.5):
+                // one accent bar slides between nav rows
+                // (kylig-fx SharedElement pattern, self-
+                // written in anim.rs) instead of jumping.
+                if let Some(ar) = fx_active_rect {
+                    let dt = ctx.input(|i| i.stable_dt).min(0.05);
+                    let target = ar.center().y;
+                    let cur = self.fx_nav_y.unwrap_or(target);
+                    let y = anim::slide_toward(cur, target, dt);
+                    if (y - target).abs() > 0.01 { ctx.request_repaint(); }
+                    self.fx_nav_y = Some(y);
+                    let bar = Rect::from_min_size(
+                        Pos2::new(ar.left() + 4.0, y - 12.0),
+                        Vec2::new(3.0, 24.0));
+                    ui.painter_at(bar.expand(2.0)).rect_filled(bar, 1.5, pal.accent);
                 }
                 let bottom_h = 210.0; // +version/update button (2.9.19)
                 ui.add_space((ui.available_height() - bottom_h).max(8.0));
@@ -1643,9 +1662,9 @@ impl eframe::App for App {
                     } else {
                         match self.view {
                             View::Wall => if zh {
-                                "方向揀格 · Enter · T TF · G 格數 · +/− 折點 · Tab 切頁"
+                                "方向揀格 · Enter · T TF · +/− 折點 · Tab 切頁"
                             } else {
-                                "Arrows · Enter · T TF · G grid · +/- points · Tab page"
+                                "Arrows · Enter · T TF · +/- points · Tab page"
                             },
                             View::Focus => if zh {
                                 "←→ 換幣 · 滾輪縮放 · T TF · Tab 切頁"
@@ -1741,7 +1760,7 @@ impl eframe::App for App {
                     if let Some(t) = self.saved_at {
                         if t.elapsed() < Duration::from_secs(3) {
                             ui.label(
-                                RichText::new(format!("✓ {}", texts.saved))
+                                RichText::new(texts.saved.to_string())
                                     .color(pal.up)
                                     .size(11.0),
                             );

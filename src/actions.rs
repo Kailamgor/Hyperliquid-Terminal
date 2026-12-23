@@ -293,17 +293,17 @@ impl App {
     }
 
     pub(crate) fn effective_grid(&self) -> GridMode {
-        effective_grid(self.settings.grid_mode, self.grid_capacity_mode)
+        // Wall fixed at 24 (2.10.7, Yip): no grid choice,
+        // no capacity downgrade.
+        GridMode::Wall24
     }
 
     /// G / grid button: cycle 24 -> 1 -> 2x2 -> 2x4 -> 24
     /// from the EFFECTIVE mode (manual choice then sticks while
     /// it fits; shrinking below it auto-downgrades).
     pub(crate) fn cycle_grid_mode(&mut self) {
-        self.settings.grid_mode = self.effective_grid().stepped(1);
-        self.settings.save(&self.db);
+        // Wall fixed at 24 (2.10.7): G no longer cycles.
         self.grid_page = 0;
-        self.page_started = Instant::now();
     }
 
     /// Wall 1/2/3 (2.9.7): switch the Wall market directly,
@@ -786,21 +786,7 @@ impl App {
                     self.set_tf(tf);
                 }
             }
-            'g' => {
-                if self.view == View::Wall {
-                    if shift {
-                        self.settings.grid_mode = self.effective_grid().stepped(-1);
-                        self.settings.save(&self.db);
-                        self.grid_page = 0;
-                        self.page_started = Instant::now();
-                    } else {
-                        self.cycle_grid_mode();
-                    }
-                    // Keep the cursor visible after a grid change.
-                    let cells = self.effective_grid().cells().max(1);
-                    self.grid_page = self.wall_cursor / cells;
-                }
-            }
+            'g' => {} // Wall fixed 24 (2.10.7): G does nothing.
             _ => {}
         }
     }
@@ -874,8 +860,19 @@ impl App {
                 }
                 self.settings_draft = None;
             }
+            // Wall -> Single (2.10.6): the candle count takes
+            // the Wall points value, so clicking a Wall cell
+            // (or Enter / right-click Open) lands on Single
+            // showing exactly the same window the cell drew.
+            // Entering Single from List/Settings keeps the
+            // user's own candle count (2.9.3).
+            let from_wall = self.view == View::Wall;
             self.view = target;
             if target == View::Focus {
+                if from_wall {
+                    self.chart_view.visible = clamp_points(self.settings.points);
+                    self.chart_view.offset = 0;
+                }
                 self.last_switch = Instant::now();
             }
             if target == View::List {

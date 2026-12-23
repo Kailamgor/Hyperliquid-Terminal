@@ -18,7 +18,9 @@ impl App {
         // + full-width 16:9 chart + five ticker cells flat
         // in one horizontal single-line strip + bottom row.
         // Every size below is final points, chart first.
-        if self.mini_cycle_at.elapsed() >= Duration::from_secs(10) {
+        if self.dock_carousel_on
+            && self.mini_cycle_at.elapsed() >= Duration::from_secs(10)
+        {
             self.mini_cycle_coin(1, true); // auto carousel wraps
             self.mini_cycle_at = Instant::now();
         }
@@ -30,7 +32,9 @@ impl App {
         // (handled below), not the coin carousel.
         // HLTERMINAL_DOCK_HOVER=1 forces them visible for
         // preview screenshots.
-        let ctrl_w = 76.0 + 5.0 + 56.0 + 5.0 + 58.0;
+        // Five top-right buttons (2.10.7): Market/TF/Points
+        // + Grid 1/4/8 + carousel start/stop.
+        let ctrl_w = 70.0 + 5.0 + 52.0 + 5.0 + 52.0 + 5.0 + 46.0 + 5.0 + 58.0;
         let hover_zone = {
             let full = ui.max_rect();
             Rect::from_min_size(
@@ -183,17 +187,25 @@ impl App {
             };
             // Centred on the one-line info bar (2.9.41).
             let y = right.top() + 3.0;
-            let pt_rect = Rect::from_min_size(
+            let car_rect = Rect::from_min_size(
                 egui::Pos2::new(right.right() - 58.0, y),
                 Vec2::new(58.0, 21.0),
             );
+            let grid_rect = Rect::from_min_size(
+                egui::Pos2::new(car_rect.left() - 5.0 - 46.0, y),
+                Vec2::new(46.0, 21.0),
+            );
+            let pt_rect = Rect::from_min_size(
+                egui::Pos2::new(grid_rect.left() - 5.0 - 52.0, y),
+                Vec2::new(52.0, 21.0),
+            );
             let tf_rect = Rect::from_min_size(
-                egui::Pos2::new(pt_rect.left() - 5.0 - 56.0, y),
-                Vec2::new(56.0, 21.0),
+                egui::Pos2::new(pt_rect.left() - 5.0 - 52.0, y),
+                Vec2::new(52.0, 21.0),
             );
             let mkt_rect = Rect::from_min_size(
-                egui::Pos2::new(tf_rect.left() - 5.0 - 76.0, y),
-                Vec2::new(76.0, 21.0),
+                egui::Pos2::new(tf_rect.left() - 5.0 - 70.0, y),
+                Vec2::new(70.0, 21.0),
             );
             let mkt_resp = btn(
                 ui,
@@ -215,6 +227,22 @@ impl App {
                 "dock_points",
                 format!("{} \u{25bc}", self.settings.points),
                 if zh { "折點 · 撳／滾輪" } else { "Points · click / wheel" },
+            );
+            let grid_resp = btn(
+                ui,
+                grid_rect,
+                "dock_grid",
+                format!("{} \u{25bc}", self.dock_grid),
+                if zh { "格數 1/4/8 · 撳／滾輪" } else { "Grid 1/4/8 · click / wheel" },
+            );
+            let car_resp = btn(
+                ui,
+                car_rect,
+                "dock_carousel",
+                if self.dock_carousel_on {
+                    if zh { "停止".into() } else { "Stop".into() }
+                } else if zh { "輪播".into() } else { "Play".into() },
+                if zh { "輪播開始／停止 · 撳" } else { "Carousel start / stop · click" },
             );
             let mut dock_scope_step: Option<i32> = None;
             if mkt_resp.clicked() {
@@ -262,7 +290,30 @@ impl App {
                 );
                 self.wheel_set_points(pts);
             }
+            // Grid 1/4/8 (2.10.7): click cycles, wheel clamps.
+            let grids = [1usize, 4, 8];
+            let gi = grids.iter().position(|g| *g == self.dock_grid).unwrap_or(0);
+            let mut next_gi: Option<usize> = None;
+            if grid_resp.clicked() {
+                next_gi = Some((gi + 1) % 3);
+            } else if grid_resp.hovered() && raw_y != 0.0 {
+                next_gi = Some((gi as i32 + if raw_y > 0.0 { -1 } else { 1 }).clamp(0, 2) as usize);
+            }
+            if let Some(ni) = next_gi {
+                if grids[ni] != self.dock_grid {
+                    self.dock_grid = grids[ni];
+                    self.db.set_setting("dock_grid", &self.dock_grid.to_string());
+                }
+            }
+            // Carousel start/stop (2.10.7).
+            if car_resp.clicked() {
+                self.dock_carousel_on = !self.dock_carousel_on;
+                self.db.set_setting("dock_carousel",
+                    if self.dock_carousel_on { "1" } else { "0" });
+                self.mini_cycle_at = Instant::now();
+            }
         }
+        let mut pill_hover: Option<i64> = None;
         if let Some(item) = &item {
             let m = &item.market;
             let ch = m.change_24h_pct();
@@ -272,10 +323,32 @@ impl App {
                 f.layout_no_wrap(price.clone(), egui::FontId::proportional(18.0), pal.text)
                     .size().x
             });
+            // Price flash (2.10.5): on change the price
+            // flashes up/down colour and fades back over
+            // 600ms; the number itself is always exact.
+            if self.fx_price_coin != coin {
+                self.fx_price_coin = coin.clone();
+                self.fx_price_val = m.price;
+                self.fx_price_flash_at = None;
+            } else if (m.price - self.fx_price_val).abs() > f64::EPSILON {
+                self.fx_price_flash_up = m.price > self.fx_price_val;
+                self.fx_price_val = m.price;
+                self.fx_price_flash_at = Some(Instant::now());
+            }
+            let price_col = match self.fx_price_flash_at {
+                Some(at) if at.elapsed().as_secs_f32() < 0.6 => {
+                    ui.ctx().request_repaint();
+                    let f = at.elapsed().as_secs_f32() / 0.6;
+                    anim::blend(
+                        if self.fx_price_flash_up { pal.up } else { pal.down },
+                        pal.text, f)
+                }
+                _ => pal.text,
+            };
             painter.text(
                 egui::Pos2::new(price_x, info_y),
                 egui::Align2::LEFT_CENTER, price,
-                egui::FontId::proportional(18.0), pal.text);
+                egui::FontId::proportional(18.0), price_col);
             let ch_text = format!("24h {}", fmt_pct(ch));
             let ch_w = ui.fonts(|f| {
                 f.layout_no_wrap(ch_text.clone(), egui::FontId::proportional(12.5), pal.text)
@@ -327,18 +400,126 @@ impl App {
                 egui::Pos2::new(chart_x, chart_y),
                 Vec2::new(chart_w, chart_h),
             );
-            painter.rect_filled(chart_rect, 8.0, pal.inset_bg);
-            painter.rect_stroke(chart_rect, 8.0,
-                egui::Stroke::new(1.0_f32, pal.border),
-                egui::StrokeKind::Inside);
-            if let Some(cs) = self.candles.get(&coin).filter(|c| c.len() >= 2) {
-                chart::draw_mini(ui, chart_rect.shrink(4.0), cs, true, pal, self.settings.volume_color);
+            if self.dock_grid <= 1 || pool_rows.is_empty() {
+                painter.rect_filled(chart_rect, 8.0, pal.inset_bg);
+                painter.rect_stroke(chart_rect, 8.0,
+                    egui::Stroke::new(1.0_f32, pal.border),
+                    egui::StrokeKind::Inside);
+                if let Some(cs) = self.candles.get(&coin).filter(|c| c.len() >= 2) {
+                    let slice: &[Candle] = if cs.len() > self.settings.points {
+                        &cs[cs.len() - self.settings.points..]
+                    } else { cs };
+                    let inner = chart_rect.shrink(4.0);
+                    chart::draw_mini(ui, inner, slice, true, pal, self.settings.volume_color);
+                    // Dock pill (2.10.8): same crosshair +
+                    // time/price pill as Wall, synchronised
+                    // to / from every other chart.
+                    let direct = ui.ctx().input(|i| i.pointer.hover_pos())
+                        .filter(|pos| inner.contains(*pos))
+                        .or_else(|| {
+                            (std::env::var("HLTERMINAL_CROSSHAIR").as_deref() == Ok("1"))
+                                .then(|| egui::Pos2::new(
+                                    inner.left() + inner.width() * 0.62,
+                                    inner.top() + inner.height() * 0.42))
+                        });
+                    pill_hover = chart::draw_crosshair_pill(
+                        ui, inner, slice, true, pal, &self.tf.clone(),
+                        self.settings.clock_tz_min, direct,
+                        self.pill_sync_ts, 11.5);
+                }
+            } else {
+                // Dock grid 4 / 8 (2.10.7): mini charts from
+                // the showing coin onwards (wrap in pool);
+                // click a cell to make it the showing coin.
+                let n = self.dock_grid.min(pool_rows.len());
+                let cols = if n <= 4 { 2 } else { 4 };
+                let rows = (n + cols - 1) / cols;
+                let gap = 6.0;
+                let cw = (chart_rect.width() - gap * (cols - 1) as f32) / cols as f32;
+                let chh = (chart_rect.height() - gap * (rows - 1) as f32) / rows as f32;
+                let mut grid_click: Option<String> = None;
+                for i in 0..n {
+                    let (rank, gcoin, pct) = &pool_rows[(cur_idx + i) % pool_rows.len()];
+                    let cell = Rect::from_min_size(
+                        egui::Pos2::new(
+                            chart_rect.left() + (i % cols) as f32 * (cw + gap),
+                            chart_rect.top() + (i / cols) as f32 * (chh + gap)),
+                        Vec2::new(cw, chh));
+                    let resp = ui.interact(cell, ui.id().with(("dock_grid_cell", i)),
+                        egui::Sense::click());
+                    if resp.clicked() && *gcoin != coin {
+                        grid_click = Some(gcoin.clone());
+                    }
+                    let cp = ui.painter_at(cell);
+                    cp.rect_filled(cell, 8.0, pal.inset_bg);
+                    cp.rect_stroke(cell, 8.0,
+                        egui::Stroke::new(1.0_f32,
+                            if *gcoin == coin { pal.accent } else { pal.border }),
+                        egui::StrokeKind::Inside);
+                    if self.candles.get(gcoin).map(|c| c.len()).unwrap_or(0)
+                        < self.settings.points
+                    {
+                        let cs = self.db.load_candles(gcoin, &self.tf.clone(), self.settings.points);
+                        if cs.len() > self.candles.get(gcoin).map(|c| c.len()).unwrap_or(0) {
+                            self.candles.insert(gcoin.clone(), cs);
+                        }
+                        self.queue_candles(gcoin, self.settings.points, false);
+                    }
+                    if let Some(cs) = self.candles.get(gcoin).filter(|c| c.len() >= 2) {
+                        let slice: &[Candle] = if cs.len() > self.settings.points {
+                            &cs[cs.len() - self.settings.points..]
+                        } else { cs };
+                        let inner = Rect::from_min_max(
+                            egui::Pos2::new(cell.left() + 4.0, cell.top() + 18.0),
+                            egui::Pos2::new(cell.right() - 4.0, cell.bottom() - 4.0));
+                        chart::draw_mini(ui, inner, slice, true, pal, self.settings.volume_color);
+                        // Pill in every Dock grid cell
+                        // (2.10.8): hover one cell, all cells
+                        // show the same-time pill.
+                        let direct = resp.hover_pos()
+                            .filter(|pos| inner.contains(*pos))
+                            .or_else(|| {
+                                (i == 0
+                                    && std::env::var("HLTERMINAL_CROSSHAIR").as_deref() == Ok("1"))
+                                    .then(|| egui::Pos2::new(
+                                        inner.left() + inner.width() * 0.62,
+                                        inner.top() + inner.height() * 0.42))
+                            });
+                        if let Some(ts) = chart::draw_crosshair_pill(
+                            ui, inner, slice, true, pal, &self.tf.clone(),
+                            self.settings.clock_tz_min, direct,
+                            self.pill_sync_ts, 10.5)
+                        {
+                            pill_hover = Some(ts);
+                        }
+                    }
+                    cp.text(egui::Pos2::new(cell.left() + 8.0, cell.top() + 9.0),
+                        egui::Align2::LEFT_CENTER,
+                        format!("#{} {}", rank, gcoin),
+                        egui::FontId::proportional(11.5), pal.text);
+                    cp.text(egui::Pos2::new(cell.right() - 8.0, cell.top() + 9.0),
+                        egui::Align2::RIGHT_CENTER,
+                        fmt_pct(*pct),
+                        egui::FontId::proportional(11.5),
+                        if *pct >= 0.0 { pal.up } else { pal.down });
+                }
+                if let Some(c) = grid_click {
+                    self.pinned_focus_coin = Some(c);
+                    self.apply_pinned_focus();
+                    self.mini_cycle_at = Instant::now();
+                }
             }
         } else {
             painter.text(
                 egui::Pos2::new(right.left() + title_w + 14.0, info_y),
                 egui::Align2::LEFT_CENTER, texts.loading,
                 egui::FontId::proportional(12.5), pal.muted);
+        }
+        // Pill sync (2.10.8): hovered Dock chart drives
+        // every other chart; leaving the chart clears it.
+        if pill_hover != self.pill_sync_ts {
+            self.pill_sync_ts = pill_hover;
+            ui.ctx().request_repaint();
         }
         // ---- Ticker strip under the chart (2.9.43) ----
         // Five cells flat in one horizontal row, single
@@ -353,7 +534,9 @@ impl App {
             egui::Pos2::new(full.left(), strip_top),
             Vec2::new(full.width(), strip_h),
         );
-        let frac = (self.mini_cycle_at.elapsed().as_secs_f32() / 10.0).clamp(0.0, 1.0);
+        let frac = if self.dock_carousel_on {
+            (self.mini_cycle_at.elapsed().as_secs_f32() / 10.0).clamp(0.0, 1.0)
+        } else { 0.0 };
         let mut clicked_coin: Option<String> = None;
         if !window.is_empty() {
             // Flat horizontal cells (2.9.43): 30px tall,
@@ -386,6 +569,11 @@ impl App {
                     // left-to-right over the 10s cycle,
                     // same language as hold-to-change.
                     anim::hold_surface(&painter, rect, frac, true, pal);
+                    // Border beam (2.10.5): accent head
+                    // travels the showing frame.
+                    anim::border_beam(&painter, rect,
+                        ui.input(|i| i.time), pal);
+                    ui.ctx().request_repaint();
                 } else {
                     painter.rect_filled(rect, 8.0, pal.cell_bg);
                     painter.rect_stroke(rect, 8.0,

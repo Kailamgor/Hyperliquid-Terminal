@@ -34,7 +34,9 @@ pub(crate) fn picker_rows(
     tf: &str,
     reorder: bool,
     volume_color: hyperliquid_terminal::settings::VolumeColor,
-) -> Option<RowAction> {
+    sync_ts: Option<i64>,
+    tz_min: Option<i32>,
+) -> (Option<RowAction>, Option<i64>) {
     // Fixed-pixel columns (2.8.1): the old fraction-of-width
     // columns squeezed the window-% label into the price at
     // narrow widths ("60x15m -0$46915"). Numeric columns are
@@ -101,6 +103,7 @@ pub(crate) fn picker_rows(
     let cols = layout(width);
     let (hrect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), egui::Sense::hover());
     let mut action: Option<RowAction> = None;
+    let mut pill_hover: Option<i64> = None;
     for (ci, (col, xoff, w)) in cols.iter().enumerate() {
         let (label, mode, right_align) = header_of(*col);
         if label.is_empty() {
@@ -249,6 +252,17 @@ pub(crate) fn picker_rows(
                     if let Some(sr) = col_rect(rect, Col::Spark) {
                         let spark_rect = sr.shrink2(Vec2::new(4.0, 5.0));
                         chart::draw_mini(ui, spark_rect, slice, false, pal, volume_color);
+                        // Sparkline pill sync (2.10.8):
+                        // hover one sparkline, every other
+                        // chart shows the same-time pill.
+                        let direct = resp.hover_pos()
+                            .filter(|pos| spark_rect.contains(*pos));
+                        if let Some(ts) = chart::draw_crosshair_pill(
+                            ui, spark_rect, slice, false, pal, tf,
+                            tz_min, direct, sync_ts, 9.5)
+                        {
+                            pill_hover = Some(ts);
+                        }
                     }
                 }
                 // Text cells, each clipped to its own column rect.
@@ -373,7 +387,7 @@ pub(crate) fn picker_rows(
                 });
             }
         });
-    action
+    (action, pill_hover)
 }
 
 /// Sidebar theme button: painter-drawn sun/moon/monitor icon only
@@ -465,7 +479,7 @@ impl App {
                 }
                 let sel = self.picker_sel;
                 let scroll = self.picker_scroll_to_sel;
-                action = picker_rows(
+                let (row_action, pill_hover) = picker_rows(
                     ui,
                     pal,
                     texts,
@@ -480,7 +494,22 @@ impl App {
                     &self.tf.clone(),
                     false,
                     self.settings.volume_color,
+                    self.pill_sync_ts,
+                    self.settings.clock_tz_min,
                 );
+                action = row_action;
+                // Picker owns sync while pointer is inside
+                // it; outside, the page behind keeps owning
+                // it (no per-frame clear flicker).
+                let pointer_in_picker = ui.ctx().input(|i| i.pointer.hover_pos())
+                    .map(|pos| self.picker_rect.map(|r| r.contains(pos)).unwrap_or(false))
+                    .unwrap_or(false);
+                if pill_hover.is_some() || pointer_in_picker {
+                    if pill_hover != self.pill_sync_ts {
+                        self.pill_sync_ts = pill_hover;
+                        ui.ctx().request_repaint();
+                    }
+                }
                 self.picker_scroll_to_sel = false;
             });
         if close {

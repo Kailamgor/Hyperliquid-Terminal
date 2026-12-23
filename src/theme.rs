@@ -261,3 +261,19 @@ pub fn draw_logo(painter: &egui::Painter, rect: Rect, _pal: &Palette) {
         Color32::WHITE,
     );
 }
+
+/// Selected-item marker (2.10.4): accent disc with a
+/// contrasting check, drawn as vector shapes. The U+2713
+/// glyph is missing from the Windows UI font stack and
+/// rendered as a tofu box in dropdowns, so never draw the
+/// check as text.
+pub fn draw_check(painter: &egui::Painter, center: Pos2, accent: Color32, on_accent: Color32) {
+    painter.circle_filled(center, 8.0, accent);
+    let stroke = Stroke::new(1.8_f32, on_accent);
+    let a = Pos2::new(center.x - 3.8, center.y + 0.2);
+    let b = Pos2::new(center.x - 1.2, center.y + 3.0);
+    let c = Pos2::new(center.x + 4.2, center.y - 3.4);
+    painter.line_segment([a, b], stroke);
+    painter.line_segment([b, c], stroke);
+    painter.circle_filled(b, 0.9, on_accent);
+}

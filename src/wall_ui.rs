@@ -98,6 +98,7 @@ impl App {
         }
         let mut clicked: Option<usize> = None;
         let mut copy_coin: Option<String> = None;
+        let mut pill_hover: Option<i64> = None;
         for slot in 0..mode.cells() {
             let i = range.start + slot;
             let (r, c) = (slot / cols, slot % cols);
@@ -118,7 +119,7 @@ impl App {
                     cs
                 };
                 let starred = self.settings.watchlist.iter().any(|c| c == &m.coin);
-                match wall::draw_cell(
+                let (cell_action, cell_hover_ts) = wall::draw_cell(
                     ui,
                     rect,
                     i + 1,
@@ -132,7 +133,12 @@ impl App {
                     starred,
                     pal,
                     texts,
-                ) {
+                    self.pill_sync_ts,
+                );
+                if cell_hover_ts.is_some() {
+                    pill_hover = cell_hover_ts;
+                }
+                match cell_action {
                     wall::CellAction::Open => clicked = Some(i),
                     wall::CellAction::CopyCoin => copy_coin = Some(m.coin.clone()),
                     wall::CellAction::ToggleWatch => {
@@ -269,6 +275,23 @@ impl App {
                     );
                 }
             }
+        }
+        // Pill sync (2.10.8): the hovered cell's candle
+        // time drives every other chart next frame; leaving
+        // the charts clears it so pills never stick.
+        // While the picker overlay is open it owns the
+        // sync time (its sparklines); the wall behind must
+        // not clear it every frame and flicker.
+        let next_sync = if pill_hover.is_some() {
+            pill_hover
+        } else if self.picker_open.is_none() {
+            None
+        } else {
+            self.pill_sync_ts
+        };
+        if next_sync != self.pill_sync_ts {
+            self.pill_sync_ts = next_sync;
+            ui.ctx().request_repaint();
         }
         if let Some(coin) = copy_coin {
             ui.ctx().copy_text(coin);

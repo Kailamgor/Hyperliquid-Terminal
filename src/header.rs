@@ -282,10 +282,22 @@ impl App {
             y = (anchor.top() - 4.0 - height).round();
         }
         let mut picked: Option<i32> = None;
+        // Entrance pop (2.10.5): slide down 6px + fade in
+        // over 180ms from open (kylig-fx Transition pattern).
+        let fx_id = egui::Id::new("fx_header_menu");
+        let now = ctx.input(|i| i.time);
+        let started: f64 = ctx.data_mut(|d| {
+            let v = d.get_temp_mut_or_insert_with(fx_id, || (kind, now));
+            if v.0 != kind { *v = (kind, now); }
+            v.1
+        });
+        let fx = anim::entrance((now - started) as f32);
+        if fx < 1.0 { ctx.request_repaint(); }
         let area = egui::Area::new(egui::Id::new("header_menu"))
-            .fixed_pos(egui::pos2(x, y))
+            .fixed_pos(egui::pos2(x, y - (1.0 - fx) * 6.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
+                ui.set_opacity(0.35 + 0.65 * fx);
                 let (menu, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
                 let painter = ui.painter_at(menu);
                 painter.rect_filled(menu, 8.0, pal.raised_bg);
@@ -300,10 +312,9 @@ impl App {
                         painter.rect_filled(row, 6.0, pal.active_bg);
                     }
                     if *selected {
-                        painter.text(
-                            egui::Pos2::new(row.left() + 8.0, row.center().y),
-                            egui::Align2::LEFT_CENTER, "\u{2713}",
-                            egui::FontId::proportional(13.5), pal.accent);
+                        theme::draw_check(&painter,
+                            egui::Pos2::new(row.left() + 13.0, row.center().y),
+                            pal.accent, pal.bg);
                     }
                     painter.text(
                         egui::Pos2::new(row.left() + 28.0, row.center().y),
@@ -491,31 +502,7 @@ impl App {
                                 let pts = cycle_points(self.settings.points, -1);
                                 self.set_points(pts);
                             }
-                            if self.view == View::Wall {
-                                let g_resp = quiet_button(ui, self.effective_grid().label(),
-                                        self.effective_grid() != GridMode::Wall24,
-                                        Vec2::new(58.0, 38.0), pal)
-                                    .on_hover_text(format!("{} {} (G)", texts.grid_mode, self.effective_grid().cells()));
-                                if self.header_menu == Some(4) { self.header_menu_anchor = Some(g_resp.rect); }
-                                if g_resp.clicked() {
-                                    self.toggle_header_menu(4, g_resp.rect);
-                                }
-                            }
-                            let on = self.settings.wall_auto_scroll_on(self.effective_grid());
-                            let resp = quiet_button(ui, if on { "⏸" } else { "▶" }, on,
-                                    Vec2::new(40.0, 38.0), pal)
-                                .on_hover_text(if self.settings.lang == Lang::Zh {
-                                    "自動滾動 (P)／滾輪上開下關" } else { "Auto scroll (P) / wheel up on, down off" });
-                            // P button wheel (2.9.18): hover + wheel
-                            // switches auto-scroll on/off.
-                            let steps = self.zone_side_wheel(ui, resp.rect, 6, pal);
-                            if steps != 0 {
-                                self.apply_zone_steps(6, steps);
-                            } else if resp.clicked() {
-                                self.settings.wall_auto_scroll = Some(!on);
-                                self.settings.save(&self.db);
-                                self.page_started = Instant::now();
-                            }
+                            // Wall fixed 24 (2.10.7): no grid / auto-scroll button.
                         }
                         });
                     });
@@ -838,55 +825,6 @@ impl App {
                     self.apply_zone_steps(3, steps);
                 } else if resp.clicked() {
                     self.toggle_header_menu(3, resp.rect);
-                }
-                if self.view == View::Wall {
-                    ui.separator();
-                    // Grid: one button, face = current grid.
-                    let glabel = if self.effective_grid() != self.settings.grid_mode {
-                        format!(
-                            "{} {} ·{}",
-                            if zh { "格數" } else { "Grid" },
-                            self.effective_grid().label(),
-                            texts.auto
-                        )
-                    } else {
-                        format!(
-                            "{} {}",
-                            if zh { "格數" } else { "Grid" },
-                            self.effective_grid().label()
-                        )
-                    };
-                    let resp = ui
-                        .add(
-                            egui::Button::new(RichText::new(glabel).strong().size(13.5))
-                                .min_size(Vec2::new(104.0, 28.0)),
-                        )
-                        .on_hover_text(format!("{} {} (G)", texts.grid_mode, self.effective_grid().cells()));
-                    if self.header_menu == Some(4) { self.header_menu_anchor = Some(resp.rect); }
-                    let steps = self.zone_side_wheel(ui, resp.rect, 4, pal);
-                    if steps != 0 {
-                        self.apply_zone_steps(4, steps);
-                    } else if resp.clicked() {
-                        self.toggle_header_menu(4, resp.rect);
-                    }
-                    // Auto-scroll toggle (2.9.13): default on for
-                    // grid 1/4/8, off for 24; manual choice saved.
-                    let on = self.settings.wall_auto_scroll_on(self.effective_grid());
-                    let label = format!("{} {}", if on { "⏸" } else { "▶" },
-                        if zh { "自動滾動" } else { "Auto scroll" });
-                    let resp = ui.add(egui::Button::new(RichText::new(label).strong().size(13.5))
-                            .selected(on).min_size(Vec2::new(104.0, 28.0)))
-                        .on_hover_text(if zh { "隨時間自動滾動分頁 (P)／滾輪上開下關" } else { "Auto-scroll pages over time (P) / wheel up on, down off" });
-                    // P button wheel (2.9.18): hover + wheel
-                    // switches auto-scroll on/off.
-                    let steps = self.zone_side_wheel(ui, resp.rect, 6, pal);
-                    if steps != 0 {
-                        self.apply_zone_steps(6, steps);
-                    } else if resp.clicked() {
-                        self.settings.wall_auto_scroll = Some(!on);
-                        self.settings.save(&self.db);
-                        self.page_started = Instant::now();
-                    }
                 }
             }
         });

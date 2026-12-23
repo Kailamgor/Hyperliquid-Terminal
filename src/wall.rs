@@ -120,7 +120,8 @@ pub fn draw_cell(
     starred: bool,
     pal: &Palette,
     texts: &T,
-) -> CellAction {
+    sync_ts: Option<i64>,
+) -> (CellAction, Option<i64>) {
     let resp = ui.allocate_rect(rect, Sense::click());
     let painter = ui.painter_at(rect);
     // 2.9.45: hover lifts the surface one step (cell ->
@@ -212,8 +213,26 @@ pub fn draw_cell(
         Pos2::new(inner.left(), inner.top() + head_h * 2.0 + 4.0),
         Pos2::new(inner.right(), inner.bottom() - 16.0 * sc),
     );
+    let mut hover_ts: Option<i64> = None;
     if candles.len() >= 2 {
         chart::draw_mini(ui, chart_rect, candles, show_volume, pal, volume_color);
+        // Hover crosshair + pill (2.10.5), synchronised
+        // across every chart (2.10.8): direct hover on this
+        // cell returns its candle time; otherwise the sync
+        // time from another chart draws the same-time pill.
+        // Dev screenshot hook: HLTERMINAL_CROSSHAIR=1 forces
+        // the crosshair on the #3 cell for preview shots.
+        let fx_pos = resp.hover_pos().or_else(|| {
+            if rank == 3 && std::env::var("HLTERMINAL_CROSSHAIR").as_deref() == Ok("1") {
+                Some(Pos2::new(
+                    chart_rect.left() + chart_rect.width() * 0.62,
+                    chart_rect.top() + chart_rect.height() * 0.42,
+                ))
+            } else { None }
+        });
+        hover_ts = chart::draw_crosshair_pill(
+            ui, chart_rect, candles, show_volume, pal, tf,
+            tz_min, fx_pos, sync_ts, 11.0 * sc.max(0.85));
     } else {
         ui.painter_at(chart_rect).text(
             chart_rect.center(),
@@ -328,5 +347,5 @@ pub fn draw_cell(
             ui.close();
         }
     });
-    action
+    (action, hover_ts)
 }

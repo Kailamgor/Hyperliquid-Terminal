@@ -580,10 +580,21 @@ fn dropdown(
     let mut union = rect;
     if open {
         ui.add_space(4.0);
+        // Entrance slide (2.10.5): list rises 6px into
+        // place over 180ms, same language as header menu.
+        let fx_id = ui.id().with(("dropdown-fx", salt));
+        let now = ui.ctx().input(|i| i.time);
+        let started: f64 = ui.data_mut(|d| {
+            *d.get_temp_mut_or_insert_with(fx_id, || now)
+        });
+        let fx = crate::anim::entrance((now - started) as f32);
+        if fx < 1.0 { ui.ctx().request_repaint(); }
+        let fx_dy = -(1.0 - fx) * 6.0;
         // Same pixel-reverse geometry as header dropdown
         // (2.9.48): 32px rows inset 4, check +12, label +32.
         let list_h = 8.0 + 32.0 * options.len() as f32;
-        let (list, _) = ui.allocate_exact_size(Vec2::new(total_w, list_h), Sense::hover());
+        let (list0, _) = ui.allocate_exact_size(Vec2::new(total_w, list_h), Sense::hover());
+        let list = list0.translate(Vec2::new(0.0, fx_dy));
         let painter = ui.painter_at(list);
         painter.rect_filled(list, 8.0, pal.raised_bg);
         painter.rect_stroke(list, 8.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
@@ -598,13 +609,9 @@ fn dropdown(
                 painter.rect_filled(row_r, 6.0, pal.active_bg);
             }
             if active {
-                painter.text(
-                    Pos2::new(row_r.left() + 8.0, row_r.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    "✓",
-                    egui::FontId::proportional(13.0),
-                    pal.accent,
-                );
+                theme::draw_check(&painter,
+                    Pos2::new(row_r.left() + 13.0, row_r.center().y),
+                    pal.accent, pal.bg);
             }
             painter.text(
                 Pos2::new(row_r.left() + 28.0, row_r.center().y),
@@ -626,6 +633,9 @@ fn dropdown(
     ui.data_mut(|d| {
         d.insert_temp(open_id, open);
         d.insert_temp(rect_id, union);
+        if !open {
+            d.remove::<f64>(ui.id().with(("dropdown-fx", salt)));
+        }
     });
     changed
 }

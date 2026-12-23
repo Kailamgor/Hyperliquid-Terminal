@@ -175,6 +175,18 @@ pub(crate) struct App {
     /// Same popup, Restore flavour (2.10.3): confirming
     /// discards the draft instead of leaving the page.
     pub(crate) settings_popup_restore: bool,
+    /// 2.10.5 fx: sidebar shared-indicator animated Y
+    /// (None until first frame), Dock price-flash state.
+    pub(crate) fx_nav_y: Option<f32>,
+    pub(crate) fx_price_coin: String,
+    pub(crate) fx_price_val: f64,
+    pub(crate) fx_price_flash_at: Option<Instant>,
+    pub(crate) fx_price_flash_up: bool,
+    /// Synchronised crosshair/pill time (2.10.8): hovering
+    /// any chart (Wall cell, Dock 1/4/8, List sparkline,
+    /// Single) sets this candle timestamp; every other
+    /// chart draws its same-time dashed line + pill.
+    pub(crate) pill_sync_ts: Option<i64>,
     /// Last theme/accent pushed into egui visuals, so preview
     /// and revert both re-apply without explicit call sites.
     pub(crate) applied_visuals: Option<(bool, i64)>,
@@ -292,6 +304,10 @@ pub(crate) struct App {
     /// Dock market (2.9.34): HL/Crypto/xyz Top-48 pool the
     /// Dock carousel runs over; top-right button switches.
     pub(crate) dock_scope: Scope,
+    /// Dock chart grid (2.10.7): 1 / 4 / 8 mini charts.
+    pub(crate) dock_grid: usize,
+    /// Dock carousel start/stop (2.10.7), default on.
+    pub(crate) dock_carousel_on: bool,
     /// 2.9.23 mini/max shrink-grow window animation in flight.
     pub(crate) win_anim: Option<WinAnim>,
     /// Maximize queued for the Dock monitor (2.9.44):

@@ -164,3 +164,74 @@ pub fn border_firework(painter: &egui::Painter, rect: Rect, frac: f32, pal: &Pal
         painter.circle_filled(pos, 1.7 - 0.8 * f, rgba(c, alpha));
     }
 }
+
+/// Border beam (2.10.5, kylig-fx AnimatedBorder::beam pattern
+/// self-written): a bright accent head with a fading tail
+/// travels the frame perimeter. Used on the Dock showing
+/// cell only — one beam at a time, accent as signal.
+pub fn border_beam(painter: &egui::Painter, rect: Rect, time: f64, pal: &Palette) {
+    let per = 2.0 * (rect.width() + rect.height());
+    let head = ((time / 3.2) % 1.0) as f32;
+    let tail_len = 0.22_f32; // fraction of perimeter
+    let steps = 26;
+    let mut prev: Option<Pos2> = None;
+    for i in 0..=steps {
+        let u = head - tail_len * (i as f32 / steps as f32);
+        let (pos, _) = perimeter_point(rect.shrink(0.75), u);
+        if let Some(pr) = prev {
+            // Only join neighbours: skip the wrap jump.
+            if (pos - pr).length() < per * 0.05 {
+                let f = 1.0 - i as f32 / steps as f32;
+                painter.line_segment(
+                    [pr, pos],
+                    Stroke::new(1.6_f32, rgba(pal.accent, 30.0 + 200.0 * f * f)),
+                );
+            }
+        }
+        prev = Some(pos);
+    }
+    let (hp, _) = perimeter_point(rect.shrink(0.75), head);
+    painter.circle_filled(hp, 2.2, rgba(pal.accent, 235.0));
+}
+
+/// Dashed straight line (2.10.5 Wall crosshair): even dashes,
+/// pixel-snapped ends, no anti-aliased smear.
+pub fn dashed_line(painter: &egui::Painter, a: Pos2, b: Pos2, color: Color32) {
+    let d = b - a;
+    let len = d.length();
+    if len < 1.0 { return; }
+    let dir = d / len;
+    let dash = 5.0_f32;
+    let gap = 4.0_f32;
+    let mut s = 0.0_f32;
+    while s < len {
+        let e = (s + dash).min(len);
+        painter.line_segment(
+            [a + dir * s, a + dir * e],
+            Stroke::new(1.0_f32, color),
+        );
+        s = e + gap;
+    }
+}
+
+/// Entrance progress 0..1 eased (2.10.5 dropdown/popup pop):
+/// 180ms ease-out cubic, the app baseline curve.
+pub fn entrance(elapsed_secs: f32) -> f32 {
+    ease_out_cubic((elapsed_secs / 0.18).clamp(0.0, 1.0))
+}
+
+/// Frame-rate independent slide toward a target (2.10.5
+/// sidebar shared indicator): exponential approach, ~90ms
+/// time constant, snaps when close so it never creeps.
+pub fn slide_toward(cur: f32, target: f32, dt: f32) -> f32 {
+    let k = 1.0 - (-dt.max(0.0) / 0.09).exp();
+    let next = cur + (target - cur) * k;
+    if (next - target).abs() < 0.4 { target } else { next }
+}
+
+/// Blend two colours (2.10.5 price flash fade).
+pub fn blend(a: Color32, b: Color32, f: f32) -> Color32 {
+    let f = f.clamp(0.0, 1.0);
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
