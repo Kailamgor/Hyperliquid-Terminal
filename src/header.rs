@@ -299,7 +299,8 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_opacity(0.35 + 0.65 * fx);
                 let (menu, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
-                let painter = ui.painter_at(menu);
+                let painter = ui.painter_at(menu.expand(14.0));
+                anim::soft_shadow(&painter, menu, fx);
                 painter.rect_filled(menu, 8.0, pal.raised_bg);
                 painter.rect_stroke(menu, 8.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
                 for (i, (label, selected, id)) in options.iter().enumerate() {
@@ -308,16 +309,23 @@ impl App {
                         Vec2::new(width - 8.0, row_h),
                     );
                     let resp = ui.interact(row, ui.id().with(("header-menu-opt", kind, i)), egui::Sense::click());
-                    if resp.hovered() {
-                        painter.rect_filled(row, 6.0, pal.active_bg);
+                    // Rows cascade in (2.10.19 stagger) and the
+                    // hover fill eases instead of snapping.
+                    let row_fx = anim::entrance_stagger((now - started) as f32, i);
+                    let ht = anim::hover_t(ctx, resp.id.with("row-hover"), resp.hovered());
+                    if ht > 0.01 {
+                        let c = pal.active_bg;
+                        painter.rect_filled(row, 6.0, egui::Color32::from_rgba_unmultiplied(
+                            c.r(), c.g(), c.b(), (255.0 * ht * row_fx) as u8));
                     }
+                    let dx = -(1.0 - row_fx) * 6.0;
                     if *selected {
                         theme::draw_check(&painter,
-                            egui::Pos2::new(row.left() + 13.0, row.center().y),
+                            egui::Pos2::new(row.left() + 13.0 + dx, row.center().y),
                             pal.accent, pal.bg);
                     }
                     painter.text(
-                        egui::Pos2::new(row.left() + 28.0, row.center().y),
+                        egui::Pos2::new(row.left() + 28.0 + dx, row.center().y),
                         egui::Align2::LEFT_CENTER, label,
                         egui::FontId::proportional(13.5),
                         if *selected { pal.accent } else { pal.text });
@@ -371,15 +379,16 @@ impl App {
     }
 
 
-    /// 1x1 back button (2.10.10): square icon-only button
-    /// before the coin name in Single, returns to Wall
-    /// (switch_view keeps candle/points sync, 2.10.9).
-    pub(crate) fn ui_back_to_wall(&mut self, ui: &mut egui::Ui, pal: &theme::Palette, size: f32) {
-        // Unified back button (2.10.13): theme::back_button is
-        // the single drawing point for every back control.
-        let resp = theme::back_button(ui, pal, size);
-        let resp = resp.on_hover_text(if self.settings.lang == Lang::Zh { "返 Wall" } else { "Back to Wall" });
-        if resp.clicked() {
+    /// Top-left Wall return (2.10.14): List and Single both
+    /// carry a labelled Wall button at the top-left of the
+    /// content header (user: "list single 頁都沒有 左上角的
+    /// wall" -- List had none, Single's icon-only square did
+    /// not read as Wall). Same unified back surface + Wall
+    /// grid icon (2.10.13) plus the Wall label, so it reads
+    /// at a glance; switch_view keeps candle/points sync.
+    pub(crate) fn ui_back_to_wall(&mut self, ui: &mut egui::Ui, pal: &theme::Palette, width: f32, height: f32) {
+        let label = if self.settings.lang == Lang::Zh { "多圖牆" } else { "Wall" };
+        if theme::back_action_button(ui, pal, label, "", width, height, false) {
             self.switch_view(View::Wall);
         }
     }
@@ -395,11 +404,11 @@ impl App {
         // shown/pause] — no overlap, no clipped text. Breakpoint
         // aligns with the auto-grid downgrade (capacity <= 8).
         if ui.available_width() * ui.ctx().pixels_per_point() < 980.0 {
-            let back_w = if self.view == View::Focus { 46.0 } else { 0.0 };
+            let back_w = if self.view != View::Wall { 100.0 } else { 0.0 };
             let box_w = (ui.available_width() - 28.0 - back_w) / 3.0;
             ui.horizontal(|ui| {
-                if self.view == View::Focus {
-                    self.ui_back_to_wall(ui, pal, 38.0);
+                if self.view != View::Wall {
+                    self.ui_back_to_wall(ui, pal, 92.0, 38.0);
                 }
                 // Box 1: coin / market selector + price/24h%
                 let label = match &current {
@@ -531,8 +540,8 @@ impl App {
         }
         // ---- Row 1: coin + price + 24h stats ----
         ui.horizontal(|ui| {
-            if self.view == View::Focus {
-                self.ui_back_to_wall(ui, pal, 32.0);
+            if self.view != View::Wall {
+                self.ui_back_to_wall(ui, pal, 92.0, 32.0);
             }
             let coin_label = match &current {
                 Some(m) => format!(

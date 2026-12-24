@@ -200,6 +200,7 @@ impl App {
             fx_price_flash_up: true,
             pill_sync_ts: None,
             settings_scroll_until: None,
+            smooth_render_at: None,
             applied_visuals: None,
             applied_font_scale: 1.0,
             candle_in_flight_set: HashSet::new(),

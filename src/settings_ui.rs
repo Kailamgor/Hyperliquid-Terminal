@@ -275,16 +275,17 @@ fn switch_inner(ui: &mut Ui, pal: &theme::Palette, salt: &str, on: &mut bool, _w
     let painter = ui.painter_at(rect);
     // On = active tint + accent frame (2.9.45: accent is
     // a signal, not a slab); knob carries the accent.
-    let track = if *on { pal.active_bg } else { pal.inset_bg };
-    painter.rect_filled(rect, 14.0, track);
-    painter.rect_stroke(rect, 14.0, egui::Stroke::new(1.0_f32,
-        if *on { pal.accent } else { pal.border }), egui::StrokeKind::Inside);
-    // knob slides with a short animation
+    // Knob slides and track/frame/knob colours travel with
+    // it (2.10.19: colours used to snap while the knob was
+    // still moving, so the switch read as two animations).
     let t = ui.ctx().animate_value_with_time(
         ui.id().with(("switch-t", salt)),
         if *on { 1.0 } else { 0.0 },
-        0.12,
-    );
+        0.16,
+    ).clamp(0.0, 1.0);
+    painter.rect_filled(rect, 14.0, anim::blend(pal.inset_bg, pal.active_bg, t));
+    painter.rect_stroke(rect, 14.0, egui::Stroke::new(1.0_f32,
+        anim::blend(pal.border, pal.accent, t)), egui::StrokeKind::Inside);
     // Knob is a true circle (2.9.3): radius from track height
     // only, centre pixel-snapped, never stretched by layout.
     let knob_r = 11.0_f32; // constant: true circle, never derived from layout
@@ -296,7 +297,7 @@ fn switch_inner(ui: &mut Ui, pal: &theme::Palette, salt: &str, on: &mut bool, _w
         snap(rect.center().y),
     );
     painter.circle_filled(knob_c, knob_r,
-        if *on { pal.accent } else { pal.muted });
+        anim::blend(pal.muted, pal.accent, t));
     painter.circle_stroke(
         knob_c,
         knob_r,
@@ -312,6 +313,31 @@ fn switch_inner(ui: &mut Ui, pal: &theme::Palette, salt: &str, on: &mut bool, _w
         }
     }
     resp.clicked()
+}
+
+/// Drag value label on a slider knob (2.10.18, replacing
+/// the 2.10.17 drag sparkler -- that request was a typo):
+/// while dragging, a small label follows the knob showing
+/// the live value, so the number is at the hand and not
+/// only in the fixed pill at the right. Foreground layer
+/// so the bubble can float over the row above; bounds are
+/// the screen, so it clamps/flips instead of leaving the
+/// window. `fake` pins it for screenshots.
+fn slider_drag_label(
+    ui: &Ui,
+    pal: &theme::Palette,
+    knob_c: Pos2,
+    text: &str,
+    resp: &egui::Response,
+    fake: bool,
+) {
+    if !fake && !resp.dragged() { return; }
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("drag-label"),
+    ));
+    let bounds = ui.ctx().screen_rect();
+    anim::drag_label(&painter, knob_c, text, bounds, pal);
 }
 
 /// Value slider (2.9.27): drag the knob, click the track, or
@@ -413,6 +439,10 @@ fn value_slider(
         egui::FontId::proportional(13.0),
         if enabled { pal.text } else { pal.muted },
     );
+    if enabled {
+        slider_drag_label(ui, pal, knob_c,
+            &format!("{}{}", value, unit), &resp, false);
+    }
     changed
 }
 
@@ -487,6 +517,9 @@ fn hue_slider(ui: &mut Ui, pal: &theme::Palette, hue: &mut i64, width: f32) -> b
     let knob_c = Pos2::new(snap(track.left() + frac * track.width()), snap(rect.center().y));
     let rgb = accent_rgb_for_hue(*hue, pal.dark);
     let col = Color32::from_rgb(rgb.0, rgb.1, rgb.2);
+    // Screenshot fake (2.10.18): HLTERMINAL_DRAG_LABEL=1
+    // pins the drag value label on the hue knob.
+    let fake = std::env::var("HLTERMINAL_DRAG_LABEL").as_deref() == Ok("1");
     painter.circle_filled(knob_c, knob_r, col);
     painter.circle_stroke(knob_c, knob_r, egui::Stroke::new(2.0_f32, Color32::WHITE));
     painter.circle_stroke(knob_c, knob_r + 1.0, egui::Stroke::new(1.0_f32, pal.border));
@@ -502,6 +535,8 @@ fn hue_slider(ui: &mut Ui, pal: &theme::Palette, hue: &mut i64, width: f32) -> b
         egui::FontId::proportional(13.0),
         pal.text,
     );
+    slider_drag_label(ui, pal, knob_c,
+        &format!("{}°", clamp_hue(*hue)), &resp, fake);
     changed
 }
 
@@ -595,7 +630,8 @@ fn dropdown(
         let list_h = 8.0 + 32.0 * options.len() as f32;
         let (list0, _) = ui.allocate_exact_size(Vec2::new(total_w, list_h), Sense::hover());
         let list = list0.translate(Vec2::new(0.0, fx_dy));
-        let painter = ui.painter_at(list);
+        let painter = ui.painter_at(list.expand(14.0));
+        anim::soft_shadow(&painter, list, fx);
         painter.rect_filled(list, 8.0, pal.raised_bg);
         painter.rect_stroke(list, 8.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
         for (i, (value, label)) in options.iter().enumerate() {
@@ -605,16 +641,22 @@ fn dropdown(
             );
             let r = ui.interact(row_r, ui.id().with(("dropdown-opt", salt, i)), Sense::click());
             let active = *current == *value;
-            if r.hovered() {
-                painter.rect_filled(row_r, 6.0, pal.active_bg);
+            // Staggered cascade + eased hover (2.10.19).
+            let row_fx = anim::entrance_stagger((now - started) as f32, i);
+            let ht = anim::hover_t(ui.ctx(), r.id.with("row-hover"), r.hovered());
+            if ht > 0.01 {
+                let c = pal.active_bg;
+                painter.rect_filled(row_r, 6.0, Color32::from_rgba_unmultiplied(
+                    c.r(), c.g(), c.b(), (255.0 * ht * row_fx) as u8));
             }
+            let dx = -(1.0 - row_fx) * 6.0;
             if active {
                 theme::draw_check(&painter,
-                    Pos2::new(row_r.left() + 13.0, row_r.center().y),
+                    Pos2::new(row_r.left() + 13.0 + dx, row_r.center().y),
                     pal.accent, pal.bg);
             }
             painter.text(
-                Pos2::new(row_r.left() + 28.0, row_r.center().y),
+                Pos2::new(row_r.left() + 28.0 + dx, row_r.center().y),
                 egui::Align2::LEFT_CENTER,
                 *label,
                 egui::FontId::proportional(13.0),
@@ -699,6 +741,16 @@ fn hold_action_button(
         .0
         .map(|start| hyperliquid_terminal::settings::hold_progress(start, now))
         .unwrap_or(0.0);
+    // Screenshot fake (2.10.16): HLTERMINAL_HOLD_FRAC pins the
+    // charge effect mid-hold for preview shots, same pattern
+    // as the other faked states in app_new.
+    let progress = match std::env::var("HLTERMINAL_HOLD_FRAC")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+    {
+        Some(f) => f.clamp(0.0, 1.0),
+        _ => progress,
+    };
     // Unified hold surface (2.9.48): dark base, dark overlay
     // sweep, same as mode/version buttons.
     anim::hold_surface(&painter, rect, progress, accent_border, pal);

@@ -131,12 +131,15 @@ pub fn draw_volume(ui: &Ui, rect: Rect, candles: &[Candle], pal: &Palette, mode:
 
 /// Small wall-cell line chart with volume bars at the bottom (2 meshes).
 /// Mini candles for ticker hover card (2.10.12).
-pub fn draw_mini_candles(ui: &Ui, rect: Rect, candles: &[Candle], pal: &Palette) {
+pub fn draw_mini_candles(painter: &egui::Painter, rect: Rect, candles: &[Candle], pal: &Palette) {
     if candles.len() < 2 { return; }
     let hi = candles.iter().map(|c| c.high).fold(f64::MIN, f64::max);
     let lo = candles.iter().map(|c| c.low).fold(f64::MAX, f64::min);
     if !(hi > lo) { return; }
-    let p = ui.painter_at(rect);
+    // Caller passes the card's Foreground painter (2.10.14):
+    // drawing on the base ui layer put candles UNDER the
+    // opaque card fill, so the hover card showed no candles.
+    let p = painter.with_clip_rect(rect);
     let step = rect.width() / candles.len() as f32;
     let y = |v: f64| rect.bottom() - ((v - lo) / (hi - lo)) as f32 * rect.height();
     for (i, c) in candles.iter().enumerate() {
@@ -409,8 +412,13 @@ pub fn draw_focus(
                 pal.muted.r(), pal.muted.g(), pal.muted.b(), 190);
             crate::anim::dashed_line(&painter,
                 Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom()), line_col);
-            // OHLCV tooltip following the cursor, clamped in-bounds
+            // OHLCV tooltip following the cursor, clamped
+            // in-bounds. While panning (2.10.18) the big
+            // tooltip steps aside for the small drag label
+            // below -- same following-the-hand idea as the
+            // slider knob label, one drawing point.
             let c = &slice[idx];
+            if !resp.dragged() {
             let when = chrono::DateTime::from_timestamp_millis(c.ts)
                 .map(|d| d.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string())
                 .unwrap_or_default();
@@ -438,6 +446,19 @@ pub fn draw_focus(
                     font.clone(),
                     pal.text,
                 );
+            }
+            } else {
+                // Drag label (2.10.18): small bubble follows
+                // the pointer with the snapped candle's
+                // time + close, clamped inside the chart.
+                let span_ms = slice[slice.len() - 1].ts - slice[0].ts;
+                let fmt = if tf == "1d" { "%m-%d" }
+                    else if span_ms >= 2 * 24 * 3600 * 1000 { "%m-%d %H:%M" }
+                    else { "%H:%M" };
+                let label = format!("{}  {}",
+                    crate::fmt_ts_tz(c.ts, tz_min, fmt),
+                    hyperliquid_terminal::model::fmt_price(c.close));
+                crate::anim::drag_label(&painter, pos, &label, rect, pal);
             }
         }
     }

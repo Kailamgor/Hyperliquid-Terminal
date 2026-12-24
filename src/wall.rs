@@ -1,10 +1,11 @@
 //! Wall View cell: rank, coin, price, window % (points×TF), 24h % small,
 //! line chart and volume bars at the bottom.
 
+use crate::anim;
 use crate::chart;
 use crate::i18n::T;
 use crate::theme::Palette;
-use egui::{Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use hyperliquid_terminal::model::{fmt_pct, fmt_price, fmt_usd, window_change_pct, Candle, Market};
 
 #[derive(PartialEq, Clone, Copy)]
@@ -32,8 +33,12 @@ pub fn menu_item(
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(196.0, 30.0), Sense::click());
     let painter = ui.painter_at(rect);
-    if resp.hovered() {
-        painter.rect_filled(rect.shrink(2.0), 6.0, pal.active_bg);
+    // Hover fill fades in/out (2.10.19) instead of snapping.
+    let ht = anim::hover_t(ui.ctx(), resp.id.with("menu-hover"), resp.hovered());
+    if ht > 0.01 {
+        let c = pal.active_bg;
+        painter.rect_filled(rect.shrink(2.0), 6.0,
+            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (255.0 * ht) as u8));
     }
     let col = if accent { pal.accent } else { pal.text };
     let icon_col = if accent { pal.accent } else { pal.muted };
@@ -128,13 +133,15 @@ pub fn draw_cell(
     // 2.9.45: hover lifts the surface one step (cell ->
     // raised) with an accent frame exactly on the rect;
     // no drop shadow (one flat surface ladder everywhere).
-    let border = if resp.hovered() { pal.accent } else { pal.hairline };
-    let border_w = if resp.hovered() { 1.5_f32 } else { 1.0_f32 };
+    // Hover lift eases (2.10.19): surface, frame colour and
+    // frame width all travel together over 140ms; the frame
+    // stays exactly on the cell rect throughout.
+    let ht = anim::hover_t(ui.ctx(), resp.id.with("cell-hover"), resp.hovered());
     painter.rect(
         rect,
         8.0,
-        if resp.hovered() { pal.raised_bg } else { pal.cell_bg },
-        Stroke::new(border_w, border),
+        anim::blend(pal.cell_bg, pal.raised_bg, ht),
+        Stroke::new(1.0 + 0.5 * ht, anim::blend(pal.hairline, pal.accent, ht)),
         egui::StrokeKind::Inside,
     );
     let inner = rect.shrink(8.0);
@@ -201,13 +208,8 @@ pub fn draw_cell(
     }
     // 1m anomaly + rank move right of price (2.10.12).
     if inner.width() >= 190.0 && (signal.0.abs() >= 3 || signal.1.abs() >= 0.30) {
-        if signal.1.abs() >= 0.30 {
-            let (fr, _) = child2.allocate_exact_size(
-                Vec2::splat(14.0 * sc), egui::Sense::hover());
-            crate::theme::draw_flame(child2.painter(), fr.center(), 14.0 * sc,
-                (ui.ctx().input(|i| i.time) % 1.0) as f32);
-            ui.ctx().request_repaint();
-        }
+        // Flame icon removed (Yip): 1m anomaly is the
+        // border-beam glow frame + this 1m% text only.
         let mut label = format!("1m {:+.2}%", signal.1);
         if signal.0.abs() >= 3 {
             label += &format!(" {}{}", if signal.0 > 0 { "\u{25b2}" } else { "\u{25bc}" },
@@ -334,6 +336,15 @@ pub fn draw_cell(
             egui::FontId::proportional(13.0),
             pal.accent,
         );
+    }
+    // 1m anomaly glow frame (2.10.14): the border-beam light
+    // effect wraps the whole cell in the move colour; normal
+    // selection (cursor) stays the light/pale set instead.
+    if signal.1.abs() >= 0.30 {
+        let col = if signal.1 >= 0.0 { pal.up } else { pal.down };
+        crate::anim::border_beam_color(
+            &painter, rect, ui.ctx().input(|i| i.time), col);
+        ui.ctx().request_repaint();
     }
     let mut action = if resp.clicked() { CellAction::Open } else { CellAction::None };
     resp.context_menu(|ui| {

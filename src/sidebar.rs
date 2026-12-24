@@ -82,7 +82,7 @@ pub(crate) fn theme_icon_button(
 /// Layout concept only (card-style sidebar nav), written from scratch.
 pub(crate) fn nav_item(
     ui: &mut egui::Ui,
-    icon: &str,
+    icon: theme::NavIcon,
     label: &str,
     sub: Option<&str>,
     active: bool,
@@ -112,13 +112,9 @@ pub(crate) fn nav_item(
     }
     let fg = if active { pal.text } else { pal.muted };
     let icon_fg = if active { pal.accent } else { pal.faint };
-        painter.text(
-            Pos2::new(rect.left() + 14.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            icon,
-            egui::FontId::proportional(16.0),
-            icon_fg,
-        );
+        // Self-drawn vector icon (2.10.14), centred in the
+        // same 14..42 slot the old glyph occupied.
+        theme::draw_nav_icon(&painter, icon, Pos2::new(rect.left() + 22.0, rect.center().y), icon_fg);
         painter.text(
             Pos2::new(rect.left() + 42.0, rect.center().y),
             egui::Align2::LEFT_CENTER,

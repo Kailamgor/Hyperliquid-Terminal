@@ -162,21 +162,25 @@ impl App {
                     egui::Stroke::new(1.0_f32, pal.border),
                     egui::StrokeKind::Inside,
                 );
-                // loading skeleton: pulsing placeholder bars
-                let t = ui.input(|i| i.time) as f32;
-                let alpha = (90.0 + 60.0 * (t * 2.4).sin()) as u8;
+                // Loading skeleton (2.10.19 shimmer): a soft
+                // light band travels across each placeholder
+                // bar, phase-offset so bars cascade; replaces
+                // the in-place alpha pulse that read as blink.
+                let t = ui.input(|i| i.time);
                 let skel = egui::Color32::from_rgba_unmultiplied(
-                    pal.muted.r(), pal.muted.g(), pal.muted.b(), alpha,
+                    pal.muted.r(), pal.muted.g(), pal.muted.b(), 70,
                 );
                 let inner = rect.shrink(10.0);
                 for (j, wfrac) in [0.45f32, 0.65, 0.85].iter().enumerate() {
                     let y = inner.top() + 6.0 + j as f32 * 18.0;
-                    painter.rect_filled(
+                    crate::anim::shimmer_bar(
+                        &painter,
                         Rect::from_min_size(
                             Pos2::new(inner.left(), y),
                             Vec2::new(inner.width() * wfrac, 10.0),
                         ),
-                        4.0,
+                        t,
+                        j as f32 * 0.22 + (rect.min.x + rect.min.y) * 0.001,
                         skel,
                     );
                 }
@@ -268,10 +272,16 @@ impl App {
                         ),
                         Vec2::new(cell_w, cell_h),
                     );
+                    // Normal selection = light/pale set
+                    // (2.10.14): soft accent tint frame, the
+                    // strong glow beam is reserved for 1m
+                    // anomaly cells.
+                    let a = pal.accent;
                     ui.painter().rect_stroke(
-                        rect,
-                        8.0,
-                        egui::Stroke::new(2.5_f32, pal.accent),
+                        rect.shrink(0.75),
+                        7.25,
+                        egui::Stroke::new(1.5_f32,
+                            egui::Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 150)),
                         egui::StrokeKind::Inside,
                     );
                 }

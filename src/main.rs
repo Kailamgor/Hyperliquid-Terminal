@@ -197,6 +197,13 @@ pub(crate) struct App {
     /// so egui smooth-scroll deltas are not lumped into
     /// the 33ms ticker / 250ms idle repaint cadence.
     pub(crate) settings_scroll_until: Option<Instant>,
+    /// Smooth rendering gate (2.10.20): after a user action
+    /// the state/data apply immediately, but display-rate
+    /// smooth rendering (ticker tape / settings scroll)
+    /// only starts 300ms later, so rapid actions coalesce
+    /// instead of fighting the animation repaint loop.
+    /// None = smooth rendering already running.
+    pub(crate) smooth_render_at: Option<Instant>,
     /// Last theme/accent pushed into egui visuals, so preview
     /// and revert both re-apply without explicit call sites.
     pub(crate) applied_visuals: Option<(bool, i64)>,

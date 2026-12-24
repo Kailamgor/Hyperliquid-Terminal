@@ -195,17 +195,48 @@ impl eframe::App for App {
                     Some(Instant::now() + Duration::from_millis(400));
             }
         }
-        if self.settings_scroll_until
+        // Smooth rendering gate (2.10.20, Yip: user action,
+        // then 0.3s later start smooth rendering): a discrete
+        // action (click / key / wheel) applies immediately on
+        // this frame, but display-rate smooth rendering only
+        // begins 300ms after it. Actions inside the window do
+        // not push the deadline out, so continuous scrolling
+        // still gets smooth rendering 0.3s after it starts;
+        // rapid discrete actions coalesce into one smooth
+        // phase instead of each restarting the repaint loop.
+        let user_action = ctx.input(|i| {
+            i.pointer.any_pressed()
+                || i.raw_scroll_delta.y.abs() > 0.01
+                || i.raw_scroll_delta.x.abs() > 0.01
+                || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
+        });
+        let now = Instant::now();
+        if user_action && self.smooth_render_at.map(|t| now >= t).unwrap_or(true) {
+            self.smooth_render_at = Some(now + Duration::from_millis(300));
+        }
+        let smooth_ready = self.smooth_render_at.map(|t| now >= t).unwrap_or(true);
+        if smooth_ready {
+            self.smooth_render_at = None;
+        }
+        let wants_smooth = self.settings_scroll_until
             .map(|t| Instant::now() < t)
             .unwrap_or(false)
-        {
+            || (self.settings.ticker_enabled && !self.ticker.is_empty() && !self.ticker_hovered);
+        if wants_smooth && smooth_ready {
+            // Ticker / settings-scroll smoothness (2.10.11):
+            // repaint at display rate so motion is continuous
+            // instead of stepping at the idle cadence.
             ctx.request_repaint();
-        } else if self.settings.ticker_enabled && !self.ticker.is_empty() && !self.ticker_hovered {
-            // Ticker smoothness (2.10.11): at 33ms repaint the
-            // tape moved ~2px per frame and read as stepping
-            // cell by cell. Repaint at display rate while it
-            // scrolls so motion is continuous.
-            ctx.request_repaint();
+        } else if wants_smooth {
+            // Inside the 0.3s gate: keep the basic 33ms
+            // cadence (nothing freezes or jumps), and wake
+            // exactly when smooth rendering is due to start.
+            let wait = self.smooth_render_at
+                .map(|t| t.saturating_duration_since(now))
+                .unwrap_or(Duration::from_millis(250));
+            ctx.request_repaint_after(
+                wait.min(Duration::from_millis(33)).max(Duration::from_millis(1)),
+            );
         } else {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -1253,11 +1284,11 @@ impl eframe::App for App {
                     if pos > 0 {
                         ui.add_space(4.0);
                     }
-                    let (icon, label, sub, active): (&str, &str, Option<String>, bool) = match item {
-                        SidebarItem::Wall => ("▦", texts.wall, None, self.view == View::Wall),
-                        SidebarItem::List => ("☰", texts.list_mode, None, self.view == View::List),
-                        SidebarItem::Single => ("📈", texts.single_chart, Some(current_coin.clone()), self.view == View::Focus),
-                        SidebarItem::Mini => ("▣", texts.mini_mode, None, false),
+                    let (icon, label, sub, active): (theme::NavIcon, &str, Option<String>, bool) = match item {
+                        SidebarItem::Wall => (theme::NavIcon::Wall, texts.wall, None, self.view == View::Wall),
+                        SidebarItem::List => (theme::NavIcon::List, texts.list_mode, None, self.view == View::List),
+                        SidebarItem::Single => (theme::NavIcon::Single, texts.single_chart, Some(current_coin.clone()), self.view == View::Focus),
+                        SidebarItem::Mini => (theme::NavIcon::Mini, texts.mini_mode, None, false),
                     };
                     let (c, r, dragged, stopped, pointer) =
                         nav_item(ui, icon, label, sub.as_deref(), active, &pal, false);
@@ -1365,7 +1396,7 @@ impl eframe::App for App {
                     ui.add_space(4.0);
                 }
                 let (c, r, _, _, _) = nav_item(
-                    ui, "⚙", texts.settings, None,
+                    ui, theme::NavIcon::Settings, texts.settings, None,
                     self.view == View::Settings, &pal, false,
                 );
                 self.sidebar_item_rects.push(r);
@@ -1384,9 +1415,17 @@ impl eframe::App for App {
                     let y = anim::slide_toward(cur, target, dt);
                     if (y - target).abs() > 0.01 { ctx.request_repaint(); }
                     self.fx_nav_y = Some(y);
+                    // Stretch while travelling (2.10.19): the
+                    // bar elongates toward its target in
+                    // proportion to remaining distance and
+                    // settles back to 24px on arrival -- the
+                    // shared-element slide reads as motion,
+                    // not a teleporting dash.
+                    let stretch = ((target - y).abs() * 0.55).min(30.0);
+                    let bar_h = 24.0 + stretch;
                     let bar = Rect::from_min_size(
-                        Pos2::new(ar.left() + 4.0, y - 12.0),
-                        Vec2::new(3.0, 24.0));
+                        Pos2::new(ar.left() + 4.0, y - bar_h / 2.0),
+                        Vec2::new(3.0, bar_h));
                     ui.painter_at(bar.expand(2.0)).rect_filled(bar, 1.5, pal.accent);
                 }
                 let bottom_h = 210.0; // +version/update button (2.9.19)
@@ -1865,6 +1904,30 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| {
                 self.zone_rects[4] = Some(ui.max_rect());
+                // Page transition (2.10.19 audit: view switches
+                // were the last instant cut in the app): the
+                // incoming page fades in over the 180ms
+                // baseline. Opacity only -- layout, hit rects
+                // and data are live from the first frame, so
+                // fast Tab cycling never waits on animation.
+                {
+                    let now = ctx.input(|i| i.time);
+                    let key = match self.view {
+                        View::Wall => 0u8, View::Focus => 1,
+                        View::List => 2, View::Settings => 3,
+                    };
+                    let started: f64 = ctx.data_mut(|d| {
+                        let v = d.get_temp_mut_or_insert_with(
+                            egui::Id::new("fx_page"), || (key, now));
+                        if v.0 != key { *v = (key, now); }
+                        v.1
+                    });
+                    let fx = anim::entrance((now - started) as f32);
+                    if fx < 1.0 {
+                        ui.set_opacity(0.45 + 0.55 * fx);
+                        ctx.request_repaint();
+                    }
+                }
                 match self.view {
                     View::Wall => self.ui_wall(ui, &pal, &texts),
                     View::Focus => self.ui_focus(ui, &pal, &texts, live),

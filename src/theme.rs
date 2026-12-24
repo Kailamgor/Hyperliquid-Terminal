@@ -300,34 +300,6 @@ pub fn keycap(ui: &mut egui::Ui, pal: &Palette, key: &str) -> Rect {
     rect
 }
 
-/// Flame icon (2.10.12): layered vector flame in the app
-/// style (no emoji glyph -- tofu risk, style mismatch).
-/// Outer orange teardrop + inner yellow core, flicker by
-/// phase 0..1 (tip sway), drawn at any size.
-pub fn draw_flame(painter: &egui::Painter, center: Pos2, size: f32, phase: f32) {
-    let sway = (phase * std::f32::consts::TAU).sin() * size * 0.08;
-    let h = size; let w = size * 0.72;
-    let tip = Pos2::new(center.x + sway, center.y - h * 0.5);
-    let base = center.y + h * 0.42;
-    let mut outer = vec![tip];
-    for i in 1..=8 {
-        let t = i as f32 / 8.0;
-        let y = tip.y + (base - tip.y) * t;
-        let bulge = (t * std::f32::consts::PI).sin() * w * 0.5;
-        outer.push(Pos2::new(center.x + bulge, y));
-    }
-    for i in (1..8).rev() {
-        let t = i as f32 / 8.0;
-        let y = tip.y + (base - tip.y) * t;
-        let bulge = (t * std::f32::consts::PI).sin() * w * 0.5;
-        outer.push(Pos2::new(center.x - bulge, y));
-    }
-    painter.add(egui::Shape::convex_polygon(outer,
-        Color32::from_rgb(245, 124, 32), Stroke::NONE));
-    painter.circle_filled(Pos2::new(center.x, center.y + h * 0.18),
-        size * 0.20, Color32::from_rgb(255, 193, 7));
-}
-
 /// Wall grid icon (2.10.13): self-drawn vector version of
 /// the sidebar Wall (多圖牆) nav icon (the grid glyph),
 /// no font dependency. THE back-button icon app-wide --
@@ -350,6 +322,70 @@ pub fn draw_wall_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
              Pos2::new(rect.right() - 1.0, center.y + t)],
             Stroke::new(1.2_f32, color),
         );
+    }
+}
+
+
+/// Sidebar nav icons (2.10.14): self-drawn vectors in the
+/// same language as the Wall grid icon -- user: sidebar
+/// icons were never replaced (old font glyphs / emoji).
+/// No glyph/emoji dependency anywhere in the sidebar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NavIcon { Wall, List, Single, Settings, Mini }
+
+pub fn draw_nav_icon(painter: &egui::Painter, icon: NavIcon, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.6_f32, color);
+    match icon {
+        NavIcon::Wall => draw_wall_icon(painter, center, color),
+        NavIcon::List => {
+            // Three rows: dot + line, like list rows.
+            for i in -1..=1 {
+                let y = center.y + i as f32 * 5.5;
+                painter.circle_filled(Pos2::new(center.x - 6.5, y), 1.6, color);
+                painter.line_segment(
+                    [Pos2::new(center.x - 2.5, y), Pos2::new(center.x + 7.0, y)],
+                    stroke,
+                );
+            }
+        }
+        NavIcon::Single => {
+            // Three candles: wick + body, middle taller.
+            for (dx, top, bot) in [(-5.5, -3.0, 4.0), (0.0, -7.0, 2.0), (5.5, -5.0, 5.0)] {
+                let x = center.x + dx;
+                painter.line_segment(
+                    [Pos2::new(x, center.y + top - 2.0), Pos2::new(x, center.y + bot + 2.0)],
+                    Stroke::new(1.2_f32, color),
+                );
+                let body = Rect::from_min_max(
+                    Pos2::new(x - 2.0, center.y + top),
+                    Pos2::new(x + 2.0, center.y + bot),
+                );
+                painter.rect_filled(body, 1.0, color);
+            }
+        }
+        NavIcon::Settings => {
+            // Gear: ring + hub + eight teeth ticks.
+            painter.circle_stroke(center, 5.2, stroke);
+            painter.circle_filled(center, 1.8, color);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                let (sin, cos) = a.sin_cos();
+                painter.line_segment(
+                    [Pos2::new(center.x + cos * 6.2, center.y + sin * 6.2),
+                     Pos2::new(center.x + cos * 8.2, center.y + sin * 8.2)],
+                    stroke,
+                );
+            }
+        }
+        NavIcon::Mini => {
+            let rect = Rect::from_center_size(center, Vec2::splat(14.0));
+            painter.rect_stroke(rect, 3.0, stroke, egui::StrokeKind::Inside);
+            let block = Rect::from_min_max(
+                Pos2::new(rect.left() + 2.0, rect.top() + 2.0),
+                rect.center(),
+            );
+            painter.rect_filled(block, 1.5, color);
+        }
     }
 }
 

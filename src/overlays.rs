@@ -116,13 +116,7 @@ impl App {
                     ui.cursor().min,
                     Vec2::new(card_w, 176.0),
                 );
-                for (dy, alpha) in [(10.0, 46u8), (5.0, 64u8)] {
-                    ui.painter().rect_filled(
-                        approx.translate(Vec2::new(0.0, dy)),
-                        8.0,
-                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, alpha),
-                    );
-                }
+                anim::soft_shadow(ui.painter(), approx, fx);
                 egui::Frame::new()
                     .fill(pal.raised_bg)
                     .inner_margin(egui::Margin::same(20))
@@ -304,7 +298,7 @@ impl App {
         // 24h% right-aligned at +266 overlapped whenever the %
         // text was wider than ~54px (e.g. $715.1 / +19.10%).
         // Layout per item, left to right, all measured:
-        //   dot+coin | rank signal | flame+1m% | >=14 gap |
+        //   dot+coin | rank signal | 1m% (no flame icon) | >=14 gap |
         //   price | 10 gap | 24h% | 14 right pad
         // Width = max(280, needed) so short items keep the old
         // uniform look and long ones grow -- never overlap,
@@ -351,8 +345,7 @@ impl App {
                     if move1m.abs() >= 0.30 {
                         let text = format!("1m{:+.2}%", move1m);
                         let w = measure(&text, 10.5);
-                        // 10 gap + 17 flame slot + text
-                        cursor += 10.0 + 17.0 + w;
+                        cursor += 10.0 + w;
                         flame = Some((text, w));
                     }
                 }
@@ -463,16 +456,30 @@ impl App {
                     .hover_pos()
                     .map(|pos| cell.contains(pos))
                     .unwrap_or(false);
+                // Hover lift eases (2.10.19), same curve as
+                // Wall cells; geometry stays on the capsule.
+                let ht = anim::hover_t(ui.ctx(),
+                    egui::Id::new(("ticker-hover", &m.coin, copy)), hovered_cell);
                 painter.rect(
                     cell,
                     8.0,
-                    if hovered_cell { pal.hover_bg } else { pal.raised_bg },
+                    anim::blend(pal.raised_bg, pal.hover_bg, ht),
                     egui::Stroke::new(
                         1.0_f32,
-                        if hovered_cell { pal.accent } else { pal.border },
+                        anim::blend(pal.border, pal.accent, ht),
                     ),
                     egui::StrokeKind::Inside,
                 );
+                // 1m anomaly: border-beam glow frame on the
+                // capsule (flame icon removed, Yip).
+                if let Some((_, mv)) = self.ticker_signals.get(&m.coin) {
+                    if mv.abs() >= 0.30 {
+                        crate::anim::border_beam_color(&painter, cell,
+                            ui.ctx().input(|i| i.time),
+                            if *mv >= 0.0 { pal.up } else { pal.down });
+                        ui.ctx().request_repaint();
+                    }
+                }
                 painter.circle_filled(Pos2::new(x + 16.0, cy), 3.5, dot_col);
                 // full coin id keeps the xyz: prefix as source mark
                 painter.text(
@@ -497,18 +504,16 @@ impl App {
                     cursor += w;
                 }
                 if let Some((text, w)) = &lay.flame {
+                    // 1m% text only, flame icon removed;
+                    // anomaly glow is the cell frame beam.
                     cursor += 10.0;
-                    let phase = (ui.ctx().input(|i| i.time) % 1.0) as f32;
-                    theme::draw_flame(&painter,
-                        Pos2::new(cursor + 7.0, cy), 15.0, phase);
                     let up = self.ticker_signals.get(&m.coin)
                         .map(|(_, mv)| *mv >= 0.0).unwrap_or(true);
-                    painter.text(Pos2::new(cursor + 17.0, cy),
+                    painter.text(Pos2::new(cursor, cy),
                         egui::Align2::LEFT_CENTER, text,
                         egui::FontId::proportional(10.5),
                         if up { pal.up } else { pal.down });
-                    cursor += 17.0 + w;
-                    ui.ctx().request_repaint();
+                    cursor += w;
                 }
                 let _ = cursor; // width derivation guarantees >=14 gap
                 // Price / 24h% right-anchored as a pair with a
@@ -584,13 +589,7 @@ impl App {
                             if drank > 0 { "\u{25b2}" } else { "\u{25bc}" }, drank.abs());
                     }
                     line += &format!("  1m {:+.2}%", move1m);
-                    if move1m.abs() >= 0.30 {
-                        theme::draw_flame(&p,
-                            Pos2::new(card.left() + 18.0, card.top() + 40.0), 16.0,
-                            (ui.ctx().input(|i| i.time) % 1.0) as f32);
-                        ui.ctx().request_repaint();
-                    }
-                    p.text(Pos2::new(card.left() + 30.0, card.top() + 40.0),
+                    p.text(Pos2::new(card.left() + 12.0, card.top() + 40.0),
                         egui::Align2::LEFT_CENTER, line,
                         egui::FontId::proportional(12.0), pal.muted);
                     let chart_rect = Rect::from_min_max(
@@ -598,7 +597,7 @@ impl App {
                         Pos2::new(card.right() - 12.0, card.bottom() - 12.0));
                     if let Some(cs) = self.candles.get(&coin) {
                         let n = cs.len().min(60);
-                        chart::draw_mini_candles(ui, chart_rect, &cs[cs.len() - n..], pal);
+                        chart::draw_mini_candles(&p, chart_rect, &cs[cs.len() - n..], pal);
                     } else {
                         p.text(chart_rect.center(), egui::Align2::CENTER_CENTER,
                             if zh { "載入中…" } else { "Loading…" },
