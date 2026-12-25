@@ -18,13 +18,18 @@ impl App {
             .map(|p| avail_rect0.contains(p))
             .unwrap_or(false);
         if pointer_over_wall {
-            let raw_y = ui.ctx().input(|i| i.raw_scroll_delta.y);
-            if raw_y != 0.0 {
-                self.wheel_accum_px += raw_y;
+            // Smooth wheel (2.10.23): feed smooth_scroll_delta
+            // (one notch spread over frames) into the same
+            // accumulator, so points step gradually instead
+            // of jumping; clamp 60-180 unchanged.
+            let smooth_y = ui.ctx().input(|i| i.smooth_scroll_delta.y);
+            if smooth_y != 0.0 {
+                self.wheel_accum_px += smooth_y;
                 let (points, remainder) =
                     wall_wheel_points(self.settings.points, self.wheel_accum_px);
                 self.wheel_accum_px = remainder;
                 self.wheel_set_points(points);
+                ui.ctx().request_repaint();
             }
         }
         let avail_rect = ui.available_rect_before_wrap();
@@ -134,7 +139,14 @@ impl App {
                     pal,
                     texts,
                     self.pill_sync_ts,
-                    self.ticker_signals.get(&m.coin).copied().unwrap_or((0, 0.0)),
+                    // Preview hook: HLTERMINAL_ANOMALY=1 forces
+                    // 1m anomaly frames on cells 2/3 for shots.
+                    if std::env::var("HLTERMINAL_ANOMALY").as_deref() == Ok("1")
+                        && (i == 1 || i == 2) {
+                        (0, if i == 1 { 0.42 } else { -0.38 })
+                    } else {
+                        self.ticker_signals.get(&m.coin).copied().unwrap_or((0, 0.0))
+                    },
                 );
                 if cell_hover_ts.is_some() {
                     pill_hover = cell_hover_ts;

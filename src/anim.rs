@@ -158,36 +158,33 @@ pub fn hold_surface(painter: &egui::Painter, rect: Rect, frac: f32, accent_borde
     );
 }
 
-/// Checking wave (2.9.48, 2.10.11 calm -> agitated):
-/// progress 0..1 over the random 2-3s minimum. Starts as a
-/// slow shallow swell and builds: amplitude, frequency,
-/// speed and brightness all rise, a second harmonic chop
-/// fades in late, and the border breathing quickens — the
-/// button visibly gets restless before it completes.
+/// Checking wave (2.9.48; slowed 2.10.23, Yip: orb too
+/// fast, checking process 3-5s, let it move slowly):
+/// progress 0..1 over the random 3-5s minimum. One slow
+/// shallow swell the whole way -- no calm->agitated
+/// build-up, no late chop, border breathing slow. The
+/// thinking orb beside the label turns at a constant
+/// slow rate. Libraries.dev placement: the wait is known
+/// >=3s, so the orb may show from the start; it never
+/// covers the label text.
 pub fn checking_wave(painter: &egui::Painter, rect: Rect, time: f64, progress: f32, pal: &Palette) {
     let p = painter.with_clip_rect(rect.shrink(1.0));
     let a = pal.accent;
     let g = progress.clamp(0.0, 1.0);
-    let ease = g * g * (3.0 - 2.0 * g); // smoothstep build-up
-    let speed = 1.6 + 5.2 * ease;
-    let phase = (time * speed as f64) as f32;
+    // Slow phase: one swell travels the button in ~4s.
+    let phase = (time * 1.5) as f32;
     let waves = [
-        (2.2 + 4.6 * ease, 10.0 + 26.0 * ease, 5.0_f32, 0.0_f32),
-        (1.6 + 3.4 * ease, 40.0 + 90.0 * ease, 1.4, 0.7),
-        // Late chop: only appears in the last half.
-        (2.6 * (ease - 0.45).max(0.0) * 1.8, 70.0 * (ease - 0.45).max(0.0) * 1.8, 1.1, 1.9),
+        (2.6_f32, 16.0_f32, 5.0_f32, 0.0_f32),
+        (1.6, 44.0, 1.4, 0.9),
     ];
     for (amp, alpha, width, lag) in waves {
-        if amp < 0.05 || alpha < 1.0 { continue; }
         let steps = 64;
         let mut prev: Option<Pos2> = None;
         for i in 0..=steps {
             let u = i as f32 / steps as f32;
             let env = (u * std::f32::consts::PI).sin(); // calm at both edges
-            let freq = 3.4 + 5.4 * ease;
             let y = rect.center().y
-                + amp * env * (phase - lag + u * freq).sin()
-                + amp * 0.35 * ease * env * (phase * 1.7 - lag + u * freq * 2.3).sin();
+                + amp * env * (phase - lag + u * 3.2).sin();
             let pos = Pos2::new(rect.left() + 4.0 + u * (rect.width() - 8.0), y);
             if let Some(pr) = prev {
                 p.line_segment([pr, pos], Stroke::new(width, rgba(a, alpha)));
@@ -195,16 +192,16 @@ pub fn checking_wave(painter: &egui::Painter, rect: Rect, time: f64, progress: f
             prev = Some(pos);
         }
     }
-    // Thinking orb at the right end (2.10.15): dotted
-    // searching globe beside the label, clear of the text.
+    let _ = g;
+    // Thinking orb at the right end, slow constant turn.
     thinking_orb(painter, Pos2::new(rect.right() - 16.0, rect.center().y),
         8.0, time, progress, a);
-    // Border breathing quickens and brightens with agitation.
-    let breathe = 0.5 + 0.5 * (phase * (1.0 + ease)).sin();
+    // Border breathing, slow and shallow.
+    let breathe = 0.5 + 0.5 * (time * 1.5).sin() as f32;
     painter.rect_stroke(
         rect,
         8.0,
-        Stroke::new(1.0 + 0.8 * ease, rgba(a, 50.0 + 60.0 * ease + 110.0 * breathe * (0.4 + 0.6 * ease))),
+        Stroke::new(1.2_f32, rgba(a, 60.0 + 70.0 * breathe)),
         StrokeKind::Inside,
     );
 }
@@ -240,61 +237,147 @@ fn perimeter_point(rect: Rect, u: f32) -> (Pos2, Vec2) {
     (Pos2::new(rect.left(), rect.bottom() - d), Vec2::new(-1.0, 0.0))
 }
 
-/// Firework bursting from the button frame (2.9.48,
-/// 2.10.11 luxurious): three staggered waves of sparks
-/// from the whole perimeter — gold/accent/green/white/
-/// pink — with glow halos, long trails, star sparkles on
-/// the brightest heads and gravity fall. ~1.1s total
-/// (caller frac), still seeded/deterministic.
+/// Party popper (2.10.23, Yip: fireworks become a party
+/// popper, rough contrast; tail stuck on the button in
+/// his photo). Chunky paper confetti + streamers burst
+/// OUTWARD from the button frame: thick high-contrast
+/// rectangles and curled ribbons, seeded/deterministic,
+/// gravity fall, spin. Root-cause fixes for the stuck
+/// tail: (1) no long trails drawn back to the frame --
+/// pieces start outside the frame and only travel away,
+/// so nothing crosses or lingers on the button face;
+/// (2) alpha is fully zero by frac 0.88 (hard end, the
+/// caller clears state at 1.0 and repaints once more),
+/// so the last visible frame is already clean;
+/// (3) one burst, no staggered late waves restarting
+/// near the end. Effects fork by mode (2.10.23): dark =
+/// neon-bright pieces with a soft glow, light = matte
+/// Morandi-deep pieces, no glow, white pieces outlined
+/// by contrast against the tile. Same callers as the old
+/// border firework (checking done, settings restore);
+/// mode buttons still get none.
 pub fn border_firework(painter: &egui::Painter, rect: Rect, frac: f32, pal: &Palette) {
     let f = frac.clamp(0.0, 1.0);
-    let colors = [
-        pal.accent,
-        pal.up,
-        Color32::from_rgb(245, 197, 66),
-        Color32::WHITE,
-        Color32::from_rgb(244, 114, 182),
-    ];
-    // (wave delay, spark count, speed scale)
-    for (wave, delay, count, scale) in
-        [(0u32, 0.0_f32, 36u32, 1.0_f32), (1, 0.18, 28, 0.78), (2, 0.38, 20, 0.58)]
-    {
-        let lf = ((f - delay) / (1.0 - delay)).clamp(0.0, 1.0);
-        if lf <= 0.0 { continue; }
-        for i in 0..count {
-            let seed = wave * 1000 + i;
-            let u = (i as f32 + seed_rand(seed * 7 + 1) * 0.8) / count as f32;
-            let (origin, normal) = perimeter_point(rect, u);
-            let tangent = Vec2::new(-normal.y, normal.x);
-            let speed = (34.0 + 52.0 * seed_rand(seed * 13 + 5)) * scale;
-            let drift = (seed_rand(seed * 29 + 3) - 0.5) * 34.0;
-            let travel = speed * (1.0 - (1.0 - lf).powi(2));
-            let pos = origin
-                + normal * travel
-                + tangent * (drift * lf)
-                + Vec2::new(0.0, 26.0 * lf * lf);
-            let alpha = 245.0 * (1.0 - lf).powf(1.25);
-            let c = colors[((seed + wave) % 5) as usize];
-            let tail = origin
-                + normal * (travel * 0.62)
-                + tangent * (drift * lf * 0.62)
-                + Vec2::new(0.0, 26.0 * lf * lf * 0.62);
-            // Glow halo + trail + bright head.
-            painter.circle_filled(pos, 4.2 - 2.2 * lf, rgba(c, alpha * 0.16));
-            painter.line_segment([tail, pos], Stroke::new(1.3_f32, rgba(c, alpha * 0.55)));
-            painter.circle_filled(pos, 2.0 - 0.9 * lf, rgba(c, alpha));
-            // Star sparkle on every fifth head, late twinkle.
-            if i % 5 == 0 && lf > 0.25 {
-                let r = 3.0 + 3.0 * (lf * 9.0 + seed_rand(seed) * 6.28).sin().abs();
-                let sa = alpha * 0.7;
-                painter.line_segment(
-                    [pos + Vec2::new(-r, 0.0), pos + Vec2::new(r, 0.0)],
-                    Stroke::new(1.0_f32, rgba(c, sa)));
-                painter.line_segment(
-                    [pos + Vec2::new(0.0, -r), pos + Vec2::new(0.0, r)],
-                    Stroke::new(1.0_f32, rgba(c, sa)));
+    if f >= 0.88 { return; } // hard clean end
+    let fade = if f < 0.62 { 1.0 } else { 1.0 - (f - 0.62) / 0.26 };
+    let colors: [Color32; 6] = if pal.dark {
+        [
+            pal.accent,
+            Color32::from_rgb(0, 230, 170),   // HK neon green
+            Color32::from_rgb(255, 70, 130),  // neon pink
+            Color32::from_rgb(255, 200, 40),  // neon amber
+            Color32::from_rgb(80, 200, 255),  // neon cyan
+            Color32::WHITE,
+        ]
+    } else {
+        [
+            pal.accent,
+            Color32::from_rgb(122, 148, 116), // Morandi sage
+            Color32::from_rgb(178, 116, 108), // Morandi clay
+            Color32::from_rgb(196, 162, 92),  // Morandi ochre
+            Color32::from_rgb(104, 124, 152), // Morandi slate blue
+            Color32::from_rgb(70, 64, 58),    // rough dark contrast
+        ]
+    };
+    let count = 46u32;
+    for i in 0..count {
+        let seed = 7000 + i * 31;
+        let u = (i as f32 + seed_rand(seed + 1) * 0.9) / count as f32;
+        let (origin, normal) = perimeter_point(rect, u);
+        let tangent = Vec2::new(-normal.y, normal.x);
+        // Start just outside the frame, travel only outward.
+        let start = origin + normal * 3.0;
+        let speed = 36.0 + 50.0 * seed_rand(seed + 5);
+        let drift = (seed_rand(seed + 3) - 0.5) * 46.0;
+        // Ease-out travel + gravity: pop, then paper fall.
+        let travel = speed * (1.0 - (1.0 - f).powi(2));
+        let pos = start
+            + normal * travel
+            + tangent * (drift * f)
+            + Vec2::new(0.0, 58.0 * f * f);
+        let alpha = 255.0 * fade;
+        let c = colors[(i % 6) as usize];
+        if i % 3 == 2 {
+            // Streamer: short curled ribbon trailing AWAY
+            // from the frame (behind the piece, never back
+            // to the button), drawn as 3 chunky segments.
+            let dir = (normal * 0.7 + tangent * (drift / 60.0)
+                + Vec2::new(0.0, 0.55)).normalized();
+            let side = Vec2::new(-dir.y, dir.x);
+            let curl = 3.2 * (f * 9.0 + seed_rand(seed + 7) * 6.28).sin();
+            let p1 = pos - dir * 7.0 + side * curl;
+            let p2 = pos - dir * 14.0 - side * curl;
+            if pal.dark {
+                painter.line_segment([p2, p1], Stroke::new(5.0_f32, rgba(c, alpha * 0.22)));
             }
+            painter.line_segment([p2, p1], Stroke::new(3.0_f32, rgba(c, alpha)));
+            painter.line_segment([p1, pos], Stroke::new(3.0_f32, rgba(c, alpha)));
+        } else {
+            // Confetti: chunky spinning paper rectangle.
+            let ang = seed_rand(seed + 9) * 6.28 + f * (5.0 + 6.0 * seed_rand(seed + 11));
+            let (sa, ca) = ang.sin_cos();
+            let hw = 3.4 + 2.2 * seed_rand(seed + 13);
+            let hh = 1.7 + 1.1 * seed_rand(seed + 15);
+            let corners: Vec<Pos2> = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
+                .iter()
+                .map(|(x, y)| pos + Vec2::new(x * ca - y * sa, x * sa + y * ca))
+                .collect();
+            if pal.dark {
+                painter.circle_filled(pos, hw * 1.15, rgba(c, alpha * 0.16));
+            }
+            painter.add(egui::Shape::convex_polygon(
+                corners, rgba(c, alpha), Stroke::NONE));
         }
+    }
+}
+
+/// 1m anomaly frame (2.10.23, Yip: glowing/flashing frame,
+/// NOT flowing light -- replaces the travelling border
+/// beam on Wall cells and ticker capsules; Dock showing
+/// keeps its beam, that is a progress signal not 1m).
+/// The WHOLE frame glows and flashes in the move colour;
+/// no head travels around it. Effects fork by mode:
+/// dark = Hong Kong neon (layered outer glow + bright
+/// core, flash ~1.4Hz), light = inverse matte frame
+/// (thick deep move-colour frame + white inner frame +
+/// faint inverse wash, same flash, no glow -- Morandi
+/// tiles stay calm). Radius 8, frame on the rect edge.
+pub fn anomaly_frame(painter: &egui::Painter, rect: Rect, time: f64, color: Color32, dark: bool) {
+    // Flash: smooth pulse, never fully off (still readable
+    // as "this cell is the anomaly" at the trough).
+    let pulse = 0.5 + 0.5 * (time * 8.8).sin() as f32; // ~1.4Hz
+    let frame = rect.shrink(0.75);
+    if dark {
+        // Neon glow layers outside-in, then bright core.
+        for (grow, width, alpha) in [
+            (2.5_f32, 5.0_f32, 26.0 + 40.0 * pulse),
+            (1.2, 3.2, 60.0 + 80.0 * pulse),
+        ] {
+            painter.rect_stroke(
+                frame.expand(grow), 8.0 + grow,
+                Stroke::new(width, rgba(color, alpha)),
+                StrokeKind::Inside,
+            );
+        }
+        painter.rect_stroke(
+            frame, 8.0,
+            Stroke::new(2.0_f32, rgba(blend(color, Color32::WHITE, 0.35 * pulse),
+                190.0 + 65.0 * pulse)),
+            StrokeKind::Inside,
+        );
+    } else {
+        // Inverse: deep frame + white inner line + wash.
+        painter.rect_filled(frame, 8.0, rgba(color, 16.0 + 22.0 * pulse));
+        painter.rect_stroke(
+            frame, 8.0,
+            Stroke::new(2.6_f32, rgba(color, 170.0 + 85.0 * pulse)),
+            StrokeKind::Inside,
+        );
+        painter.rect_stroke(
+            frame.shrink(2.6), 6.0,
+            Stroke::new(1.4_f32, rgba(Color32::WHITE, 150.0 + 90.0 * pulse)),
+            StrokeKind::Inside,
+        );
     }
 }
 
@@ -453,14 +536,14 @@ pub fn border_beam_color(painter: &egui::Painter, rect: Rect, time: f64, color: 
 /// Thinking orb (2.10.15, Libraries.dev Thinking orbs
 /// pattern, "searching" state): dotted globe with a scan
 /// meridian sweeping it, beside the Checking label. Only
-/// for waits >=2s (Checking runs a random 2-3s minimum);
-/// dot size/alpha follow sphere depth, rotation and
-/// brightness build with progress (calm -> agitated, same
-/// build-up as the checking wave behind it).
+/// for waits >=2s (Checking runs a random 3-5s process,
+/// 2.10.23); dot size/alpha follow sphere depth, rotation
+/// is a slow constant turn the whole way (Yip: orb too
+/// fast, let it move slowly) -- no speed build-up.
 pub fn thinking_orb(painter: &egui::Painter, center: Pos2, radius: f32, time: f64, progress: f32, color: Color32) {
     let g = progress.clamp(0.0, 1.0);
     let ease = g * g * (3.0 - 2.0 * g);
-    let rot = (time * (1.1 + 2.6 * ease as f64)) as f32;
+    let rot = (time * 0.45) as f32; // slow constant turn (2.10.23)
     let tilt = 0.42_f32;
     let (st, ct) = tilt.sin_cos();
     // Latitude rings x longitude points on a unit sphere.
@@ -478,7 +561,7 @@ pub fn thinking_orb(painter: &egui::Painter, center: Pos2, radius: f32, time: f6
             let depth = (z2 + 1.0) / 2.0; // 0 back, 1 front
             // Scan meridian: longitude band near the sweep
             // phase lights up brighter/larger.
-            let scan = ((lon - rot * 1.7).rem_euclid(std::f32::consts::TAU)
+            let scan = ((lon - rot * 1.3).rem_euclid(std::f32::consts::TAU)
                 - std::f32::consts::PI).abs();
             let scan_g = (1.0 - scan / 0.55).clamp(0.0, 1.0);
             let alpha = (36.0 + 150.0 * depth + 90.0 * scan_g * depth)

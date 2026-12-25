@@ -2034,13 +2034,14 @@ pub fn move_sidebar_item(order:&mut Vec<SidebarItem>, from:usize, to:usize){
     order.insert(to,item);
 }
 
-/// Tab directly cycles sidebar pages (2.9.6): one short tap
-/// switches page immediately — Wall -> List -> Single ->
-/// Settings -> Wall — following the user's sidebar drag order
-/// for the three mode pages (Mini is a window state, not a
-/// page, so it is skipped; Settings is pinned last). Shift+Tab
-/// walks backwards. No sidebar-focus/Enter step any more;
-/// hold Tab still shows the cheatsheet.
+/// Tab directly cycles sidebar pages (2.9.6; 2.10.23
+/// Settings back in the loop -- Yip: settings now apply
+/// immediately, so Tab can enter Settings again):
+/// Wall -> List -> Single -> Settings -> Wall, following
+/// the user's sidebar drag order for the three mode pages
+/// (Mini is a window state, not a page, skipped; Settings
+/// is pinned last). Shift+Tab walks backwards. Hold Tab
+/// shows the cheatsheet on every page, Settings included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TabPage { Wall, List, Single, Settings }
 pub fn tab_cycle_page(order: &[SidebarItem], cur: TabPage, dir: i32) -> TabPage {
@@ -2056,6 +2057,22 @@ pub fn tab_cycle_page(order: &[SidebarItem], cur: TabPage, dir: i32) -> TabPage 
     pages.push(TabPage::Settings);
     let i = pages.iter().position(|p| *p == cur).unwrap_or(0) as i32;
     pages[(i + dir).rem_euclid(pages.len() as i32) as usize]
+}
+
+/// Smooth wheel stepping (2.10.23, Yip: wheel behaviour
+/// smooth): callers feed egui's smooth_scroll_delta --
+/// which spreads one notch over several frames -- into a
+/// fractional accumulator; whole steps are emitted as the
+/// accumulated travel crosses each threshold, the remainder
+/// is kept. A fast flick therefore steps gradually over
+/// consecutive frames instead of jumping several steps in
+/// one frame, and a slow trackpad drag still adds up to a
+/// step. End stops stay with the callers (clamp), exactly
+/// as before. Returns (steps, remainder).
+pub fn wheel_steps(accum: f32, delta: f32, threshold: f32) -> (i32, f32) {
+    let total = accum + delta;
+    let steps = (total / threshold).trunc() as i32;
+    (steps, total - steps as f32 * threshold)
 }
 
 /// Sidebar wheel page step (2.9.17): same page order as Tab
@@ -2234,7 +2251,8 @@ mod focus_loop_tests {
     #[test]
     fn tab_cycles_sidebar_pages_directly() {
         let o = SidebarItem::DEFAULT_ORDER;
-        // Forward: Wall -> List -> Single -> Settings -> Wall.
+        // Forward: Wall -> List -> Single -> Wall (2.10.22:
+        // Settings is NOT in the Tab loop; Ctrl+Esc opens it).
         assert_eq!(tab_cycle_page(&o, TabPage::Wall, 1), TabPage::List);
         assert_eq!(tab_cycle_page(&o, TabPage::List, 1), TabPage::Single);
         assert_eq!(tab_cycle_page(&o, TabPage::Single, 1), TabPage::Settings);
@@ -2242,6 +2260,7 @@ mod focus_loop_tests {
         // Shift+Tab backwards, closed loop both ways.
         assert_eq!(tab_cycle_page(&o, TabPage::Wall, -1), TabPage::Settings);
         assert_eq!(tab_cycle_page(&o, TabPage::Settings, -1), TabPage::Single);
+        assert_eq!(tab_cycle_page(&o, TabPage::Single, -1), TabPage::List);
         let mut p = TabPage::Wall;
         for _ in 0..4 { p = tab_cycle_page(&o, p, 1); }
         assert_eq!(p, TabPage::Wall);
@@ -2267,6 +2286,18 @@ mod focus_loop_tests {
         assert_eq!(GridMode::Grid2x4.stepped(1), GridMode::Grid2x4);
         assert_eq!(GridMode::Grid2x4.stepped(-1), GridMode::Grid2x2);
         assert_eq!(GridMode::Wall24.stepped(99), GridMode::Grid2x4);
+        // Smooth wheel (2.10.23): small per-frame deltas add
+        // up to a step; a big flick emits whole steps and
+        // keeps the remainder; reverse travel unwinds it.
+        let (s, r) = wheel_steps(0.0, 13.0, 40.0);
+        assert_eq!((s, r), (0, 13.0));
+        let (s, r) = wheel_steps(r, 13.0, 40.0);
+        assert_eq!((s, r), (0, 26.0));
+        let (s, r) = wheel_steps(r, 14.0, 40.0);
+        assert_eq!((s, r), (1, 0.0));
+        assert_eq!(wheel_steps(0.0, 95.0, 40.0), (2, 15.0));
+        assert_eq!(wheel_steps(15.0, -55.0, 40.0), (-1, 0.0));
+        assert_eq!(wheel_steps(0.0, -39.0, 40.0), (0, -39.0));
     }
 
     #[test]

@@ -878,26 +878,30 @@ fn draw_column(
         .weak(),
     );
     ui.add_space(8.0);
+    // Immediate apply (2.10.23): Back leaves directly,
+    // Restore returns to the entry snapshot, third cell is
+    // a status indicator -- there is no confirm step.
+    // `dirty` now means "differs from entry snapshot".
     let (back, restore, confirm) = match (s.lang, dirty) {
         (Lang::Zh, true) => (
-            ("返回", "撳返回，未確認會還原"),
-            ("復原", "撳復原未確認改動"),
-            ("長按確認保存", "預覽中，離開唔保存會還原"),
+            ("返回", "改動已即時套用"),
+            ("復原", "還原入頁前設定"),
+            ("已即時套用", "改完即保存，唔使確認"),
         ),
         (Lang::Zh, false) => (
-            ("返回", "撳返回"),
-            ("復原", "冇未確認改動"),
-            ("已套用", "冇未確認改動"),
+            ("返回", "改動已即時套用"),
+            ("復原", "同入頁前一樣"),
+            ("已即時套用", "改完即保存，唔使確認"),
         ),
         (Lang::En, true) => (
-            ("Back", "Click to go back; edits revert"),
-            ("Restore", "Click to restore edits"),
-            ("Hold to confirm", "Previewing; leaving reverts"),
+            ("Back", "Changes applied instantly"),
+            ("Restore", "Back to entry settings"),
+            ("Applied instantly", "Saved on edit, no confirm"),
         ),
         (Lang::En, false) => (
-            ("Back", "Click to go back"),
-            ("Restore", "No unconfirmed changes"),
-            ("Applied", "No unconfirmed changes"),
+            ("Back", "Changes applied instantly"),
+            ("Restore", "Same as on entry"),
+            ("Applied instantly", "Saved on edit, no confirm"),
         ),
     };
     // Reserve the fixed bottom action row (38 + gaps) so the
@@ -1224,9 +1228,9 @@ fn draw_column(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.add_space(((bar_w - group_w) / 2.0).max(0.0));
-        // Back / Restore: click opens the confirm popup
-        // (2.10.3, hold cancelled for both). Confirm stays
-        // hold-to-save.
+        // Back leaves directly, Restore re-applies the
+        // entry snapshot, third cell only reports status
+        // (2.10.23 immediate apply, no popup, no hold).
         // Back uses the unified Wall back-button language
         // (2.10.13): same surface/Wall grid icon as Single back-to-Wall,
         // not the dark hold surface Restore/Confirm keep.
@@ -1236,9 +1240,8 @@ fn draw_column(
         if click_action_button(ui, &pal, restore.0, restore.1, dirty, btn_w) {
             action = SettingsAction::Restore;
         }
-        confirmed = hold_action_button(
-            ui, &pal, "settings-hold-confirm", confirm.0, confirm.1, dirty, dirty, btn_w,
-        );
+        let _ = click_action_button(ui, &pal, confirm.0, confirm.1, false, btn_w);
+        confirmed = false;
     });
     (changed, confirmed, action)
 }

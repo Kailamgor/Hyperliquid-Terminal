@@ -11,9 +11,11 @@ impl App {
         let old_points = self.settings.points;
         let old_scope = self.settings.default_scope;
         let old_tf = self.settings.default_tf.clone();
-        // Draft + live preview (2.9.27): edits preview on the
-        // page immediately (visual fields), Hold to confirm
-        // saves everything, leaving unconfirmed reverts.
+        // Immediate apply (2.10.23, Yip: 改動即套用): the
+        // draft is only an edit buffer; every edit applies
+        // to the live settings and saves to DB in the same
+        // frame. No OK/Cancel/Apply, no leave popup. The
+        // backup is the entry snapshot Restore returns to.
         if self.settings_draft.is_none() {
             self.settings_draft = Some(self.settings.clone());
             self.settings_backup = Some(self.settings.clone());
@@ -43,33 +45,25 @@ impl App {
             })
             .collect();
         let draft = self.settings_draft.as_mut().unwrap();
-        let (edited, confirmed, action) =
+        let (edited, _confirmed, action) =
             settings_ui::draw(ui, &applied, draft, texts, &db_path, rows, db_size, &monitors);
         if edited {
+            // Apply + save now (2.10.23). Side effects that
+            // used to wait for Hold-to-confirm run here too:
+            // points refetch, default scope/TF switch live.
             let draft_now = self.settings_draft.clone().unwrap();
-            self.settings.apply_preview_fields(&draft_now);
-        }
-        if confirmed && applied.page_draft_dirty(self.settings_draft.as_ref().unwrap()) {
-            // Border firework from the confirm button (2.9.48).
-            if let Some(r) = ui.ctx().data(|d| {
-                d.get_temp::<Rect>(egui::Id::new("settings-hold-confirm-rect"))
-            }) {
-                self.firework = Some((Instant::now(), r));
-            }
-            let draft = self.settings_draft.clone().unwrap();
-            let draft = &draft;
-            self.settings.apply_page_draft(draft);
+            self.settings.apply_page_draft(&draft_now);
             self.settings.save(&self.db);
             self.saved_at = Some(Instant::now());
             theme::apply(ctx, theme::resolve_dark(self.settings.theme), self.settings.accent_hue);
-            // font size eases toward its target in update()
-            // points change applies immediately: slice from DB / refetch
             if self.settings.points != old_points {
                 let pts = self.settings.points;
                 self.settings.points = old_points;
                 self.set_points(pts);
+                if let Some(d) = self.settings_draft.as_mut() {
+                    d.points = self.settings.points;
+                }
             }
-            // default scope/tf also switch the current view right away
             if self.settings.default_scope != old_scope {
                 self.scope = self.settings.default_scope;
                 self.on_scope_or_tf_changed();
@@ -78,7 +72,6 @@ impl App {
                 self.tf = self.settings.default_tf.clone();
                 self.on_scope_or_tf_changed();
             }
-            self.settings_backup = Some(self.settings.clone());
         }
         match action {
             SettingsAction::ClearData => {
@@ -93,17 +86,21 @@ impl App {
             }
             SettingsAction::ExportCsv => self.export_csv(),
             SettingsAction::Back => {
-                // Back click (2.10.3): popup first, confirm
-                // leaves to the entry page.
+                // Back (2.10.23): straight to the entry page,
+                // edits already applied -- no popup.
                 let target = self.settings_return_view;
-                self.open_settings_return_popup(target);
+                self.switch_view(target);
             }
             SettingsAction::Restore => {
-                // Restore click (2.10.3): same popup, restore
-                // flavour; confirm discards the draft.
-                self.settings_popup_restore = true;
-                self.settings_return_sel_right = false;
-                self.settings_return_popup = true;
+                // Restore (2.10.23): re-apply the entry
+                // snapshot immediately, stay on the page.
+                if let Some(backup) = self.settings_backup.clone() {
+                    self.settings_draft = Some(backup.clone());
+                    self.settings.apply_page_draft(&backup);
+                    self.settings.save(&self.db);
+                    self.saved_at = Some(Instant::now());
+                    theme::apply(ctx, theme::resolve_dark(self.settings.theme), self.settings.accent_hue);
+                }
             }
             SettingsAction::None => {}
         }

@@ -64,10 +64,13 @@ impl App {
             ),
             egui::StrokeKind::Inside,
         );
+        // Smooth wheel (2.10.23): smooth_scroll_delta spreads
+        // a notch over frames; wheel_steps emits whole steps
+        // as travel accumulates (end stops in apply_zone_steps).
         let (raw_x, raw_y, shift) = ui.ctx().input(|i| {
             (
-                i.raw_scroll_delta.x,
-                i.raw_scroll_delta.y,
+                i.smooth_scroll_delta.x,
+                i.smooth_scroll_delta.y,
                 i.modifiers.shift,
             )
         });
@@ -98,11 +101,10 @@ impl App {
         if self.toolbar_wheel.0 != zone {
             self.toolbar_wheel = (zone, 0.0);
         }
-        self.toolbar_wheel.1 += next_px;
-        let mut steps = (self.toolbar_wheel.1 / 40.0).trunc() as i32;
-        if steps != 0 {
-            self.toolbar_wheel.1 -= steps as f32 * 40.0;
-        }
+        let (mut steps, remainder) =
+            wheel_steps(self.toolbar_wheel.1, next_px, 40.0);
+        self.toolbar_wheel.1 = remainder;
+        ui.ctx().request_repaint();
         // Points zone syncs with the Wall wheel (2.9.7): reversed
         // direction, 10 points per notch. Single (Focus) shown
         // candles keep the old ±1 direction/step untouched.

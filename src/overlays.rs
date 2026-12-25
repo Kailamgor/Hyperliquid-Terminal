@@ -70,143 +70,14 @@ impl App {
     }
 
 
-    /// Settings confirm popup (2.10.3): drawn in BOTH Dock
-    /// and Dashboard — the 2.10.1 block sat inside the mini
-    /// branch only, so in Dashboard the popup state flipped
-    /// but nothing ever appeared. Left choice (返回/復原)
-    /// is the default selection, right 留低 stays;
-    /// Left/Right + Enter handled in frame.rs.
-    pub(crate) fn ui_settings_return_popup(&mut self, ctx: &egui::Context, pal: &theme::Palette) {
-        if !self.settings_return_popup {
-            ctx.data_mut(|d| d.remove::<f64>(egui::Id::new("fx_popup")));
-            return;
-        }
-        // Entrance pop (2.10.5): rises 8px + fades in.
-        let now = ctx.input(|i| i.time);
-        let started: f64 = ctx.data_mut(|d| {
-            *d.get_temp_mut_or_insert_with(egui::Id::new("fx_popup"), || now)
-        });
-        let fx = anim::entrance((now - started) as f32);
-        if fx < 1.0 { ctx.request_repaint(); }
-        let zh = self.settings.lang == Lang::Zh;
-        let restore = self.settings_popup_restore;
-        let mut choice: Option<bool> = None; // false=confirm true=留低
-        // Scrim (2.10.11 質感+): dim everything behind so the
-        // popup reads as a raised layer, not a floating box.
-        let screen = ctx.screen_rect();
-        let scrim = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::new("fx_popup_scrim"),
-        ));
-        scrim.rect_filled(
-            screen,
-            0.0,
-            egui::Color32::from_rgba_unmultiplied(4, 8, 14, (120.0 * fx) as u8),
-        );
-        egui::Area::new(egui::Id::new("settings_return_popup"))
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, (1.0 - fx) * 8.0))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                ui.set_opacity(0.35 + 0.65 * fx);
-                // Soft shadow: two offset rounded rects behind
-                // the card (egui has no blur; layered alpha
-                // reads as elevation without a hard edge).
-                let card_w = 348.0;
-                let approx = Rect::from_min_size(
-                    ui.cursor().min,
-                    Vec2::new(card_w, 176.0),
-                );
-                anim::soft_shadow(ui.painter(), approx, fx);
-                egui::Frame::new()
-                    .fill(pal.raised_bg)
-                    .inner_margin(egui::Margin::same(20))
-                    .stroke(egui::Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(8.0)
-                    .show(ui, |ui| {
-                        ui.set_width(card_w - 40.0);
-                        // Accent hairline + title row.
-                        ui.horizontal(|ui| {
-                            let (bar, _) = ui.allocate_exact_size(
-                                Vec2::new(3.0, 20.0), egui::Sense::hover());
-                            ui.painter().rect_filled(bar, 1.5, pal.accent);
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(if restore {
-                                if zh { "復原改動" } else { "Restore changes" }
-                            } else if zh { "離開設定" } else { "Leave Settings" })
-                                .strong().size(16.0).color(pal.text));
-                        });
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(if restore {
-                            if zh { "未確認改動會棄掉，還原做已保存版本。" }
-                            else { "Unconfirmed changes will be discarded." }
-                        } else if zh {
-                            "未確認改動會還原。"
-                        } else {
-                            "Unconfirmed changes will revert."
-                        }).color(pal.muted).size(13.0));
-                        ui.add_space(16.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            // Unified back button (2.10.13): the
-                            // return choice is the same Wall
-                            // back-button surface/Wall grid icon as
-                            // Single + Settings Back; Stay shares
-                            // the surface, no arrow.
-                            let back_label = if restore {
-                                if zh { "復原" } else { "Restore" }
-                            } else if zh { "返回" } else { "Back" };
-                            if theme::back_action_button(
-                                ui, pal, back_label, "", 149.0, 38.0,
-                                !self.settings_return_sel_right,
-                            ) {
-                                choice = Some(false);
-                            }
-                            let (rect, resp) = ui.allocate_exact_size(
-                                Vec2::new(149.0, 38.0), egui::Sense::click());
-                            let selected = self.settings_return_sel_right;
-                            theme::back_button_surface(
-                                ui.painter(), rect, pal, resp.hovered(), selected);
-                            ui.painter().text(
-                                rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                if zh { "留低" } else { "Stay" },
-                                egui::FontId::proportional(14.0),
-                                if resp.hovered() || selected {
-                                    pal.accent
-                                } else {
-                                    pal.text
-                                },
-                            );
-                            if resp.clicked() {
-                                choice = Some(true);
-                            }
-                        });
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            for chip in if zh {
-                                ["←", "→", "選擇", "Enter", "確認"]
-                            } else {
-                                ["Left", "Right", "select", "Enter", "confirm"]
-                            } {
-                                let is_key = matches!(chip, "←" | "→" | "Enter" | "Left" | "Right");
-                                if is_key {
-                                    theme::keycap(ui, pal, chip);
-                                } else {
-                                    ui.label(RichText::new(chip).color(pal.faint).size(11.0));
-                                }
-                            }
-                        });
-                    });
-            });
-        if let Some(right) = choice {
-            if right {
-                self.settings_return_popup = false;
-                self.settings_popup_restore = false;
-            } else {
-                self.confirm_settings_popup();
-            }
-        }
+    /// Settings leave popup: REMOVED in 2.10.23 (Yip:
+    /// changes apply immediately, no leave confirmation /
+    /// scrim blocking exit). Kept as a no-op so the two
+    /// draw call sites (Dashboard + Dock) stay harmless;
+    /// the state flags are forced off here every frame.
+    pub(crate) fn ui_settings_return_popup(&mut self, _ctx: &egui::Context, _pal: &theme::Palette) {
+        self.settings_return_popup = false;
+        self.settings_popup_restore = false;
     }
 
     /// Cheatsheet overlay: shown while Tab is held
@@ -227,8 +98,8 @@ impl App {
             ("打字母", "搜尋；功能鍵連打第二字搜尋", "Search; 2nd letter searches"),
             ("L / P", "多圖牆↔列表 / 自動滾動", "Wall/List / auto scroll"),
             ("Space / M", "Dock／Dashboard", "Dock / Dashboard"),
-            ("Tab / Shift+Tab", "直接切側欄頁面／反向", "Cycle sidebar pages / back"),
-            ("長按 Esc", "入設定頁", "Hold: Settings"),
+            ("Tab / Shift+Tab", "切頁 Wall/List/Single/設定", "Cycle Wall/List/Single/Settings"),
+            ("Ctrl+Esc", "入設定頁（Tab/F4/長按 Esc 亦可）", "Settings (Tab/F4/hold Esc too)"),
             ("F1–F4", "多圖牆/列表/單圖/設定", "Wall/List/Single/Settings"),
             ("+ / −", "折點 ±10（60–180）", "Points +/-10 (60-180)"),
             ("滾輪", "多圖牆折點上−10下+10 / 單圖縮放", "Wall points up-10/down+10 / zoom"),
@@ -351,7 +222,7 @@ impl App {
                 }
                 let price = fmt_price(m.price);
                 let price_w = measure(&price, 12.0);
-                let pct = fmt_pct(m.change_24h_pct());
+                let pct = format!("24h {}", fmt_pct(m.change_24h_pct())); // labelled (2.10.23: Yip asked is it 24h?)
                 let pct_w = measure(&pct, 11.5);
                 let needed = cursor + 14.0 + price_w + 10.0 + pct_w + 14.0;
                 TickLayout {
@@ -387,10 +258,12 @@ impl App {
         // wheel over the Wall still fine-tunes points. Auto-scroll
         // is paused while hovered, resumes on leave.
         if self.ticker_hovered && total_w > rect.width() {
+            // Smooth wheel (2.10.23): manual tape scroll
+            // follows the smooth delta, no notch jumps.
             let (raw_x, raw_y, shift) = ui.ctx().input(|i| {
                 (
-                    i.raw_scroll_delta.x,
-                    i.raw_scroll_delta.y,
+                    i.smooth_scroll_delta.x,
+                    i.smooth_scroll_delta.y,
                     i.modifiers.shift,
                 )
             });
@@ -470,13 +343,15 @@ impl App {
                     ),
                     egui::StrokeKind::Inside,
                 );
-                // 1m anomaly: border-beam glow frame on the
-                // capsule (flame icon removed, Yip).
+                // 1m anomaly (2.10.23): glowing/flashing
+                // frame, NOT flowing light -- same
+                // anomaly_frame as Wall cells.
                 if let Some((_, mv)) = self.ticker_signals.get(&m.coin) {
                     if mv.abs() >= 0.30 {
-                        crate::anim::border_beam_color(&painter, cell,
+                        crate::anim::anomaly_frame(&painter, cell,
                             ui.ctx().input(|i| i.time),
-                            if *mv >= 0.0 { pal.up } else { pal.down });
+                            if *mv >= 0.0 { pal.up } else { pal.down },
+                            pal.dark);
                         ui.ctx().request_repaint();
                     }
                 }
@@ -573,16 +448,20 @@ impl App {
                         egui::FontId::proportional(15.0), pal.text);
                     p.text(Pos2::new(card.right() - 12.0, card.top() + 16.0),
                         egui::Align2::RIGHT_CENTER,
-                        format!("{} {}", fmt_price(m.price), fmt_pct(ch)),
+                        format!("{} 24h {}", fmt_price(m.price), fmt_pct(ch)),
                         egui::FontId::proportional(13.0),
                         if ch >= 0.0 { pal.up } else { pal.down });
                     // anomaly + rank move line
                     let (drank, move1m) = self.ticker_signals.get(&coin)
                         .copied().unwrap_or((0, 0.0));
+                    // Every figure labelled (2.10.23): rank is
+                    // by 24h volume, mini candles are the last
+                    // 60 at the current TF (Yip photo: SOL card
+                    // figures had no timeframe labels).
                     let mut line = if zh {
-                        format!("量排名 #{}", item.rank)
+                        format!("24h量排名 #{} · 60×{} 蠟燭", item.rank, self.tf)
                     } else {
-                        format!("Volume rank #{}", item.rank)
+                        format!("24h vol rank #{} · 60x{}", item.rank, self.tf)
                     };
                     if drank != 0 {
                         line += &format!("  {} {}{}", if zh {"1m順位"} else {"1m rank"},

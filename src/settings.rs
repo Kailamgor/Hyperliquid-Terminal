@@ -333,9 +333,9 @@ pub fn hsl_to_rgb(hue: i64, sat: f32, light: f32) -> (u8, u8, u8) {
 /// Accent RGB for a hue on dark / light theme.
 pub fn accent_rgb_for_hue(hue: i64, dark: bool) -> (u8, u8, u8) {
     if dark {
-        hsl_to_rgb(hue, 0.65, 0.55)
+        hsl_to_rgb(hue, 0.85, 0.58) // neon main (2.10.23)
     } else {
-        hsl_to_rgb(hue, 0.75, 0.38)
+        hsl_to_rgb(hue, 0.62, 0.36) // chosen = site-wide main (2.10.23)
     }
 }
 

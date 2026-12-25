@@ -34,8 +34,11 @@ impl App {
             .map(|p| avail_rect.contains(p))
             .unwrap_or(false);
         if pointer_over {
-            let raw_y = ui.ctx().input(|i| i.raw_scroll_delta.y);
+            // Smooth wheel (2.10.23): smooth delta spread
+            // over frames, candles step +-1 gradually.
+            let raw_y = ui.ctx().input(|i| i.smooth_scroll_delta.y);
             if raw_y != 0.0 {
+                ui.ctx().request_repaint();
                 // Chart convention (2.9): wheel UP zooms in
                 // (fewer shown candles), DOWN zooms out (more).
                 // Wall points keep their own direction (up = +1

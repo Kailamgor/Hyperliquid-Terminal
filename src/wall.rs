@@ -337,13 +337,14 @@ pub fn draw_cell(
             pal.accent,
         );
     }
-    // 1m anomaly glow frame (2.10.14): the border-beam light
-    // effect wraps the whole cell in the move colour; normal
-    // selection (cursor) stays the light/pale set instead.
+    // 1m anomaly frame (2.10.23, Yip: glowing/flashing
+    // frame, NOT flowing light): whole frame flashes in
+    // the move colour -- neon glow in dark, inverse matte
+    // frame in light. No travelling beam head.
     if signal.1.abs() >= 0.30 {
         let col = if signal.1 >= 0.0 { pal.up } else { pal.down };
-        crate::anim::border_beam_color(
-            &painter, rect, ui.ctx().input(|i| i.time), col);
+        crate::anim::anomaly_frame(
+            &painter, rect, ui.ctx().input(|i| i.time), col, pal.dark);
         ui.ctx().request_repaint();
     }
     let mut action = if resp.clicked() { CellAction::Open } else { CellAction::None };

@@ -33,46 +33,65 @@ fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 /// Palette from the custom accent hue (2.9.29 slider).
+/// 2.10.23 fork (Yip): LIGHT = Morandi low-saturation
+/// tile surfaces (warm grey-green/clay tints derived from
+/// the chosen hue, desaturated) with the chosen colour as
+/// the site-wide main colour and WHITE as the auxiliary
+/// surface (raised/menus); DARK = current ladder pushed
+/// toward Hong Kong neon (deep blue-black ground, neon
+/// up/down, accent-tinted hairlines/borders so the chosen
+/// colour glows through the chrome). Semantic red/green
+/// stay readable in both; text contrast checked on the
+/// preview screenshots.
 pub fn palette(dark: bool, accent_hue: i64) -> Palette {
     let rgb = accent_rgb_for_hue(accent_hue, dark);
     let accent_col = Color32::from_rgb(rgb.0, rgb.1, rgb.2);
     if dark {
+        // Hong Kong neon on deep blue-black: surfaces stay
+        // a ladder (bg < sidebar < cell < raised), borders
+        // and hairlines carry a whisper of the chosen hue.
+        let ground = Color32::from_rgb(10, 13, 20);
         Palette {
             dark: true,
-            bg: Color32::from_rgb(10, 14, 19),
-            cell_bg: Color32::from_rgb(18, 24, 33),
-            border: Color32::from_rgb(42, 52, 66),
-            text: Color32::from_rgb(232, 238, 245),
-            muted: Color32::from_rgb(148, 160, 173),
-            up: Color32::from_rgb(46, 189, 133), // vivid green (candles/line/%)
-            down: Color32::from_rgb(246, 70, 93), // vivid red
+            bg: ground,
+            cell_bg: Color32::from_rgb(18, 24, 36),
+            border: blend(accent_col, Color32::from_rgb(52, 64, 82), 0.78),
+            text: Color32::from_rgb(240, 245, 252),
+            muted: Color32::from_rgb(172, 184, 198),
+            up: Color32::from_rgb(0, 230, 160), // neon green
+            down: Color32::from_rgb(255, 70, 110), // neon pink-red
             accent: accent_col,
-            sidebar_bg: Color32::from_rgb(13, 18, 25),
-            hover_bg: Color32::from_rgb(30, 39, 51),
-            active_bg: blend(accent_col, Color32::from_rgb(18, 24, 33), 0.82),
-            raised_bg: Color32::from_rgb(26, 34, 45),
-            inset_bg: Color32::from_rgb(12, 17, 24),
-            hairline: Color32::from_rgb(32, 41, 53),
-            faint: Color32::from_rgb(102, 115, 129),
+            sidebar_bg: Color32::from_rgb(13, 17, 26),
+            hover_bg: Color32::from_rgb(30, 40, 58),
+            active_bg: blend(accent_col, Color32::from_rgb(18, 24, 36), 0.80),
+            raised_bg: Color32::from_rgb(27, 36, 52),
+            inset_bg: Color32::from_rgb(12, 16, 24),
+            hairline: blend(accent_col, Color32::from_rgb(40, 50, 66), 0.85),
+            faint: Color32::from_rgb(132, 146, 162),
         }
     } else {
+        // Morandi tiles: every surface is the chosen hue
+        // washed into warm grey (low saturation), white is
+        // the auxiliary (raised) surface, chosen colour is
+        // the main signal colour everywhere.
+        let tile = |base: Color32, keep: f32| blend(accent_col, base, keep);
         Palette {
             dark: false,
-            bg: Color32::from_rgb(221, 226, 232), // light grey, no white (2.9.39)
-            cell_bg: Color32::from_rgb(234, 237, 241),
-            border: Color32::from_rgb(178, 188, 199),
-            text: Color32::from_rgb(27, 33, 41),
-            muted: Color32::from_rgb(88, 100, 112),
-            up: Color32::from_rgb(0, 150, 94), // vivid green on light
-            down: Color32::from_rgb(211, 47, 47), // vivid red on light
+            bg: tile(Color32::from_rgb(228, 229, 222), 0.96),
+            cell_bg: tile(Color32::from_rgb(242, 242, 236), 0.95),
+            border: tile(Color32::from_rgb(172, 176, 168), 0.82),
+            text: Color32::from_rgb(38, 42, 40),
+            muted: Color32::from_rgb(96, 102, 98),
+            up: Color32::from_rgb(38, 128, 92), // deep Morandi green, readable
+            down: Color32::from_rgb(178, 64, 60), // clay red
             accent: accent_col,
-            sidebar_bg: Color32::from_rgb(210, 216, 224),
-            hover_bg: Color32::from_rgb(204, 212, 220),
-            active_bg: blend(accent_col, Color32::from_rgb(234, 237, 241), 0.84),
-            raised_bg: Color32::from_rgb(239, 242, 245),
-            inset_bg: Color32::from_rgb(226, 230, 236),
-            hairline: Color32::from_rgb(198, 206, 215),
-            faint: Color32::from_rgb(120, 131, 142),
+            sidebar_bg: tile(Color32::from_rgb(216, 218, 210), 0.94),
+            hover_bg: tile(Color32::from_rgb(232, 233, 226), 0.90),
+            active_bg: tile(Color32::from_rgb(240, 240, 234), 0.76),
+            raised_bg: Color32::WHITE, // white auxiliary
+            inset_bg: tile(Color32::from_rgb(230, 231, 224), 0.95),
+            hairline: tile(Color32::from_rgb(196, 199, 190), 0.88),
+            faint: Color32::from_rgb(128, 134, 128),
         }
     }
 }

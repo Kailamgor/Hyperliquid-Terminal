@@ -39,7 +39,7 @@ use hyperliquid_terminal::model::{
     classify_first_letter, classify_tab, move_sidebar_item, move_wall_cursor, move_watchlist, wall_cell_at,
     resolve_pending_letter, search_markets, secs_to_next_funding, sort_items, tf_millis,
     LetterKeyOutcome, PendingLetterOutcome,
-    sidebar_focus_allows, tab_cycle_page, tab_step_page, TabPage, classify_esc,
+    sidebar_focus_allows, tab_cycle_page, tab_step_page, wheel_steps, TabPage, classify_esc,
     EscGesture, SidebarItem, TabGesture,
     toggle_watchlist, window_change_pct, candle_priority, rate_cooldown_secs, fit_label, auto_scroll_wheel_on, Candle, GridMode, Market, Scope,
     candle_request_weight, candle_budget_refill_per_sec, incremental_fetch_points,

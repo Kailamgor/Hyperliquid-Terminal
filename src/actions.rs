@@ -470,17 +470,17 @@ impl App {
     }
 
     pub(crate) fn start_update_check(&mut self) {
-        // Checking wave runs a random 2.0-3.0s minimum
-        // (2.10.0, Yip: wave at least ~2.3s, random 2-3s);
-        // a faster result is held until the wave finishes,
-        // then result + border firework together.
+        // Checking runs a slow random 3.0-5.0s process
+        // (2.10.23, Yip: orb too fast, checking 3-5s, let
+        // the orb move slowly); a faster result is held
+        // until it finishes, then result + party popper.
         self.update_state = UpdateState::Checking;
         self.check_started = Some(Instant::now());
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.subsec_nanos())
             .unwrap_or(0);
-        self.check_min_secs = 2.0 + (nanos % 1000) as f32 / 1000.0;
+        self.check_min_secs = 3.0 + (nanos % 2000) as f32 / 1000.0;
         self.pending_update = None;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -576,7 +576,7 @@ impl App {
         // used to be processed whole in one frame, spiking
         // frame time exactly while data was loading.
         // Held checking result (2.10.0): apply once the
-        // random 2.0-3.0s wave minimum has elapsed.
+        // random 3.0-5.0s checking minimum has elapsed.
         if self.pending_update.is_some()
             && self.check_started.map(|s| s.elapsed().as_secs_f32() >= self.check_min_secs).unwrap_or(true)
         {
@@ -876,73 +876,57 @@ impl App {
         }
     }
 
-    /// Open the Settings return popup (2.10.3): every leave
-    /// attempt lands here immediately — Back click, other
-    /// sidebar items, Tab, sidebar wheel, F1-F4, Esc, mouse
-    /// back. Default selection is the left 返回; confirming
-    /// goes to `target` (the entry page when the attempt had
-    /// no destination of its own).
+    /// Settings leave (2.10.23, Yip: changes apply
+    /// immediately): no leave-confirmation popup, no scrim.
+    /// Kept as the single funnel old call sites used; it now
+    /// simply switches to the target page.
     pub(crate) fn open_settings_return_popup(&mut self, target: View) {
-        self.settings_return_target = if target == View::Settings {
-            self.settings_return_view
-        } else {
-            target
-        };
-        self.settings_return_sel_right = false;
+        self.settings_return_popup = false;
         self.settings_popup_restore = false;
-        self.settings_return_popup = true;
         self.cheatsheet = false;
         self.pending_letter = None;
         self.focus_zone = None;
+        self.switch_view(if target == View::Settings {
+            self.settings_return_view
+        } else {
+            target
+        });
     }
 
-    /// Confirm the Settings popup (left choice): Restore
-    /// discards the draft and reverts the preview; otherwise
-    /// leave to the popup target, arming the one-shot gate
-    /// so switch_view reverts unconfirmed edits on the way.
+    /// Restore-to-entry (2.10.23): edits already applied and
+    /// saved the moment they were made; Restore re-applies
+    /// the snapshot taken when Settings was entered and
+    /// saves that, staying on the page.
     pub(crate) fn confirm_settings_popup(&mut self) {
         self.settings_return_popup = false;
         if self.settings_popup_restore {
             self.settings_popup_restore = false;
             if let Some(backup) = self.settings_backup.clone() {
                 self.settings_draft = Some(backup.clone());
-                self.settings.apply_preview_fields(&backup);
+                self.settings.apply_page_draft(&backup);
+                self.settings.save(&self.db);
+                self.saved_at = Some(Instant::now());
             }
-        } else {
-            let target = self.settings_return_target;
-            self.settings_exit_armed = true;
-            self.switch_view(target);
         }
     }
 
     pub(crate) fn switch_view(&mut self, target: View) {
-        // Settings lock (2.10.3): shortcuts stop inside
-        // Settings; any leave attempt (Tab loop, F1-F3,
-        // Esc-Esc, sidebar buttons, L) funnels through here
-        // and pops the return popup at once instead of
-        // switching or only hinting in the status bar.
-        if self.view == View::Settings && target != View::Settings {
-            if !self.settings_exit_armed {
-                self.open_settings_return_popup(target);
-                return;
-            }
-            self.settings_exit_armed = false;
-            self.settings_return_popup = false;
-        }
+        // Settings (2.10.23): edits apply + save immediately,
+        // so leaving is never blocked and never asks -- Tab,
+        // F1-F4, Esc-Esc, sidebar, Back all switch directly.
+        self.settings_return_popup = false;
+        self.settings_popup_restore = false;
         if self.view != target {
             // Remember where Settings was entered from so the
             // hold-Back button returns there (2.9.28).
             if target == View::Settings {
                 self.settings_return_view = self.view;
             }
-            // Leaving Settings discards unconfirmed draft edits
-            // (2.9.17 Hold to confirm).
+            // Leaving Settings: nothing to revert (2.10.23
+            // immediate apply); drop the edit buffer and the
+            // entry snapshot so the next visit re-snapshots.
             if target != View::Settings {
-                // Live preview (2.9.27): unconfirmed edits revert
-                // to the confirmed backup on the way out.
-                if let Some(backup) = self.settings_backup.take() {
-                    self.settings.apply_preview_fields(&backup);
-                }
+                self.settings_backup = None;
                 self.settings_draft = None;
             }
             // Wall -> Single (2.10.6): the candle count takes

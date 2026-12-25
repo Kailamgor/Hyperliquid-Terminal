@@ -26,7 +26,7 @@ impl App {
             self.mini_cycle_coin(self.dock_grid.max(1) as i32, true);
             self.mini_cycle_at = Instant::now();
         }
-        let (raw_x, raw_y) = ui.ctx().input(|i| (i.raw_scroll_delta.x, i.raw_scroll_delta.y));
+        let (raw_x, raw_y) = ui.ctx().input(|i| (i.smooth_scroll_delta.x, i.smooth_scroll_delta.y)); // smooth wheel (2.10.23)
         // 2.9.39: Market / TF / Points buttons live at the
         // Dock top-right and only show on hover over that
         // corner; hidden otherwise so the Dock stays clean.
@@ -615,8 +615,8 @@ impl App {
                 // (e.g. #3 xyz:XYZ100) never truncate; the
                 // % keeps its semantic colour.
                 let label = format!("#{} {}", rank, row_coin);
-                let pct_text = fmt_pct(*pct);
-                let pct_pt = 11.5;
+                let pct_text = format!("24h{}", fmt_pct(*pct)); // labelled figure (2.10.23), compact for the cell
+                let pct_pt = 10.0;
                 let pct_w = ui.fonts(|f| {
                     f.layout_no_wrap(pct_text.clone(), egui::FontId::proportional(pct_pt), pal.text)
                         .size().x
@@ -628,7 +628,7 @@ impl App {
                         f.layout_no_wrap(label.clone(), egui::FontId::proportional(font_pt), pal.text)
                             .size().x
                     });
-                    if lw <= avail_w || font_pt <= 9.0 {
+                    if lw <= avail_w || font_pt <= 8.5 {
                         break;
                     }
                     font_pt *= (avail_w / lw).clamp(0.82, 0.98);

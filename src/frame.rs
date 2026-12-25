@@ -89,11 +89,18 @@ impl eframe::App for App {
                     egui::Pos2::new(12.0, ctx.screen_rect().bottom() - 60.0),
                     Vec2::new(172.0, 30.0),
                 ));
-                anim::border_firework(&painter, rect, 0.45, &pal_fw);
+                anim::border_firework(&painter, rect, 0.35, &pal_fw);
             } else if let Some((started, rect)) = self.firework {
-                let frac = started.elapsed().as_secs_f32() / 1.1;
+                // Party popper (2.10.23): 0.9s burst, alpha
+                // reaches zero by frac 0.88 inside the draw,
+                // and the clearing frame requests one more
+                // repaint so no tail can stick on the button
+                // (Yip photo: firework tail stuck on the
+                // version button).
+                let frac = started.elapsed().as_secs_f32() / 0.9;
                 if frac >= 1.0 {
                     self.firework = None;
+                    ctx.request_repaint();
                 } else {
                     anim::border_firework(&painter, rect, frac, &pal_fw);
                     ctx.request_repaint();
@@ -222,6 +229,18 @@ impl eframe::App for App {
             .map(|t| Instant::now() < t)
             .unwrap_or(false)
             || (self.settings.ticker_enabled && !self.ticker.is_empty() && !self.ticker_hovered);
+        // Smooth wheel (2.10.23): while egui is still
+        // emitting smooth-scroll deltas (settings/list
+        // ScrollArea, wheel-step controls), repaint at
+        // display rate immediately -- the 0.3s gate below
+        // must not lump the deltas into judder.
+        let wheel_flowing = ctx.input(|i| {
+            i.smooth_scroll_delta.y.abs() > 0.01
+                || i.smooth_scroll_delta.x.abs() > 0.01
+        });
+        if wheel_flowing {
+            ctx.request_repaint();
+        }
         if wants_smooth && smooth_ready {
             // Ticker / settings-scroll smoothness (2.10.11):
             // repaint at display rate so motion is continuous
@@ -256,7 +275,8 @@ impl eframe::App for App {
         //   Single Left/Right coin, Up/Down shown tier, T TF, P pause
         //   List   Up/Down row, Enter opens Single, T TF, L back
         //   1/2/3/4 HL/Crypto/xyz/watch picker, F1-F4 modes,
-        //   L Wall/List, Space/M mini, Tab sidebar, hold Tab
+        //   L Wall/List, Space/M mini, Tab Wall/List/Single/Settings
+        //   (Ctrl+Esc also opens Settings), hold Tab
         //   cheatsheet, Esc Esc Wall. Arrows never change TF;
         //   wall points = wheel / toolbar ▲▼ / side wheel.
         //   Letters: function-first (L/M/P/T/G alone run after a
@@ -288,104 +308,38 @@ impl eframe::App for App {
                 });
             }
         }
-        // Settings return popup keys (2.10.1): Left/Right
-        // select (default left 返回), Enter confirms, Esc
-        // stays. Consumed so nothing underneath reacts.
-        if self.settings_return_popup {
-            let (left, right, enter, esc) = ctx.input(|i| (
-                i.key_pressed(egui::Key::ArrowLeft),
-                i.key_pressed(egui::Key::ArrowRight),
-                i.key_pressed(egui::Key::Enter),
-                i.key_pressed(egui::Key::Escape),
-            ));
-            if left { self.settings_return_sel_right = false; }
-            if right { self.settings_return_sel_right = true; }
-            if esc {
-                self.settings_return_popup = false;
-                self.settings_popup_restore = false;
-            } else if enter {
-                if self.settings_return_sel_right {
-                    self.settings_return_popup = false;
-                    self.settings_popup_restore = false;
-                } else {
-                    self.confirm_settings_popup();
-                }
+        // Settings leave popup removed (2.10.23 immediate
+        // apply): no popup keys, leaving never asks.
+        // Ctrl+Esc opens Settings (2.10.22, Yip: 設定不入
+        // Tab，設定 Ctrl+Esc): Tab now cycles Wall/List/Single
+        // only. Ctrl+Esc is consumed here so it never reads as
+        // a short/long Esc gesture; inside Settings it is a
+        // no-op (already there, no return popup). Note: on
+        // Windows Ctrl+Esc also opens the Start menu at OS
+        // level — the app still receives the key when focused
+        // on most builds; F4 / sidebar click / hold-Esc remain.
+        if ctx.input(|i| i.modifiers.ctrl
+            && i.key_pressed(egui::Key::Escape))
+        {
+            if self.view != View::Settings {
+                self.close_panels();
+                self.focus_zone = None;
+                self.cheatsheet = false;
+                self.pending_letter = None;
+                self.switch_view(View::Settings);
             }
+            self.esc_down_at = None;
+            self.esc_long_fired = false;
+            self.last_esc_at = None;
             ctx.input_mut(|i| {
                 i.events.retain(|e| !matches!(e,
-                    egui::Event::Key { key: egui::Key::ArrowLeft
-                        | egui::Key::ArrowRight | egui::Key::Enter
-                        | egui::Key::Escape, .. }));
+                    egui::Event::Key { key: egui::Key::Escape, .. }));
             });
         }
-        // Settings shortcut stop (2.10.3): inside Settings
-        // every shortcut is dead and any leave attempt pops
-        // the return popup immediately — Tab key (press, not
-        // hold), F1-F4 (F4 included), Esc, Space, letters,
-        // digits, +/-, mouse back/forward. The attempt's
-        // destination is kept for the popup confirm.
-        if self.view == View::Settings && !self.settings_return_popup && !self.mini {
-            let (tab_p, f1, f2, f3, f4, esc_p, space_p, digit_p, pm_p, typed_p, back_p, fwd_p, shift_p) =
-                ctx.input(|i| (
-                    i.key_pressed(egui::Key::Tab),
-                    i.key_pressed(egui::Key::F1),
-                    i.key_pressed(egui::Key::F2),
-                    i.key_pressed(egui::Key::F3),
-                    i.key_pressed(egui::Key::F4),
-                    i.key_pressed(egui::Key::Escape),
-                    i.key_pressed(egui::Key::Space),
-                    [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4]
-                        .iter().any(|k| i.key_pressed(*k)),
-                    i.key_pressed(egui::Key::Plus)
-                        || i.key_pressed(egui::Key::Equals)
-                        || i.key_pressed(egui::Key::Minus),
-                    i.events.iter().any(|e| matches!(e,
-                        egui::Event::Text(s) if s.chars().any(|c| c.is_ascii_alphanumeric()))),
-                    i.pointer.button_clicked(egui::PointerButton::Extra1),
-                    i.pointer.button_clicked(egui::PointerButton::Extra2),
-                    i.modifiers.shift,
-                ));
-            if tab_p || f1 || f2 || f3 || f4 || esc_p || space_p
-                || digit_p || pm_p || typed_p || back_p || fwd_p
-            {
-                let target = if f1 {
-                    View::Wall
-                } else if f2 {
-                    View::List
-                } else if f3 {
-                    View::Focus
-                } else if tab_p {
-                    match tab_cycle_page(
-                        &self.settings.sidebar_order,
-                        TabPage::Settings,
-                        if shift_p { -1 } else { 1 },
-                    ) {
-                        TabPage::Wall => View::Wall,
-                        TabPage::List => View::List,
-                        TabPage::Single => View::Focus,
-                        TabPage::Settings => self.settings_return_view,
-                    }
-                } else {
-                    self.settings_return_view
-                };
-                self.open_settings_return_popup(target);
-                self.tab_down_at = None;
-                self.esc_down_at = None;
-                self.last_esc_at = None;
-                self.hold_toggle_at = None;
-                self.hold_toggle_source = 0;
-                self.hold_toggle_fired = false;
-                ctx.input_mut(|i| {
-                    i.events.retain(|e| !matches!(e,
-                        egui::Event::Key { .. }
-                        | egui::Event::Text(_)
-                        | egui::Event::PointerButton {
-                            button: egui::PointerButton::Extra1
-                                | egui::PointerButton::Extra2, ..
-                        }));
-                });
-            }
-        }
+        // Settings shortcuts (2.10.23): Tab / F1-F4 / Esc
+        // leave directly (edits already applied); letter
+        // search and 1-4 picker stay off on this page so
+        // typing cannot open panels over the controls.
         // Esc gesture (2.9.3): short tap unwinds one layer on
         // release, Esc Esc (two short taps within 600ms) lands
         // on Wall, long press >=400ms opens Settings and the
@@ -442,7 +396,7 @@ impl eframe::App for App {
         }
         // Letter keys (2.9.2): function-first with search burst.
         if !esc_esc_handled && !sidebar_focus && self.picker_open.is_none()
-            && !self.text_input_focused
+            && !self.text_input_focused && self.view != View::Settings
         {
             let typed: Vec<char> = ctx.input(|i| {
                 i.events.iter().flat_map(|e| match e {
@@ -578,32 +532,23 @@ impl eframe::App for App {
                     let held = since.elapsed().as_millis() as u64;
                     match classify_tab(held, !tab_down) {
                         TabGesture::LongPress => {
-                            if self.view == View::Settings {
-                                // Tab in Settings = return popup
-                                // at once (2.10.3); no cheatsheet.
-                                if tab_down && !self.settings_return_popup {
-                                    let target = self.settings_return_view;
-                                    self.open_settings_return_popup(target);
-                                }
-                                self.cheatsheet = false;
-                            } else {
-                                self.cheatsheet = tab_down;
-                            }
+                            // Cheatsheet on every page,
+                            // Settings included (2.10.23).
+                            self.cheatsheet = tab_down;
                             if !tab_down {
                                 self.tab_down_at = None;
                             }
                         }
                         TabGesture::ShortTap => {
                             // Tab directly cycles sidebar pages
-                            // (2.9.6): Wall -> List -> Single ->
-                            // Settings (sidebar drag order, Mini
-                            // skipped); Shift+Tab backwards.
+                            // (2.9.6; 2.10.22 Settings removed):
+                            // Wall -> List -> Single -> Wall
+                            // (sidebar drag order, Mini skipped);
+                            // Shift+Tab backwards. Settings is
+                            // Ctrl+Esc / F4 / sidebar click.
                             // One tap switches page at once —
                             // no sidebar-focus/Enter step.
-                            if self.view == View::Settings {
-                                let target = self.settings_return_view;
-                                self.open_settings_return_popup(target);
-                            } else if !self.mini {
+                            if !self.mini {
                                 let cur = match self.view {
                                     View::Wall => TabPage::Wall,
                                     View::List => TabPage::List,
@@ -826,7 +771,7 @@ impl eframe::App for App {
                             self.top48_wanted = true;
                         } else if in_wall {
                             self.switch_wall_scope(scope);
-                        } else {
+                        } else if self.view != View::Settings {
                             self.toggle_picker(scope);
                         }
                     }
@@ -837,7 +782,7 @@ impl eframe::App for App {
                         self.list_sel = 0;
                     } else if in_wall {
                         self.switch_wall_watch();
-                    } else {
+                    } else if self.view != View::Settings {
                         self.toggle_watch_picker();
                     }
                 }
@@ -1187,15 +1132,19 @@ impl eframe::App for App {
                 if !self.mini {
                     let hovered = ui.ctx().input(|i| i.pointer.hover_pos())
                         .map(|pos| ui.max_rect().contains(pos)).unwrap_or(false);
-                    let raw_y = ui.ctx().input(|i| i.raw_scroll_delta.y);
+                    // Smooth wheel (2.10.23): smooth delta +
+                    // fractional accumulator, page steps emit
+                    // gradually; ends still stop (tab_step_page).
+                    let raw_y = ui.ctx().input(|i| i.smooth_scroll_delta.y);
                     if hovered && raw_y != 0.0 {
                         if self.toolbar_wheel.0 != 30 {
                             self.toolbar_wheel = (30, 0.0);
                         }
-                        self.toolbar_wheel.1 += -raw_y;
-                        let steps = (self.toolbar_wheel.1 / 40.0).trunc() as i32;
+                        let (steps, remainder) =
+                            wheel_steps(self.toolbar_wheel.1, -raw_y, 40.0);
+                        self.toolbar_wheel.1 = remainder;
+                        ctx.request_repaint();
                         if steps != 0 {
-                            self.toolbar_wheel.1 -= steps as f32 * 40.0;
                             let dir = if steps > 0 { 1 } else { -1 };
                             for _ in 0..steps.abs() {
                                 let cur = match self.view {
@@ -1206,20 +1155,9 @@ impl eframe::App for App {
                                 };
                                 let next = tab_step_page(
                                     &self.settings.sidebar_order, cur, dir);
-                                // Sidebar wheel in Settings pops
-                                // the return popup at once
-                                // (2.10.3), either direction,
-                                // instead of switching.
-                                if self.view == View::Settings {
-                                    let target = match next {
-                                        TabPage::Wall => View::Wall,
-                                        TabPage::List => View::List,
-                                        TabPage::Single => View::Focus,
-                                        TabPage::Settings => self.settings_return_view,
-                                    };
-                                    self.open_settings_return_popup(target);
-                                    break;
-                                }
+                                // Sidebar wheel steps through
+                                // Settings like any page
+                                // (2.10.23, ends still stop).
                                 self.focus_zone = None;
                                 self.switch_view(match next {
                                     TabPage::Wall => View::Wall,
@@ -1461,13 +1399,6 @@ impl eframe::App for App {
                         // Mouse hold-to-toggle (2.9.23): press
                         // and hold the row 400ms; a click alone
                         // does nothing.
-                        if self.view == View::Settings
-                            && resp.is_pointer_button_down_on()
-                            && !self.settings_return_popup
-                        {
-                            let target = self.settings_return_view;
-                            self.open_settings_return_popup(target);
-                        }
                         if resp.is_pointer_button_down_on() {
                             if self.hold_toggle_source == 0 {
                                 self.hold_toggle_at = Some(Instant::now());
@@ -1504,10 +1435,9 @@ impl eframe::App for App {
                             {
                                 self.settings.lang = lang;
                                 if let Some(d) = self.settings_draft.as_mut() {
-                                    d.lang = lang; // preview only (2.9.27)
-                                } else {
-                                    self.settings.save(&self.db);
+                                    d.lang = lang;
                                 }
+                                self.settings.save(&self.db); // immediate (2.10.23)
                             }
                         }
                     });
@@ -1534,10 +1464,9 @@ impl eframe::App for App {
                             {
                                 self.settings.theme = mode;
                                 if let Some(d) = self.settings_draft.as_mut() {
-                                    d.theme = mode; // preview only (2.9.27)
-                                } else {
-                                    self.settings.save(&self.db);
+                                    d.theme = mode;
                                 }
+                                self.settings.save(&self.db); // immediate (2.10.23)
                                 theme::apply(ctx, theme::resolve_dark(self.settings.theme), self.settings.accent_hue);
                             }
                         }
@@ -1743,10 +1672,10 @@ impl eframe::App for App {
                     vec![("↑↓", if zh {"揀幣"} else {"coin"}), ("Enter", ""), ("Esc", if zh {"閂"} else {"close"})]
                 } else {
                     match self.view {
-                        View::Wall => vec![("↑↓←→", if zh {"揀格"} else {"cell"}), ("Enter", ""), ("T", "TF"), ("+/−", if zh {"折點"} else {"points"}), ("Tab", if zh {"切頁"} else {"page"})],
-                        View::Focus => vec![("←→", if zh {"換幣"} else {"coin"}), (if zh {"滾輪"} else {"Wheel"}, if zh {"縮放"} else {"zoom"}), ("T", "TF"), ("Tab", if zh {"切頁"} else {"page"})],
-                        View::List => vec![("↑↓", if zh {"揀行"} else {"row"}), ("Enter", ""), ("+/−", if zh {"折點"} else {"points"}), ("Tab", if zh {"切頁"} else {"page"}), ("L", if zh {"多圖牆"} else {"Wall"})],
-                        View::Settings => vec![("", if zh {"快捷鍵已停 · 離開會彈窗確認"} else {"Shortcuts off · leaving asks first"}), ("←→", ""), ("Enter", "")],
+                        View::Wall => vec![("↑↓←→", if zh {"揀格"} else {"cell"}), ("Enter", ""), ("T", "TF"), ("+/−", if zh {"折點"} else {"points"}), ("Tab", if zh {"切頁"} else {"page"}), ("Ctrl+Esc", if zh {"設定"} else {"Settings"})],
+                        View::Focus => vec![("←→", if zh {"換幣"} else {"coin"}), (if zh {"滾輪"} else {"Wheel"}, if zh {"縮放"} else {"zoom"}), ("T", "TF"), ("Tab", if zh {"切頁"} else {"page"}), ("Ctrl+Esc", if zh {"設定"} else {"Settings"})],
+                        View::List => vec![("↑↓", if zh {"揀行"} else {"row"}), ("Enter", ""), ("+/−", if zh {"折點"} else {"points"}), ("Tab", if zh {"切頁"} else {"page"}), ("L", if zh {"多圖牆"} else {"Wall"}), ("Ctrl+Esc", if zh {"設定"} else {"Settings"})],
+                        View::Settings => vec![("Tab", if zh {"切頁"} else {"page"}), ("F1–F4", if zh {"切頁"} else {"page"}), ("", if zh {"改動即時套用"} else {"Changes apply instantly"})],
                     }
                 };
                 let seg_w = |ui: &egui::Ui, segs: &[(&str, &str)], labels: bool| -> f32 {
