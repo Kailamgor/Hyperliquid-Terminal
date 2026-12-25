@@ -326,8 +326,12 @@ pub fn mini_next_idx(cur: Option<usize>, len: usize, dir: i32, wrap: bool) -> Op
     Some(match cur {
         Some(i) if wrap => (i as i32 + dir).rem_euclid(n) as usize,
         Some(i) => (i as i32 + dir).clamp(0, n - 1) as usize,
-        None if dir >= 0 => 0,
-        None => len - 1,
+        // 2.10.28: current coin outside the pool must
+        // never teleport to the last coin on one wheel
+        // notch (Yip bug); enter the pool at its head.
+        // Callers that know the full ranking pass the
+        // clamped full-list index instead (dock.rs).
+        None => 0,
     })
 }
 
@@ -1265,6 +1269,824 @@ pub fn auto_scroll_wheel_on(steps: i32) -> Option<bool> {
     }
 }
 
+/// Orderflow (2.10.27, cryexc-style Single): one executed
+/// trade print. `buy` = taker bought (HL side "B"); false =
+/// taker sold (side "A"). Notional = px*sz (USD).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TradePrint {
+    pub ts: i64,
+    pub px: f64,
+    pub sz: f64,
+    pub buy: bool,
+    /// Source index (2.10.28): 0 BN, 1 OKX, 2 LIT, 3 HYPE.
+    /// Heatmap bubbles edge-colour by source; footprint
+    /// mixing sums notionals regardless of source.
+    pub src: u8,
+}
+
+/// One aggregated order-book level (HL l2Book, ~20/side).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BookLevel {
+    pub px: f64,
+    pub sz: f64,
+    pub n: u32,
+}
+
+/// Nice 1/2.5/5/10 bucket width near `raw` (footprint rows,
+/// heatmap rows). BTC 1m range ~$400/18 rows -> $25.
+pub fn nice_bucket(raw: f64) -> f64 {
+    if !(raw > 0.0) || !raw.is_finite() {
+        return 1.0;
+    }
+    let mag = 10f64.powf(raw.log10().floor());
+    let r = raw / mag;
+    let step = if r < 1.5 {
+        1.0
+    } else if r < 3.5 {
+        2.5
+    } else if r < 7.5 {
+        5.0
+    } else {
+        10.0
+    };
+    step * mag
+}
+
+pub fn bucket_idx(px: f64, bucket: f64) -> i64 {
+    if bucket <= 0.0 {
+        return 0;
+    }
+    (px / bucket).floor() as i64
+}
+
+/// Footprint aggregation: (candle_open_ts, bucket) ->
+/// (buy_notional, sell_notional). Candle open is floored
+/// from trade time by tf; trades outside [from,to) dropped.
+pub fn aggregate_footprint(
+    trades: &[TradePrint],
+    tf_ms: i64,
+    bucket: f64,
+    from_ts: i64,
+    to_ts: i64,
+) -> std::collections::BTreeMap<(i64, i64), (f64, f64)> {
+    let mut out: std::collections::BTreeMap<(i64, i64), (f64, f64)> =
+        std::collections::BTreeMap::new();
+    if tf_ms <= 0 || bucket <= 0.0 {
+        return out;
+    }
+    for t in trades {
+        if t.ts < from_ts || t.ts >= to_ts || t.px <= 0.0 || t.sz <= 0.0 {
+            continue;
+        }
+        let candle = t.ts - t.ts.rem_euclid(tf_ms);
+        let e = out.entry((candle, bucket_idx(t.px, bucket))).or_insert((0.0, 0.0));
+        if t.buy {
+            e.0 += t.px * t.sz;
+        } else {
+            e.1 += t.px * t.sz;
+        }
+    }
+    out
+}
+
+/// Signed notional label, cryexc style: +1.2M / -478K / +900.
+pub fn fmt_delta(v: f64) -> String {
+    let sign = if v < 0.0 { "-" } else { "+" };
+    let a = v.abs();
+    if a >= 1_000_000.0 {
+        format!("{sign}{:.1}M", a / 1_000_000.0)
+    } else if a >= 1_000.0 {
+        format!("{sign}{:.0}K", a / 1_000.0)
+    } else {
+        format!("{sign}{:.0}", a)
+    }
+}
+
+/// Log intensity 0..=1 for a cell/book quantity vs window max.
+pub fn log_intensity(v: f64, max: f64) -> f32 {
+    if v <= 0.0 || max <= 0.0 {
+        return 0.0;
+    }
+    ((1.0 + v).ln() / (1.0 + max).ln()).clamp(0.0, 1.0) as f32
+}
+
+/// Footprint grid geometry (2.10.29): the single source
+/// of truth for cell placement. Every cell rect is
+/// derived from (column, absolute bucket index) only --
+/// never from the data -- so cells cannot overlap, empty
+/// buckets keep their row, and a price-range change
+/// cannot shift a bucket to a different row identity:
+/// bucket `idx` always means prices
+/// `[idx*bucket, (idx+1)*bucket)`. Fixed gaps: 2px
+/// horizontally (1px inset each side), 1px vertically.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FpGrid {
+    pub left: f32,
+    pub top: f32,
+    pub col_w: f32,
+    pub row_h: f32,
+    pub top_idx: i64,
+    pub bot_idx: i64,
+    pub bucket: f64,
+}
+impl FpGrid {
+    pub fn rows(&self) -> i64 {
+        (self.top_idx - self.bot_idx + 1).max(1)
+    }
+    /// Cell rect (x, y, w, h) for column `col` and
+    /// absolute bucket `idx`; None when outside the grid.
+    pub fn cell_rect(&self, col: usize, idx: i64) -> Option<(f32, f32, f32, f32)> {
+        if idx > self.top_idx || idx < self.bot_idx || self.col_w <= 2.0 || self.row_h <= 1.0 {
+            return None;
+        }
+        let x = self.left + col as f32 * self.col_w + 1.0;
+        let y = self.top + (self.top_idx - idx) as f32 * self.row_h + 0.5;
+        Some((x, y, self.col_w - 2.0, self.row_h - 1.0))
+    }
+    /// Column centre x: stats rows and the wick spine
+    /// share this, so they always align with the cells.
+    pub fn col_center(&self, col: usize) -> f32 {
+        self.left + col as f32 * self.col_w + self.col_w / 2.0
+    }
+    /// Column under pointer x (clamped to `cols`).
+    pub fn col_at_x(&self, x: f32, cols: usize) -> Option<usize> {
+        if cols == 0 || self.col_w <= 0.0 || x < self.left {
+            return None;
+        }
+        let i = ((x - self.left) / self.col_w).floor() as usize;
+        (i < cols).then_some(i)
+    }
+    /// Absolute bucket index under pointer y.
+    pub fn bucket_at_y(&self, y: f32) -> Option<i64> {
+        if self.row_h <= 0.0 || y < self.top {
+            return None;
+        }
+        let r = ((y - self.top) / self.row_h).floor() as i64;
+        let idx = self.top_idx - r;
+        (idx >= self.bot_idx).then_some(idx)
+    }
+    /// Price range [lo, hi) a bucket index stands for;
+    /// the axis label and hover readout both use this.
+    pub fn bucket_range(&self, idx: i64) -> (f64, f64) {
+        (idx as f64 * self.bucket, (idx + 1) as f64 * self.bucket)
+    }
+    /// Y of a price inside its bucket row, proportional
+    /// within the row (wick endpoints); clamped to grid.
+    pub fn y_of_price(&self, px: f64) -> f32 {
+        let idx = bucket_idx(px, self.bucket).clamp(self.bot_idx, self.top_idx);
+        let (lo, _hi) = self.bucket_range(idx);
+        let frac = if self.bucket > 0.0 {
+            ((px - lo) / self.bucket).clamp(0.0, 1.0) as f32
+        } else {
+            0.5
+        };
+        self.top + (self.top_idx - idx) as f32 * self.row_h + (1.0 - frac) * self.row_h
+    }
+}
+
+/// Purple big-block threshold (2.10.29): a footprint
+/// cell whose total traded notional (buy+sell) reaches
+/// 8x the median non-empty cell total in the visible
+/// window is drawn as a purple block labelled with its
+/// notional. Adaptive (no absolute dollar floor, so it
+/// scales across coins); UNCALIBRATED heuristic -- it
+/// marks large traded clusters only, never spoofing or
+/// iceberg intent. Returns f64::INFINITY when there are
+/// too few cells to judge (<8), so nothing is marked.
+pub fn big_block_threshold(cell_totals: &[f64]) -> f64 {
+    let mut v: Vec<f64> = cell_totals.iter().copied().filter(|t| *t > 0.0).collect();
+    if v.len() < 8 {
+        return f64::INFINITY;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = v[v.len() / 2];
+    if median <= 0.0 {
+        return f64::INFINITY;
+    }
+    median * 8.0
+}
+
+pub fn is_big_block(cell_total: f64, threshold: f64) -> bool {
+    cell_total > 0.0 && cell_total >= threshold
+}
+
+/// Unsigned notional label for purple blocks: 11M / 478K.
+pub fn fmt_notional(v: f64) -> String {
+    let a = v.abs();
+    if a >= 1_000_000.0 {
+        let m = a / 1_000_000.0;
+        if m >= 100.0 {
+            format!("{m:.0}M")
+        } else {
+            format!("{m:.1}M")
+        }
+    } else if a >= 1_000.0 {
+        format!("{:.0}K", a / 1_000.0)
+    } else {
+        format!("{a:.0}")
+    }
+}
+
+/// Heatmap cell alpha (2.10.29): log intensity with a
+/// hard cap so dense book columns stay a translucent
+/// narrow band on the dark ground instead of fusing
+/// into a solid red/green wall (2.10.28 screenshot).
+/// User opacity still scales it via of_alpha.
+/// Heatmap intensity (2.10.29): sqrt of the value/max
+/// ratio. Log intensity saturates near 0.9 for ordinary
+/// book buckets (ln(50k)/ln(130k)), which fused the
+/// whole band into a solid wall; sqrt keeps mid-book
+/// buckets visibly fainter than the largest wall.
+pub fn heat_intensity(v: f64, max: f64) -> f32 {
+    if v <= 0.0 || max <= 0.0 {
+        return 0.0;
+    }
+    ((v / max).sqrt()).clamp(0.0, 1.0) as f32
+}
+
+pub fn heat_alpha(inten: f32, pct: u8) -> u8 {
+    let i = inten.clamp(0.0, 1.0);
+    // Cubic falloff: only near-max buckets approach
+    // the cap; the dense mid-book stays faint so the
+    // band reads narrow on black, not a solid wall.
+    of_alpha((10.0 + 118.0 * i * i * i).min(128.0) as u8, pct)
+}
+
+/// Footprint cell alpha (2.10.29): strong but never
+/// fully opaque, so the grid ground/gaps stay visible
+/// between cells at any user opacity.
+pub fn fp_cell_alpha(inten: f32, pct: u8) -> u8 {
+    let i = inten.clamp(0.0, 1.0);
+    of_alpha((52.0 + 183.0 * i).min(235.0) as u8, pct)
+}
+
+/// Bid share of top-N book notional, 0..=1 (DOM imbalance).
+pub fn book_imbalance(bids: &[BookLevel], asks: &[BookLevel]) -> f64 {
+    let b: f64 = bids.iter().map(|l| l.px * l.sz).sum();
+    let a: f64 = asks.iter().map(|l| l.px * l.sz).sum();
+    if b + a <= 0.0 {
+        0.5
+    } else {
+        b / (b + a)
+    }
+}
+
+/// Multi-source orderflow (2.10.28, Data page): the user
+/// picks any mix of BN (Binance Futures) / OKX / LIT
+/// (Lighter) / HYPE (Hyperliquid), default HYPE only, at
+/// least one always on. Mixing rule (Sigma): footprint
+/// delta sums trade notionals across enabled sources into
+/// the same candle/bucket cells; DOM merges books by
+/// price bucket (quantities add, each venue's own prices,
+/// no basis correction); heatmap samples the merged book
+/// and shows every enabled source's bubbles. A single
+/// enabled source behaves exactly like 2.10.27.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfSource {
+    Bn,
+    Okx,
+    Lit,
+    Hype,
+}
+impl OfSource {
+    pub const ALL: [OfSource; 4] = [OfSource::Bn, OfSource::Okx, OfSource::Lit, OfSource::Hype];
+    pub fn index(self) -> usize {
+        match self {
+            OfSource::Bn => 0,
+            OfSource::Okx => 1,
+            OfSource::Lit => 2,
+            OfSource::Hype => 3,
+        }
+    }
+    pub fn from_index(i: usize) -> OfSource {
+        OfSource::ALL[i.min(3)]
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            OfSource::Bn => "BN",
+            OfSource::Okx => "OKX",
+            OfSource::Lit => "LIT",
+            OfSource::Hype => "HYPE",
+        }
+    }
+    /// Honest depth coverage per venue, shown on panels.
+    /// Short depth form for multi-source panel titles.
+    pub fn depth_label_compact(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (OfSource::Bn, _) => "BN20",
+            (OfSource::Okx, _) => "OKX5",
+            (OfSource::Lit, true) => "LIT全",
+            (OfSource::Lit, false) => "LIT-full",
+            (OfSource::Hype, _) => "HL~20",
+        }
+    }
+
+    pub fn depth_label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (OfSource::Bn, true) => "BN20檔",
+            (OfSource::Bn, false) => "BN20",
+            (OfSource::Okx, true) => "OKX5檔",
+            (OfSource::Okx, false) => "OKX5",
+            (OfSource::Lit, true) => "LIT全簿",
+            (OfSource::Lit, false) => "LIT-full",
+            (OfSource::Hype, true) => "HL~20檔",
+            (OfSource::Hype, false) => "HL~20",
+        }
+    }
+}
+
+/// Toggle one source in the enabled mask. Returns None
+/// when the toggle would switch the last enabled source
+/// off (at-least-one rule; the UI shows a notice instead).
+pub fn toggle_of_source(mask: [bool; 4], idx: usize) -> Option<[bool; 4]> {
+    if idx >= 4 {
+        return None;
+    }
+    let mut next = mask;
+    next[idx] = !next[idx];
+    if next.iter().all(|on| !*on) {
+        None
+    } else {
+        Some(next)
+    }
+}
+
+/// Panel title source combination: "HYPE" alone, or
+/// "Σ BN+HYPE" for a mix (chip order BN/OKX/LIT/HYPE).
+pub fn of_source_combo_label(mask: [bool; 4]) -> String {
+    let on: Vec<&str> = OfSource::ALL
+        .iter()
+        .filter(|s| mask[s.index()])
+        .map(|s| s.label())
+        .collect();
+    match on.len() {
+        0 => "—".to_string(),
+        1 => on[0].to_string(),
+        _ => format!("Σ {}", on.join("+")),
+    }
+}
+
+/// Red/green opacity (2.10.28): user slider 20..=100%,
+/// default 85 (denser than 2.10.27's baked alphas).
+pub fn clamp_of_alpha_pct(pct: i64) -> u8 {
+    pct.clamp(20, 100) as u8
+}
+
+/// Scale a baked panel alpha by the user opacity percent.
+/// Text never goes through here (stays readable).
+pub fn of_alpha(base: u8, pct: u8) -> u8 {
+    let pct = clamp_of_alpha_pct(pct as i64) as u32;
+    ((base as u32 * pct + 50) / 100).min(255) as u8
+}
+
+/// Base symbol for external venues: strip the dex prefix
+/// ("xyz:NVDA" -> "NVDA"), uppercase, alphanumerics only.
+pub fn of_base_symbol(coin: &str) -> String {
+    let tail = coin.rsplit(':').next().unwrap_or(coin);
+    tail.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+/// Binance Futures stream symbol: lowercase + "usdt".
+pub fn bn_symbol(coin: &str) -> String {
+    format!("{}usdt", of_base_symbol(coin).to_ascii_lowercase())
+}
+
+/// OKX swap instrument id: "<SYM>-USDT-SWAP".
+pub fn okx_inst_id(coin: &str) -> String {
+    format!("{}-USDT-SWAP", of_base_symbol(coin))
+}
+
+/// OKX contract value (coin per contract) for the common
+/// symbols. OKX trade/book `sz` counts contracts, so
+/// notional = px * sz * ctVal. Unknown symbols use 1 --
+/// an approximation, labelled as such in the plan/README,
+/// never presented as exact.
+pub fn okx_ct_val(coin: &str) -> f64 {
+    match of_base_symbol(coin).as_str() {
+        "BTC" => 0.01,
+        "ETH" => 0.1,
+        "SOL" => 1.0,
+        _ => 1.0,
+    }
+}
+
+/// Merge several venues' books into price buckets:
+/// quantities (and order counts) add inside a bucket,
+/// bucket price = bucket floor. Bids sorted descending,
+/// asks ascending. Single-source DOM skips this so it
+/// stays byte-identical to 2.10.27.
+pub fn merge_books_bucket(
+    books: &[(&[BookLevel], &[BookLevel])],
+    bucket: f64,
+) -> (Vec<BookLevel>, Vec<BookLevel>) {
+    let mut bids: std::collections::BTreeMap<i64, (f64, u32)> = std::collections::BTreeMap::new();
+    let mut asks: std::collections::BTreeMap<i64, (f64, u32)> = std::collections::BTreeMap::new();
+    if bucket <= 0.0 {
+        return (Vec::new(), Vec::new());
+    }
+    for (b, a) in books {
+        for l in *b {
+            if l.px > 0.0 && l.sz > 0.0 {
+                let e = bids.entry(bucket_idx(l.px, bucket)).or_default();
+                e.0 += l.sz;
+                e.1 += l.n;
+            }
+        }
+        for l in *a {
+            if l.px > 0.0 && l.sz > 0.0 {
+                let e = asks.entry(bucket_idx(l.px, bucket)).or_default();
+                e.0 += l.sz;
+                e.1 += l.n;
+            }
+        }
+    }
+    let to_levels = |m: std::collections::BTreeMap<i64, (f64, u32)>, desc: bool| {
+        let mut v: Vec<BookLevel> = m
+            .into_iter()
+            .map(|(idx, (sz, n))| BookLevel { px: idx as f64 * bucket, sz, n })
+            .collect();
+        v.sort_by(|x, y| {
+            if desc {
+                y.px.partial_cmp(&x.px).unwrap_or(std::cmp::Ordering::Equal)
+            } else {
+                x.px.partial_cmp(&y.px).unwrap_or(std::cmp::Ordering::Equal)
+            }
+        });
+        v
+    };
+    (to_levels(bids, true), to_levels(asks, false))
+}
+
+/// One parsed external-venue event.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OfEvent {
+    Book { bids: Vec<BookLevel>, asks: Vec<BookLevel>, ts: i64 },
+    Trades(Vec<TradePrint>),
+}
+
+fn json_f64(v: &serde_json::Value) -> Option<f64> {
+    v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+}
+fn json_i64(v: &serde_json::Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_f64().map(|f| f as i64))
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+}
+
+/// Binance Futures combined-stream message:
+/// aggTrade (m=true means the buyer was maker, so the
+/// taker sold) and depth20 partial book. `now_ms` stamps
+/// depth (the payload carries no event time we trust).
+pub fn parse_bn_message(text: &str, now_ms: i64) -> Option<OfEvent> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let d = v.get("data").unwrap_or(&v);
+    match d.get("e").and_then(|e| e.as_str()) {
+        Some("aggTrade") => {
+            let px = json_f64(d.get("p")?)?;
+            let sz = json_f64(d.get("q")?)?;
+            let ts = d.get("T").and_then(json_i64).unwrap_or(now_ms);
+            let maker_buy = d.get("m").and_then(|m| m.as_bool()).unwrap_or(false);
+            if px <= 0.0 || sz <= 0.0 {
+                return None;
+            }
+            Some(OfEvent::Trades(vec![TradePrint {
+                ts,
+                px,
+                sz,
+                buy: !maker_buy,
+                src: OfSource::Bn.index() as u8,
+            }]))
+        }
+        _ => {
+            // depth20: {"lastUpdateId":..,"bids":[[px,qty]..],"asks":[..]}
+            let side = |k: &str| -> Vec<BookLevel> {
+                d.get(k)
+                    .and_then(|a| a.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|l| {
+                                let pair = l.as_array()?;
+                                Some(BookLevel {
+                                    px: json_f64(pair.first()?)?,
+                                    sz: json_f64(pair.get(1)?)?,
+                                    n: 0,
+                                })
+                            })
+                            .filter(|l| l.px > 0.0 && l.sz > 0.0)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let (bids, asks) = (side("bids"), side("asks"));
+            if bids.is_empty() || asks.is_empty() {
+                None
+            } else {
+                Some(OfEvent::Book { bids, asks, ts: now_ms })
+            }
+        }
+    }
+}
+
+/// OKX public WS message: books5 (5 levels/side, rows
+/// [px, szContracts, _, orderCount]) and trades
+/// (side buy/sell, sz in contracts -> coin via ctVal).
+pub fn parse_okx_message(text: &str, coin: &str) -> Option<OfEvent> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let channel = v.get("arg")?.get("channel")?.as_str()?;
+    let data = v.get("data")?.as_array()?;
+    let ct = okx_ct_val(coin);
+    match channel {
+        "books5" | "books" => {
+            let d = data.first()?;
+            let ts = d.get("ts").and_then(json_i64).unwrap_or(0);
+            let side = |k: &str| -> Vec<BookLevel> {
+                d.get(k)
+                    .and_then(|a| a.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|l| {
+                                let row = l.as_array()?;
+                                Some(BookLevel {
+                                    px: json_f64(row.first()?)?,
+                                    sz: json_f64(row.get(1)?)? * ct,
+                                    n: row
+                                        .get(3)
+                                        .and_then(json_i64)
+                                        .unwrap_or(0)
+                                        .max(0) as u32,
+                                })
+                            })
+                            .filter(|l| l.px > 0.0 && l.sz > 0.0)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let (bids, asks) = (side("bids"), side("asks"));
+            if bids.is_empty() || asks.is_empty() {
+                None
+            } else {
+                Some(OfEvent::Book { bids, asks, ts })
+            }
+        }
+        "trades" => {
+            let trades: Vec<TradePrint> = data
+                .iter()
+                .filter_map(|t| {
+                    let px = json_f64(t.get("px")?)?;
+                    let sz = json_f64(t.get("sz")?)? * ct;
+                    if px <= 0.0 || sz <= 0.0 {
+                        return None;
+                    }
+                    Some(TradePrint {
+                        ts: t.get("ts").and_then(json_i64).unwrap_or(0),
+                        px,
+                        sz,
+                        buy: t.get("side").and_then(|s| s.as_str()) == Some("buy"),
+                        src: OfSource::Okx.index() as u8,
+                    })
+                })
+                .collect();
+            if trades.is_empty() {
+                None
+            } else {
+                Some(OfEvent::Trades(trades))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Lighter market lookup from GET /api/v1/orderBooks:
+/// tolerant to wrapper shape (bare array, or an object
+/// holding the array under order_books/data/markets) and
+/// to field names (symbol/name, market_id/marketId/id).
+/// Unknown shapes return None -- the UI then says the
+/// market was not found instead of guessing an id.
+pub fn lit_market_id(body: &str, coin: &str) -> Option<i64> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let want = of_base_symbol(coin);
+    // {"BTC": 1, ...} map shape.
+    if let Some(obj) = v.as_object() {
+        for (k, val) in obj {
+            if of_base_symbol(k) == want {
+                if let Some(id) = json_i64(val) {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    let arr: &Vec<serde_json::Value> = match v.as_array() {
+        Some(a) => a,
+        None => ["order_books", "orderBooks", "data", "markets", "result"]
+            .iter()
+            .find_map(|k| v.get(k).and_then(|x| x.as_array()))?,
+    };
+    for entry in arr {
+        let sym = ["symbol", "name", "market", "ticker"]
+            .iter()
+            .find_map(|k| entry.get(k).and_then(|x| x.as_str()));
+        if let Some(sym) = sym {
+            if of_base_symbol(sym) == want {
+                return ["market_id", "marketId", "id"]
+                    .iter()
+                    .find_map(|k| entry.get(k).and_then(json_i64));
+            }
+        }
+    }
+    None
+}
+
+/// Lighter book message, tolerant parse: snapshot on
+/// subscribe, deltas after (size 0 removes a level).
+/// Returns (is_snapshot, bids, asks, nonce, begin_nonce);
+/// levels keep zero-size rows so delta removal works.
+pub fn parse_lit_book(
+    text: &str,
+) -> Option<(bool, Vec<BookLevel>, Vec<BookLevel>, Option<i64>, Option<i64>)> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let channel = v.get("channel").and_then(|c| c.as_str()).unwrap_or("");
+    let typ = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    if !channel.starts_with("order_book") && !typ.contains("order_book") {
+        return None;
+    }
+    // Book object: top level, or nested order_book/data.
+    let book = [Some(&v), v.get("order_book"), v.get("data")]
+        .into_iter()
+        .flatten()
+        .find(|o| o.get("bids").is_some() && o.get("asks").is_some())?;
+    let side = |k: &str| -> Vec<BookLevel> {
+        book.get(k)
+            .and_then(|a| a.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|l| {
+                        if let Some(row) = l.as_array() {
+                            Some(BookLevel {
+                                px: json_f64(row.first()?)?,
+                                sz: json_f64(row.get(1)?)?,
+                                n: 0,
+                            })
+                        } else {
+                            Some(BookLevel {
+                                px: json_f64(l.get("price").or_else(|| l.get("px"))?)?,
+                                sz: json_f64(l.get("size").or_else(|| l.get("sz"))?)?,
+                                n: 0,
+                            })
+                        }
+                    })
+                    .filter(|l| l.px > 0.0 && l.sz >= 0.0)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let nonce = book
+        .get("nonce")
+        .and_then(json_i64)
+        .or_else(|| v.get("nonce").and_then(json_i64));
+    let begin = book
+        .get("begin_nonce")
+        .and_then(json_i64)
+        .or_else(|| v.get("begin_nonce").and_then(json_i64));
+    let snapshot = typ.contains("subscribed") || begin.is_none();
+    Some((snapshot, side("bids"), side("asks"), nonce, begin))
+}
+
+/// Lighter trade message, tolerant parse. Taker side:
+/// is_maker_ask=true means the maker was the ask, so the
+/// taker bought. A plain side field wins when present.
+/// Timestamps may be seconds or milliseconds.
+pub fn parse_lit_trades(text: &str, now_ms: i64) -> Option<Vec<TradePrint>> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let channel = v.get("channel").and_then(|c| c.as_str()).unwrap_or("");
+    let typ = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    if !channel.starts_with("trade") && !typ.contains("trade") {
+        return None;
+    }
+    let arr = ["trades", "trade", "data"]
+        .iter()
+        .find_map(|k| v.get(k).and_then(|x| x.as_array()))?;
+    let trades: Vec<TradePrint> = arr
+        .iter()
+        .filter_map(|t| {
+            let px = json_f64(t.get("price").or_else(|| t.get("px"))?)?;
+            let sz = json_f64(
+                t.get("size")
+                    .or_else(|| t.get("sz"))
+                    .or_else(|| t.get("amount"))?,
+            )?;
+            if px <= 0.0 || sz <= 0.0 {
+                return None;
+            }
+            let raw_ts = ["timestamp", "time", "ts", "created_at"]
+                .iter()
+                .find_map(|k| t.get(k).and_then(json_i64))
+                .unwrap_or(now_ms);
+            let ts = if raw_ts > 0 && raw_ts < 10_000_000_000 {
+                raw_ts * 1000
+            } else {
+                raw_ts
+            };
+            let buy = if let Some(side) = t.get("side").and_then(|s| s.as_str()) {
+                side.eq_ignore_ascii_case("buy") || side == "B"
+            } else if let Some(maker_ask) = ["is_maker_ask", "maker_is_ask", "is_ask_maker"]
+                .iter()
+                .find_map(|k| t.get(k).and_then(|x| x.as_bool()))
+            {
+                maker_ask
+            } else {
+                return None; // no side info: skip, never guess
+            };
+            Some(TradePrint { ts, px, sz, buy, src: OfSource::Lit.index() as u8 })
+        })
+        .collect();
+    if trades.is_empty() {
+        None
+    } else {
+        Some(trades)
+    }
+}
+
+/// Stateful Lighter book: snapshot replaces, deltas apply
+/// (size 0 removes). A begin_nonce gap means we missed a
+/// delta -- caller reconnects for a fresh snapshot rather
+/// than showing a silently wrong book.
+#[derive(Clone, Debug, Default)]
+pub struct LitBook {
+    pub bids: std::collections::BTreeMap<u64, (f64, f64)>,
+    pub asks: std::collections::BTreeMap<u64, (f64, f64)>,
+    pub nonce: Option<i64>,
+}
+impl LitBook {
+    pub fn apply_snapshot(&mut self, bids: &[BookLevel], asks: &[BookLevel], nonce: Option<i64>) {
+        self.bids.clear();
+        self.asks.clear();
+        for l in bids {
+            if l.sz > 0.0 {
+                self.bids.insert(l.px.to_bits(), (l.px, l.sz));
+            }
+        }
+        for l in asks {
+            if l.sz > 0.0 {
+                self.asks.insert(l.px.to_bits(), (l.px, l.sz));
+            }
+        }
+        self.nonce = nonce;
+    }
+    /// False = nonce gap, resync needed.
+    pub fn apply_delta(
+        &mut self,
+        bids: &[BookLevel],
+        asks: &[BookLevel],
+        nonce: Option<i64>,
+        begin_nonce: Option<i64>,
+    ) -> bool {
+        if let (Some(have), Some(begin)) = (self.nonce, begin_nonce) {
+            if begin != have {
+                return false;
+            }
+        }
+        for l in bids {
+            if l.sz > 0.0 {
+                self.bids.insert(l.px.to_bits(), (l.px, l.sz));
+            } else {
+                self.bids.remove(&l.px.to_bits());
+            }
+        }
+        for l in asks {
+            if l.sz > 0.0 {
+                self.asks.insert(l.px.to_bits(), (l.px, l.sz));
+            } else {
+                self.asks.remove(&l.px.to_bits());
+            }
+        }
+        if nonce.is_some() {
+            self.nonce = nonce;
+        }
+        true
+    }
+    /// Top `n` levels per side, best first.
+    pub fn levels(&self, n: usize) -> (Vec<BookLevel>, Vec<BookLevel>) {
+        let mut bids: Vec<BookLevel> = self
+            .bids
+            .values()
+            .map(|(px, sz)| BookLevel { px: *px, sz: *sz, n: 0 })
+            .collect();
+        bids.sort_by(|a, b| b.px.partial_cmp(&a.px).unwrap_or(std::cmp::Ordering::Equal));
+        bids.truncate(n);
+        let mut asks: Vec<BookLevel> = self
+            .asks
+            .values()
+            .map(|(px, sz)| BookLevel { px: *px, sz: *sz, n: 0 })
+            .collect();
+        asks.sort_by(|a, b| a.px.partial_cmp(&b.px).unwrap_or(std::cmp::Ordering::Equal));
+        asks.truncate(n);
+        (bids, asks)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1303,9 +2125,11 @@ mod tests {
         // Wheel stops at both ends.
         assert_eq!(mini_next_idx(Some(47), 48, 1, false), Some(47));
         assert_eq!(mini_next_idx(Some(0), 48, -1, false), Some(0));
-        // Coin outside pool snaps to #1 forward, #48 backward.
+        // Coin outside pool enters at #1 (2.10.28 fix).
         assert_eq!(mini_next_idx(None, 48, 1, true), Some(0));
-        assert_eq!(mini_next_idx(None, 48, -1, false), Some(47));
+        // 2.10.28: outside-pool coin enters at head,
+        // never teleports to last on one notch.
+        assert_eq!(mini_next_idx(None, 48, -1, false), Some(0));
         assert_eq!(mini_next_idx(Some(3), 0, 1, true), None);
     }
 
@@ -1992,15 +2816,16 @@ pub fn esc_action(
 /// deliberately NOT in this list: it is pinned to the bottom of
 /// the sidebar (above language/theme) and never moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SidebarItem { Wall, List, Single, Mini }
+pub enum SidebarItem { Wall, List, Single, Data, Mini }
 impl SidebarItem {
-    pub const DEFAULT_ORDER: [SidebarItem; 4] = [
+    pub const DEFAULT_ORDER: [SidebarItem; 5] = [
         SidebarItem::Wall, SidebarItem::List, SidebarItem::Single,
-        SidebarItem::Mini,
+        SidebarItem::Data, SidebarItem::Mini,
     ];
     pub fn key(self) -> &'static str {
         match self { SidebarItem::Wall=>"wall", SidebarItem::List=>"list",
-            SidebarItem::Single=>"single", SidebarItem::Mini=>"mini" }
+            SidebarItem::Single=>"single", SidebarItem::Data=>"data",
+            SidebarItem::Mini=>"mini" }
     }
     pub fn from_key(v:&str)->Option<SidebarItem>{
         SidebarItem::DEFAULT_ORDER.iter().copied().find(|i|i.key()==v)
@@ -2043,18 +2868,26 @@ pub fn move_sidebar_item(order:&mut Vec<SidebarItem>, from:usize, to:usize){
 /// is pinned last). Shift+Tab walks backwards. Hold Tab
 /// shows the cheatsheet on every page, Settings included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TabPage { Wall, List, Single, Settings }
-pub fn tab_cycle_page(order: &[SidebarItem], cur: TabPage, dir: i32) -> TabPage {
+pub enum TabPage { Wall, List, Single, Data, Settings }
+fn tab_pages(order: &[SidebarItem]) -> Vec<TabPage> {
+    // Visual sidebar order (2.10.28): drag-ordered Wall/List/
+    // Single, then Data pinned between Single group and
+    // Settings, Settings last. Mini is not a page.
     let mut pages: Vec<TabPage> = order.iter().filter_map(|i| match i {
         SidebarItem::Wall => Some(TabPage::Wall),
         SidebarItem::List => Some(TabPage::List),
         SidebarItem::Single => Some(TabPage::Single),
-        SidebarItem::Mini => None,
+        SidebarItem::Data | SidebarItem::Mini => None,
     }).collect();
     for p in [TabPage::Wall, TabPage::List, TabPage::Single] {
         if !pages.contains(&p) { pages.push(p); }
     }
+    pages.push(TabPage::Data);
     pages.push(TabPage::Settings);
+    pages
+}
+pub fn tab_cycle_page(order: &[SidebarItem], cur: TabPage, dir: i32) -> TabPage {
+    let pages = tab_pages(order);
     let i = pages.iter().position(|p| *p == cur).unwrap_or(0) as i32;
     pages[(i + dir).rem_euclid(pages.len() as i32) as usize]
 }
@@ -2075,20 +2908,65 @@ pub fn wheel_steps(accum: f32, delta: f32, threshold: f32) -> (i32, f32) {
     (steps, total - steps as f32 * threshold)
 }
 
+/// Dock hover wheel -> coin steps (2.10.28, Yip: one
+/// scroll jumped to the last Top-48 coin). Root causes
+/// fixed together: (1) one Windows notch is LineDelta
+/// 3 lines x egui line_scroll_speed 40 = 120 points,
+/// so the old 40-point threshold turned one notch into
+/// 3 coins -- the Dock threshold is now 120, one notch
+/// = one coin, trackpad pixels accumulate to the same
+/// 120; (2) emitted steps are capped at 3 per frame
+/// and any excess travel is dropped (remainder clamped
+/// below one step), so a free-spin flick or a huge
+/// smooth-delta burst can never run to the pool end in
+/// one gesture; (3) ends stop, never wrap (the auto
+/// carousel is the only wrapping path). Sign: egui
+/// wheel down is negative delta = next coin (+1).
+/// Returns (coin_steps, remainder).
+pub fn dock_wheel_coin_steps(accum: f32, delta: f32) -> (i32, f32) {
+    let (raw, rem) = wheel_steps(accum, delta, 120.0);
+    let steps = (-raw).clamp(-3, 3);
+    (steps, rem.clamp(-119.0, 119.0))
+}
+
+/// Party-popper fade (2.10.28): 1.0 until frac 0.62,
+/// linear to exactly 0 at 0.88, 0 after -- the last
+/// visible frame is already clean, nothing lingers.
+pub fn firework_fade(frac: f32) -> f32 {
+    let f = frac.clamp(0.0, 1.0);
+    if f >= 0.88 {
+        0.0
+    } else if f < 0.62 {
+        1.0
+    } else {
+        1.0 - (f - 0.62) / 0.26
+    }
+}
+
+/// Version-button FX clearing (2.10.28, Yip: residual
+/// glow after checking completes / hold released).
+/// A clean repaint is owed whenever an effect turns
+/// OFF (checking -> done, hold -> released, firework
+/// -> cleared): the frame that last drew the effect
+/// must never be the last presented frame.
+pub fn fx_clear_repaint_needed(
+    prev_checking: bool,
+    now_checking: bool,
+    prev_hold: bool,
+    now_hold: bool,
+    prev_firework: bool,
+    now_firework: bool,
+) -> bool {
+    (prev_checking && !now_checking)
+        || (prev_hold && !now_hold)
+        || (prev_firework && !now_firework)
+}
+
 /// Sidebar wheel page step (2.9.17): same page order as Tab
 /// but stops at both ends — wheel never wraps. Tab keeps
 /// cycling via tab_cycle_page.
 pub fn tab_step_page(order: &[SidebarItem], cur: TabPage, dir: i32) -> TabPage {
-    let mut pages: Vec<TabPage> = order.iter().filter_map(|i| match i {
-        SidebarItem::Wall => Some(TabPage::Wall),
-        SidebarItem::List => Some(TabPage::List),
-        SidebarItem::Single => Some(TabPage::Single),
-        SidebarItem::Mini => None,
-    }).collect();
-    for p in [TabPage::Wall, TabPage::List, TabPage::Single] {
-        if !pages.contains(&p) { pages.push(p); }
-    }
-    pages.push(TabPage::Settings);
+    let pages = tab_pages(order);
     let i = pages.iter().position(|p| *p == cur).unwrap_or(0) as i32;
     pages[(i + dir).clamp(0, pages.len() as i32 - 1) as usize]
 }
@@ -2125,6 +3003,128 @@ pub fn classify_tab(held_ms:u64, released:bool)->TabGesture{
     if held_ms>=TAB_LONG_PRESS_MS { TabGesture::LongPress }
     else if released { TabGesture::ShortTap }
     else { TabGesture::Pending }
+}
+
+/// Wall selection-frame visibility (2.10.24, Yip: no mouse
+/// or keyboard input, no selection frame): the frame is an
+/// input signal, not a permanent decoration. It shows at
+/// full strength right after mouse movement over the Wall
+/// or a key press, holds, then fades out over the last
+/// 0.3s and is gone 2.5s after the last input. No input
+/// yet (elapsed None, e.g. fresh start with a still mouse)
+/// means no frame at all. Returns alpha factor 0..=1.
+pub const WALL_SELECTION_HOLD_SECS: f32 = 2.2;
+pub const WALL_SELECTION_FADE_SECS: f32 = 0.3;
+pub fn wall_selection_alpha(elapsed_secs: Option<f32>) -> f32 {
+    match elapsed_secs {
+        None => 0.0,
+        Some(e) if e <= WALL_SELECTION_HOLD_SECS => 1.0,
+        Some(e) if e >= WALL_SELECTION_HOLD_SECS + WALL_SELECTION_FADE_SECS => 0.0,
+        Some(e) => (1.0 - (e - WALL_SELECTION_HOLD_SECS)
+            / WALL_SELECTION_FADE_SECS).clamp(0.0, 1.0),
+    }
+}
+
+/// Checking orb motion (2.10.25, Yip: random agitation,
+/// rotation speed synchronised with the agitation --
+/// more agitated spins faster, calmer spins slower).
+/// One trunk: a single agitation value in 0..=1 drives
+/// the orb rotation speed, the checking-wave amplitude /
+/// frequency / speed and the orb brightness, so the whole
+/// pill reads as one state, not separate animations.
+/// Overall pace stays slow (2.10.23: check runs a random
+/// 3-5s, orb never frantic): rotation speed is the old
+/// constant 0.45 rad/s scaled by 0.4x (calm) to 1.6x
+/// (agitated), i.e. 0.18..=0.72 rad/s.
+/// Agitation is smooth random noise -- a sum of three
+/// sine octaves with per-check random phases -- never
+/// per-frame jitter. Rotation and wave phases are
+/// INTEGRATED from the instantaneous speed
+/// (phase += speed(agitation) * dt), so a speed change
+/// can never make the orb jump position.
+pub const ORB_BASE_ROT_SPEED: f32 = 0.45; // rad/s, 2.10.23 constant
+pub const ORB_SPEED_FACTOR_MIN: f32 = 0.4; // calm
+pub const ORB_SPEED_FACTOR_MAX: f32 = 1.6; // agitated
+
+fn orb_seed_phase(seed: u32, salt: u32) -> f32 {
+    // Deterministic hash -> phase in 0..TAU (same family
+    // as anim::seed_rand; per-check seed, per-octave salt).
+    let mut x = seed.wrapping_add(salt.wrapping_mul(0x9E37_79B9));
+    x = x.wrapping_mul(2654435761);
+    x ^= x >> 15;
+    x = x.wrapping_mul(2246822519);
+    x ^= x >> 13;
+    (x % 10000) as f32 / 10000.0 * std::f32::consts::TAU
+}
+
+/// Smooth random agitation 0..=1 at `elapsed_secs` into a
+/// check seeded by `seed`. Octave periods 3.4s / 2.1s /
+/// 1.15s, weights 0.55 / 0.30 / 0.15 (sum 1.0, so the
+/// result is in bounds by construction).
+pub fn orb_agitation(elapsed_secs: f32, seed: u32) -> f32 {
+    let t = elapsed_secs.max(0.0);
+    let tau = std::f32::consts::TAU;
+    let raw = 0.55 * (tau * t / 3.4 + orb_seed_phase(seed, 1)).sin()
+        + 0.30 * (tau * t / 2.1 + orb_seed_phase(seed, 2)).sin()
+        + 0.15 * (tau * t / 1.15 + orb_seed_phase(seed, 3)).sin();
+    (0.5 + 0.5 * raw).clamp(0.0, 1.0)
+}
+
+/// Orb rotation speed (rad/s) for an agitation level:
+/// monotonic in agitation, slow band 0.18..=0.72 rad/s.
+pub fn orb_rot_speed(agitation: f32) -> f32 {
+    let a = agitation.clamp(0.0, 1.0);
+    ORB_BASE_ROT_SPEED
+        * (ORB_SPEED_FACTOR_MIN + (ORB_SPEED_FACTOR_MAX - ORB_SPEED_FACTOR_MIN) * a)
+}
+
+/// Checking-wave travel speed (rad/s) for the same
+/// agitation value: 0.9 calm .. 2.3 agitated (the old
+/// constant was 1.5, mid-agitation matches it).
+pub fn orb_wave_speed(agitation: f32) -> f32 {
+    0.9 + 1.4 * agitation.clamp(0.0, 1.0)
+}
+
+/// Stateful checking-orb motion for one check. Advance
+/// once per frame with the frame dt; phases integrate
+/// the instantaneous speeds, agitation follows the
+/// smooth seeded noise. Reset (new seed) per check.
+#[derive(Clone, Copy, Debug)]
+pub struct OrbMotion {
+    pub seed: u32,
+    pub elapsed: f32,
+    pub agitation: f32,
+    /// Integrated rotation phase (rad).
+    pub phase: f32,
+    /// Integrated wave phase (rad).
+    pub wave_phase: f32,
+}
+
+impl OrbMotion {
+    pub fn new(seed: u32) -> Self {
+        Self {
+            seed,
+            elapsed: 0.0,
+            agitation: orb_agitation(0.0, seed),
+            phase: 0.0,
+            wave_phase: 0.0,
+        }
+    }
+
+    /// Advance by `dt` seconds (clamped to one slow frame
+    /// so a stall never teleports the orb). Midpoint
+    /// agitation keeps the integral accurate at any fps.
+    pub fn advance(&mut self, dt: f32) {
+        let dt = dt.clamp(0.0, 0.1);
+        if dt <= 0.0 {
+            return;
+        }
+        let mid = orb_agitation(self.elapsed + dt * 0.5, self.seed);
+        self.phase += orb_rot_speed(mid) * dt;
+        self.wave_phase += orb_wave_speed(mid) * dt;
+        self.elapsed += dt;
+        self.agitation = orb_agitation(self.elapsed, self.seed);
+    }
 }
 
 /// Wall cell cursor movement (2.9.2): arrows always select cells.
@@ -2255,20 +3255,22 @@ mod focus_loop_tests {
         // Settings is NOT in the Tab loop; Ctrl+Esc opens it).
         assert_eq!(tab_cycle_page(&o, TabPage::Wall, 1), TabPage::List);
         assert_eq!(tab_cycle_page(&o, TabPage::List, 1), TabPage::Single);
-        assert_eq!(tab_cycle_page(&o, TabPage::Single, 1), TabPage::Settings);
+        assert_eq!(tab_cycle_page(&o, TabPage::Single, 1), TabPage::Data);
+        assert_eq!(tab_cycle_page(&o, TabPage::Data, 1), TabPage::Settings);
         assert_eq!(tab_cycle_page(&o, TabPage::Settings, 1), TabPage::Wall);
         // Shift+Tab backwards, closed loop both ways.
         assert_eq!(tab_cycle_page(&o, TabPage::Wall, -1), TabPage::Settings);
-        assert_eq!(tab_cycle_page(&o, TabPage::Settings, -1), TabPage::Single);
+        assert_eq!(tab_cycle_page(&o, TabPage::Settings, -1), TabPage::Data);
+        assert_eq!(tab_cycle_page(&o, TabPage::Data, -1), TabPage::Single);
         assert_eq!(tab_cycle_page(&o, TabPage::Single, -1), TabPage::List);
         let mut p = TabPage::Wall;
-        for _ in 0..4 { p = tab_cycle_page(&o, p, 1); }
+        for _ in 0..5 { p = tab_cycle_page(&o, p, 1); }
         assert_eq!(p, TabPage::Wall);
         // User drag order is followed; Mini never enters the cycle.
         let custom = [SidebarItem::Single, SidebarItem::Mini,
                       SidebarItem::Wall, SidebarItem::List];
         assert_eq!(tab_cycle_page(&custom, TabPage::Single, 1), TabPage::Wall);
-        assert_eq!(tab_cycle_page(&custom, TabPage::List, 1), TabPage::Settings);
+        assert_eq!(tab_cycle_page(&custom, TabPage::List, 1), TabPage::Data);
         assert_eq!(tab_cycle_page(&custom, TabPage::Wall, -1), TabPage::Single);
     }
 
@@ -2279,7 +3281,7 @@ mod focus_loop_tests {
         assert_eq!(tab_step_page(&o, TabPage::Wall, -1), TabPage::Wall);
         assert_eq!(tab_step_page(&o, TabPage::Settings, 1), TabPage::Settings);
         assert_eq!(tab_step_page(&o, TabPage::Wall, 1), TabPage::List);
-        assert_eq!(tab_step_page(&o, TabPage::Settings, -1), TabPage::Single);
+        assert_eq!(tab_step_page(&o, TabPage::Settings, -1), TabPage::Data);
         // Grid stepped: 24 -> 1 -> 4 -> 8, both ends stop.
         assert_eq!(GridMode::Wall24.stepped(-1), GridMode::Wall24);
         assert_eq!(GridMode::Wall24.stepped(1), GridMode::Single1);
@@ -2298,6 +3300,57 @@ mod focus_loop_tests {
         assert_eq!(wheel_steps(0.0, 95.0, 40.0), (2, 15.0));
         assert_eq!(wheel_steps(15.0, -55.0, 40.0), (-1, 0.0));
         assert_eq!(wheel_steps(0.0, -39.0, 40.0), (0, -39.0));
+    }
+
+    #[test]
+    fn dock_wheel_one_notch_one_coin() {
+        // One Windows notch = 120 points: exactly 1 coin.
+        assert_eq!(dock_wheel_coin_steps(0.0, -120.0), (1, 0.0));
+        assert_eq!(dock_wheel_coin_steps(0.0, 120.0), (-1, 0.0));
+        // Smooth-delta spread over frames accumulates.
+        let (s1, r1) = dock_wheel_coin_steps(0.0, -40.0);
+        let (s2, r2) = dock_wheel_coin_steps(r1, -40.0);
+        let (s3, r3) = dock_wheel_coin_steps(r2, -40.0);
+        assert_eq!((s1, s2, s3, r3), (0, 0, 1, 0.0));
+        // A huge burst caps at 3 and drops the excess:
+        // never runs to the pool end in one gesture.
+        assert_eq!(dock_wheel_coin_steps(0.0, -10000.0), (3, -40.0));
+        assert_eq!(dock_wheel_coin_steps(0.0, 10000.0).0, -3);
+        // Direction reversal cancels the remainder first.
+        assert_eq!(dock_wheel_coin_steps(-100.0, 100.0), (0, 0.0));
+    }
+
+    #[test]
+    fn dock_wheel_ends_stop_and_no_teleport() {
+        // Wheel path never wraps at either end.
+        assert_eq!(mini_next_idx(Some(0), 48, -1, false), Some(0));
+        assert_eq!(mini_next_idx(Some(47), 48, 1, false), Some(47));
+        assert_eq!(mini_next_idx(Some(10), 48, 1, false), Some(11));
+        // Current coin outside pool: enter at head, never
+        // teleport to the last coin (the reported bug).
+        assert_eq!(mini_next_idx(None, 48, -1, false), Some(0));
+        assert_eq!(mini_next_idx(None, 48, 1, false), Some(0));
+        // Carousel still wraps.
+        assert_eq!(mini_next_idx(Some(47), 48, 1, true), Some(0));
+    }
+
+    #[test]
+    fn version_fx_clears_on_completion_and_release() {
+        assert_eq!(firework_fade(0.0), 1.0);
+        assert_eq!(firework_fade(0.62), 1.0);
+        assert!(firework_fade(0.75) > 0.0 && firework_fade(0.75) < 1.0);
+        assert_eq!(firework_fade(0.88), 0.0);
+        assert_eq!(firework_fade(1.0), 0.0);
+        // Checking completes -> clean repaint owed.
+        assert!(fx_clear_repaint_needed(true, false, false, false, false, false));
+        // Hold released -> clean repaint owed.
+        assert!(fx_clear_repaint_needed(false, false, true, false, false, false));
+        // Firework cleared -> clean repaint owed.
+        assert!(fx_clear_repaint_needed(false, false, false, false, true, false));
+        // Effects turning on / staying on owe nothing.
+        assert!(!fx_clear_repaint_needed(false, true, false, true, false, true));
+        assert!(!fx_clear_repaint_needed(true, true, true, true, true, true));
+        assert!(!fx_clear_repaint_needed(false, false, false, false, false, false));
     }
 
     #[test]
@@ -2338,19 +3391,19 @@ mod focus_loop_tests {
         // out (pinned bottom), the rest keeps the user's order
         assert_eq!(parse_sidebar_order("list,wall,settings,shortcuts,mini"),
             vec![SidebarItem::List,SidebarItem::Wall,SidebarItem::Mini,
-                 SidebarItem::Single]);
+                 SidebarItem::Single,SidebarItem::Data]);
         // junk + duplicates tolerated, nothing lost
         let o=parse_sidebar_order("junk,mini,mini,wall");
-        assert_eq!(o.len(),4);
+        assert_eq!(o.len(),5);
         assert_eq!(o[0],SidebarItem::Mini);
         assert_eq!(parse_sidebar_order(&sidebar_order_key(&o)),o);
         let mut o=SidebarItem::DEFAULT_ORDER.to_vec();
         move_sidebar_item(&mut o,0,2);
         assert_eq!(o[2],SidebarItem::Wall);
-        move_sidebar_item(&mut o,3,0);
+        move_sidebar_item(&mut o,4,0);
         assert_eq!(o[0],SidebarItem::Mini);
         move_sidebar_item(&mut o,99,0); // no panic
-        assert_eq!(o.len(),4);
+        assert_eq!(o.len(),5);
     }
     #[test]
     fn wall_cursor_arrows_wrap_and_cross_pages() {
@@ -2369,6 +3422,19 @@ mod focus_loop_tests {
         assert_eq!(move_wall_cursor(3, 24, 2, 0, 1), 5);
         assert_eq!(move_wall_cursor(0, 24, 1, 0, 1), 1);
         assert_eq!(move_wall_cursor(9, 0, 6, 1, 0), 0);
+    }
+    #[test]
+    fn wall_selection_frame_needs_input() {
+        // No input yet: no frame (2.10.24).
+        assert_eq!(wall_selection_alpha(None), 0.0);
+        // Fresh input and through the hold: full frame.
+        assert_eq!(wall_selection_alpha(Some(0.0)), 1.0);
+        assert_eq!(wall_selection_alpha(Some(2.2)), 1.0);
+        // Fading, then gone 2.5s after last input.
+        let mid = wall_selection_alpha(Some(2.35));
+        assert!(mid > 0.4 && mid < 0.6, "mid fade {mid}");
+        assert_eq!(wall_selection_alpha(Some(2.5)), 0.0);
+        assert_eq!(wall_selection_alpha(Some(60.0)), 0.0);
     }
     #[test]
     fn wall_hover_cell_hit_test() {
@@ -2477,4 +3543,377 @@ mod focus_loop_tests {
         assert_eq!(pick_dock_monitor(&areas, ""), Some(work));
         assert_eq!(pick_dock_monitor(&areas, "9,9,9,9"), Some(work));
     }
+    #[test]
+    fn orb_agitation_random_smooth_bounded() {
+        // 2.10.25: agitation stays in 0..=1, actually
+        // varies over a 4s check (random per seed, not a
+        // fixed ramp), and moves smoothly -- no jitter.
+        for seed in [1u32, 42, 123_456, 0xDEAD_BEEF, 987_654_321] {
+            let mut lo = 1.0f32;
+            let mut hi = 0.0f32;
+            let mut prev = orb_agitation(0.0, seed);
+            for i in 0..=240 {
+                let a = orb_agitation(i as f32 / 60.0, seed);
+                assert!((0.0..=1.0).contains(&a), "seed {seed} a {a}");
+                // One 60fps frame never jumps (smooth noise).
+                assert!((a - prev).abs() < 0.03, "seed {seed} jump {} -> {a}", prev);
+                prev = a;
+                lo = lo.min(a);
+                hi = hi.max(a);
+            }
+            assert!(hi - lo > 0.4, "seed {seed} barely varies: {lo}..{hi}");
+        }
+        // Different checks, different agitation paths.
+        assert!((orb_agitation(1.0, 1) - orb_agitation(1.0, 42)).abs() > 0.01
+            || (orb_agitation(2.0, 1) - orb_agitation(2.0, 42)).abs() > 0.01);
+    }
+    #[test]
+    fn orb_speed_synced_to_agitation() {
+        // Rotation speed monotonic in agitation, slow band
+        // 0.4x..1.6x of the 2.10.23 constant 0.45 rad/s.
+        assert!((orb_rot_speed(0.0) - 0.18).abs() < 1e-6);
+        assert!((orb_rot_speed(1.0) - 0.72).abs() < 1e-6);
+        assert!(orb_rot_speed(0.0) < orb_rot_speed(0.5));
+        assert!(orb_rot_speed(0.5) < orb_rot_speed(1.0));
+        // Out-of-range agitation clamps, never frantic.
+        assert_eq!(orb_rot_speed(-1.0), orb_rot_speed(0.0));
+        assert_eq!(orb_rot_speed(2.0), orb_rot_speed(1.0));
+        // Wave speed follows the same agitation value.
+        assert!(orb_wave_speed(0.0) < orb_wave_speed(1.0));
+    }
+    #[test]
+    fn orb_phase_integrates_without_jumps() {
+        // Phase is integrated from instantaneous speed:
+        // every frame step is bounded by max speed * dt,
+        // phase only moves forward, and 30fps vs 60fps
+        // partitions of the same 4s check land on (nearly)
+        // the same phase -- speed changes never teleport.
+        let run = |dt: f32| {
+            let mut m = OrbMotion::new(42);
+            let mut prev_phase = m.phase;
+            let mut prev_wave = m.wave_phase;
+            let steps = (4.0 / dt).round() as usize;
+            for _ in 0..steps {
+                m.advance(dt);
+                let step = m.phase - prev_phase;
+                assert!(step >= 0.0, "phase went backwards {step}");
+                assert!(step <= orb_rot_speed(1.0) * dt + 1e-6,
+                    "phase jump {step} in dt {dt}");
+                let wstep = m.wave_phase - prev_wave;
+                assert!(wstep >= 0.0 && wstep <= orb_wave_speed(1.0) * dt + 1e-6,
+                    "wave jump {wstep} in dt {dt}");
+                prev_phase = m.phase;
+                prev_wave = m.wave_phase;
+            }
+            m
+        };
+        let m60 = run(1.0 / 60.0);
+        let m30 = run(1.0 / 30.0);
+        assert!((m60.phase - m30.phase).abs() < 0.01,
+            "fps-dependent phase: {} vs {}", m60.phase, m30.phase);
+        assert!((m60.wave_phase - m30.wave_phase).abs() < 0.02,
+            "fps-dependent wave phase: {} vs {}", m60.wave_phase, m30.wave_phase);
+        // Mean speed over the check stays in the slow band.
+        let mean = m60.phase / 4.0;
+        assert!(mean > orb_rot_speed(0.0) && mean < orb_rot_speed(1.0),
+            "mean speed {mean}");
+        // A stall dt is clamped: no teleport after a hang.
+        let mut m = OrbMotion::new(7);
+        m.advance(5.0);
+        assert!(m.phase <= orb_rot_speed(1.0) * 0.1 + 1e-6);
+        assert!(m.elapsed <= 0.1 + 1e-6);
+    }
+    #[test]
+    fn orderflow_bucket_and_delta_labels() {
+        assert_eq!(nice_bucket(22.0), 25.0);
+        assert_eq!(nice_bucket(8.0), 10.0);
+        assert_eq!(nice_bucket(0.04), 0.05);
+        assert_eq!(nice_bucket(0.0), 1.0);
+        assert_eq!(bucket_idx(49_371.0, 25.0), 1974);
+        assert_eq!(fmt_delta(1_240_000.0), "+1.2M");
+        assert_eq!(fmt_delta(-478_000.0), "-478K");
+        assert_eq!(fmt_delta(900.0), "+900");
+        assert_eq!(log_intensity(0.0, 100.0), 0.0);
+        assert!((log_intensity(100.0, 100.0) - 1.0).abs() < 1e-6);
+        assert!(log_intensity(10.0, 100.0) > 0.3);
+    }
+    #[test]
+    fn orderflow_footprint_aggregates_by_candle_and_bucket() {
+        let trades = vec![
+            TradePrint { ts: 60_500, px: 100.0, sz: 2.0, buy: true, src: 3 },
+            TradePrint { ts: 61_000, px: 101.0, sz: 1.0, buy: false, src: 0 },
+            TradePrint { ts: 119_000, px: 110.0, sz: 1.0, buy: true, src: 3 },
+            TradePrint { ts: 10_000, px: 100.0, sz: 9.0, buy: true, src: 3 },
+        ];
+        let fp = aggregate_footprint(&trades, 60_000, 25.0, 60_000, 180_000);
+        assert_eq!(fp.len(), 1);
+        let cell = fp[&(60_000, 4)];
+        assert!((cell.0 - 310.0).abs() < 1e-9);
+        assert!((cell.1 - 101.0).abs() < 1e-9);
+        let bids = [BookLevel { px: 100.0, sz: 3.0, n: 2 }];
+        let asks = [BookLevel { px: 101.0, sz: 1.0, n: 1 }];
+        assert!(book_imbalance(&bids, &asks) > 0.7);
+        assert_eq!(book_imbalance(&[], &[]), 0.5);
+    }
+    #[test]
+    fn of_source_toggle_at_least_one_and_combo_label() {
+        // Default HYPE only; turning HYPE off alone refused.
+        let mask = [false, false, false, true];
+        assert_eq!(toggle_of_source(mask, 3), None);
+        let mask = toggle_of_source(mask, 0).unwrap();
+        assert_eq!(mask, [true, false, false, true]);
+        assert_eq!(of_source_combo_label(mask), "Σ BN+HYPE");
+        assert_eq!(of_source_combo_label([false, false, false, true]), "HYPE");
+        assert_eq!(of_source_combo_label([true, true, true, true]), "Σ BN+OKX+LIT+HYPE");
+        let mask = toggle_of_source(mask, 3).unwrap();
+        assert_eq!(toggle_of_source(mask, 0), None);
+        assert_eq!(toggle_of_source(mask, 9), None);
+    }
+    #[test]
+    fn of_alpha_scales_and_clamps() {
+        assert_eq!(clamp_of_alpha_pct(5), 20);
+        assert_eq!(clamp_of_alpha_pct(85), 85);
+        assert_eq!(clamp_of_alpha_pct(500), 100);
+        assert_eq!(of_alpha(200, 100), 200);
+        assert_eq!(of_alpha(200, 50), 100);
+        assert_eq!(of_alpha(200, 20), 40);
+        assert!(of_alpha(226, 85) > of_alpha(226, 50));
+        assert_eq!(of_alpha(255, 100), 255);
+    }
+    #[test]
+    fn fp_grid_cells_never_overlap_and_align() {
+        // 2.10.29: every cell rect derives from
+        // (column, absolute bucket) with fixed gaps.
+        let g = FpGrid {
+            left: 100.0, top: 50.0, col_w: 68.0, row_h: 22.0,
+            top_idx: 1999, bot_idx: 1982, bucket: 25.0,
+        };
+        assert_eq!(g.rows(), 18);
+        let mut rects = Vec::new();
+        for col in 0..11usize {
+            for idx in g.bot_idx..=g.top_idx {
+                rects.push(g.cell_rect(col, idx).unwrap());
+            }
+        }
+        for a in 0..rects.len() {
+            for b in a + 1..rects.len() {
+                let (x1, y1, w1, h1) = rects[a];
+                let (x2, y2, w2, h2) = rects[b];
+                let overlap = x1 < x2 + w2 && x2 < x1 + w1 && y1 < y2 + h2 && y2 < y1 + h1;
+                assert!(!overlap, "cells {a} {b} overlap");
+            }
+        }
+        // Adjacent columns keep a 2px gap, rows a 1px gap.
+        let c0 = g.cell_rect(0, 1990).unwrap();
+        let c1 = g.cell_rect(1, 1990).unwrap();
+        assert!((c1.0 - (c0.0 + c0.2) - 2.0).abs() < 1e-4);
+        let r0 = g.cell_rect(0, 1990).unwrap();
+        let r1 = g.cell_rect(0, 1989).unwrap();
+        assert!((r1.1 - (r0.1 + r0.3) - 1.0).abs() < 1e-4);
+        // Column centre = cell centre (stats/wick align).
+        for col in 0..11usize {
+            let r = g.cell_rect(col, 1990).unwrap();
+            assert!((g.col_center(col) - (r.0 + r.2 / 2.0)).abs() < 1e-4);
+        }
+        // Outside the grid: no rect, no bucket, no column.
+        assert!(g.cell_rect(0, 2000).is_none());
+        assert!(g.cell_rect(0, 1981).is_none());
+        assert_eq!(g.col_at_x(99.0, 11), None);
+        assert_eq!(g.col_at_x(100.0, 11), Some(0));
+        assert_eq!(g.col_at_x(100.0 + 68.0 * 10.5, 11), Some(10));
+        assert_eq!(g.col_at_x(100.0 + 68.0 * 11.0, 11), None);
+    }
+    #[test]
+    fn fp_grid_bucket_identity_is_absolute() {
+        // Bucket idx <-> price range is absolute: the
+        // same idx means the same prices whatever the
+        // visible range is, and pointer y round-trips.
+        let g = FpGrid {
+            left: 0.0, top: 0.0, col_w: 60.0, row_h: 20.0,
+            top_idx: 1999, bot_idx: 1982, bucket: 25.0,
+        };
+        assert_eq!(g.bucket_range(1974), (49_350.0, 49_375.0));
+        assert_eq!(bucket_idx(49_371.0, 25.0), 1974);
+        assert_eq!(bucket_idx(49_375.0, 25.0), 1975);
+        for idx in g.bot_idx..=g.top_idx {
+            let r = g.cell_rect(3, idx).unwrap();
+            assert_eq!(g.bucket_at_y(r.1 + r.3 / 2.0), Some(idx));
+            let (lo, hi) = g.bucket_range(idx);
+            // Wick y for a price stays inside its row.
+            let y = g.y_of_price((lo + hi) / 2.0);
+            assert!(y >= r.1 - 0.5 && y <= r.1 + r.3 + 0.5);
+        }
+        // Range change does not move a bucket's identity:
+        // a taller grid with a higher top keeps idx->price.
+        let g2 = FpGrid { top_idx: 2010, ..g };
+        assert_eq!(g2.bucket_range(1990), g.bucket_range(1990));
+        assert_eq!(g.bucket_at_y(-1.0), None);
+        assert_eq!(g.bucket_at_y(20.0 * 18.0 + 1.0), None);
+    }
+    #[test]
+    fn big_block_threshold_adaptive_and_uncalibrated() {
+        // Too few cells: nothing is ever marked.
+        assert_eq!(big_block_threshold(&[1e6, 2e6]), f64::INFINITY);
+        assert!(!is_big_block(1e9, big_block_threshold(&[])));
+        // Median 100K -> threshold 800K (8x).
+        let totals = [50_000.0, 80_000.0, 100_000.0, 100_000.0, 120_000.0,
+                      90_000.0, 110_000.0, 100_000.0, 11_000_000.0];
+        let th = big_block_threshold(&totals);
+        assert!((th - 800_000.0).abs() < 1.0, "th={th}");
+        assert!(is_big_block(11_000_000.0, th));
+        assert!(!is_big_block(500_000.0, th));
+        assert_eq!(fmt_notional(11_000_000.0), "11.0M");
+        assert_eq!(fmt_notional(478_000.0), "478K");
+        assert_eq!(fmt_notional(123_000_000.0), "123M");
+    }
+    #[test]
+    fn heat_and_fp_alpha_capped() {
+        // Heatmap can never fuse into a solid wall:
+        // even max intensity at 100% opacity caps at 128.
+        assert!(heat_alpha(1.0, 100) <= 128);
+        assert!(heat_alpha(0.5, 100) < heat_alpha(1.0, 100));
+        assert!(heat_alpha(1.0, 20) < heat_alpha(1.0, 100));
+        assert!(fp_cell_alpha(1.0, 100) <= 235);
+        // Sqrt intensity does not saturate like log:
+        // a 38%-of-max bucket stays mid-faint.
+        assert!(heat_intensity(50_000.0, 130_000.0) < 0.65);
+        assert_eq!(heat_intensity(0.0, 130_000.0), 0.0);
+        assert!((heat_intensity(130_000.0, 130_000.0) - 1.0).abs() < 1e-6);
+        assert!(fp_cell_alpha(0.0, 85) < fp_cell_alpha(1.0, 85));
+    }
+    #[test]
+    fn of_symbol_mapping_bn_okx() {
+        assert_eq!(bn_symbol("BTC"), "btcusdt");
+        assert_eq!(bn_symbol("xyz:NVDA"), "nvdausdt");
+        assert_eq!(okx_inst_id("ETH"), "ETH-USDT-SWAP");
+        assert_eq!(okx_inst_id("xyz:TSLA"), "TSLA-USDT-SWAP");
+        assert_eq!(okx_ct_val("BTC"), 0.01);
+        assert_eq!(okx_ct_val("ETH"), 0.1);
+        assert_eq!(okx_ct_val("SOL"), 1.0);
+        assert_eq!(okx_ct_val("DOGE"), 1.0);
+    }
+    #[test]
+    fn of_mixed_footprint_and_book_merge() {
+        // Sigma: BN sell + HYPE buy in same candle/bucket sum.
+        let trades = vec![
+            TradePrint { ts: 60_500, px: 100.0, sz: 2.0, buy: true, src: 3 },
+            TradePrint { ts: 61_000, px: 101.0, sz: 1.0, buy: false, src: 0 },
+            TradePrint { ts: 62_000, px: 100.0, sz: 1.0, buy: true, src: 1 },
+        ];
+        let fp = aggregate_footprint(&trades, 60_000, 25.0, 60_000, 120_000);
+        let cell = fp[&(60_000, 4)];
+        assert!((cell.0 - 300.0).abs() < 1e-9);
+        assert!((cell.1 - 101.0).abs() < 1e-9);
+        // DOM bucket merge: quantities + counts add.
+        let b1 = [BookLevel { px: 100.0, sz: 1.0, n: 2 }];
+        let a1 = [BookLevel { px: 126.0, sz: 1.0, n: 1 }];
+        let b2 = [BookLevel { px: 110.0, sz: 3.0, n: 4 }, BookLevel { px: 80.0, sz: 1.0, n: 1 }];
+        let a2 = [BookLevel { px: 130.0, sz: 2.0, n: 3 }];
+        let (bids, asks) = merge_books_bucket(&[(&b1, &a1), (&b2, &a2)], 25.0);
+        assert_eq!(bids.len(), 2);
+        assert_eq!(bids[0].px, 100.0);
+        assert!((bids[0].sz - 4.0).abs() < 1e-9);
+        assert_eq!(bids[0].n, 6);
+        assert_eq!(asks.len(), 1);
+        assert!((asks[0].sz - 3.0).abs() < 1e-9);
+    }
+    #[test]
+    fn of_bn_okx_parsers() {
+        let bn = parse_bn_message(
+            r#"{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","p":"100.5","q":"2","T":123,"m":true}}"#,
+            999,
+        );
+        match bn {
+            Some(OfEvent::Trades(t)) => {
+                assert_eq!(t.len(), 1);
+                assert!(!t[0].buy); // m=true: taker sold
+                assert_eq!(t[0].src, 0);
+            }
+            other => panic!("bn aggTrade: {other:?}"),
+        }
+        let bn_book = parse_bn_message(
+            r#"{"stream":"btcusdt@depth20@100ms","data":{"lastUpdateId":1,"bids":[["100","1.5"]],"asks":[["101","2"]]}}"#,
+            999,
+        );
+        match bn_book {
+            Some(OfEvent::Book { bids, asks, ts }) => {
+                assert_eq!(ts, 999);
+                assert_eq!(bids[0].sz, 1.5);
+                assert_eq!(asks[0].px, 101.0);
+            }
+            other => panic!("bn depth: {other:?}"),
+        }
+        let okx = parse_okx_message(
+            r#"{"arg":{"channel":"trades","instId":"BTC-USDT-SWAP"},"data":[{"px":"100","sz":"10","side":"buy","ts":"555"}]}"#,
+            "BTC",
+        );
+        match okx {
+            Some(OfEvent::Trades(t)) => {
+                assert!(t[0].buy);
+                assert!((t[0].sz - 0.1).abs() < 1e-9); // 10 contracts x 0.01
+            }
+            other => panic!("okx trades: {other:?}"),
+        }
+        let okx_book = parse_okx_message(
+            r#"{"arg":{"channel":"books5","instId":"ETH-USDT-SWAP"},"data":[{"bids":[["100","10","0","3"]],"asks":[["101","20","0","4"]],"ts":"777"}]}"#,
+            "ETH",
+        );
+        match okx_book {
+            Some(OfEvent::Book { bids, asks, ts }) => {
+                assert_eq!(ts, 777);
+                assert!((bids[0].sz - 1.0).abs() < 1e-9); // 10 x 0.1
+                assert_eq!(asks[0].n, 4);
+            }
+            other => panic!("okx book: {other:?}"),
+        }
+        assert_eq!(parse_okx_message(r#"{"event":"subscribe"}"#, "BTC"), None);
+    }
+    #[test]
+    fn of_lit_market_and_book_delta() {
+        assert_eq!(
+            lit_market_id(r#"[{"symbol":"ETH","market_id":0},{"symbol":"BTC","market_id":1}]"#, "BTC"),
+            Some(1)
+        );
+        assert_eq!(
+            lit_market_id(r#"{"order_books":[{"symbol":"ETH","market_id":0}]}"#, "xyz:ETH"),
+            Some(0)
+        );
+        assert_eq!(lit_market_id(r#"[{"symbol":"ETH","market_id":0}]"#, "DOGE"), None);
+        assert_eq!(lit_market_id("not json", "BTC"), None);
+        let (snap, bids, asks, nonce, _) = parse_lit_book(
+            r#"{"type":"subscribed/order_book","channel":"order_book:1","order_book":{"bids":[{"price":"100","size":"1"}],"asks":[{"price":"101","size":"2"}],"nonce":10}}"#,
+        )
+        .unwrap();
+        assert!(snap);
+        let mut book = LitBook::default();
+        book.apply_snapshot(&bids, &asks, nonce);
+        let (snap2, db, da, n2, begin) = parse_lit_book(
+            r#"{"type":"update/order_book","channel":"order_book:1","order_book":{"bids":[{"price":"100","size":"0"},{"price":"99","size":"3"}],"asks":[],"nonce":11,"begin_nonce":10}}"#,
+        )
+        .unwrap();
+        assert!(!snap2);
+        assert!(book.apply_delta(&db, &da, n2, begin));
+        let (b, a) = book.levels(20);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].px, 99.0);
+        assert_eq!(a[0].px, 101.0);
+        // Gap: begin_nonce != held nonce -> resync signal.
+        assert!(!book.apply_delta(&[], &[], Some(13), Some(12)));
+        let trades = parse_lit_trades(
+            r#"{"type":"update/trade","channel":"trade:1","trades":[{"price":"100","size":"0.5","is_maker_ask":true,"timestamp":1700000000}]}"#,
+            0,
+        )
+        .unwrap();
+        assert!(trades[0].buy);
+        assert_eq!(trades[0].ts, 1_700_000_000_000);
+        // No side info: skipped, never guessed.
+        assert_eq!(
+            parse_lit_trades(
+                r#"{"channel":"trade:1","trades":[{"price":"100","size":"1","timestamp":1}]}"#,
+                0
+            ),
+            None
+        );
+    }
+
 }

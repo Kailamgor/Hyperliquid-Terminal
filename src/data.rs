@@ -628,7 +628,12 @@ impl App {
             || self.all_markets.iter().any(|t| t.market.coin == coin)
         {
             self.apply_pinned_focus();
-            self.switch_view(View::Focus);
+            // Picking a coin on the Data page stays on
+            // Data (2.10.28): coin state is shared with
+            // Single either way, one trunk.
+            if self.view != View::Data {
+                self.switch_view(View::Focus);
+            }
             self.chart_view.offset = 0; // keep user candle count (2.9.3)
         } else {
             // Not loaded yet: resolve when the next ranking lands.

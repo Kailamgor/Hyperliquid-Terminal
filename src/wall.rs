@@ -127,6 +127,10 @@ pub fn draw_cell(
     texts: &T,
     sync_ts: Option<i64>,
     signal: (i32, f32), // (1m rank delta, 1m price move %)
+    // Selection-frame alpha (2.10.24): 0 when mouse and
+    // keyboard have been still -- hover frame hidden,
+    // surface lift and pill unchanged.
+    selection_alpha: f32,
 ) -> (CellAction, Option<i64>) {
     let resp = ui.allocate_rect(rect, Sense::click());
     let painter = ui.painter_at(rect);
@@ -137,11 +141,14 @@ pub fn draw_cell(
     // frame width all travel together over 140ms; the frame
     // stays exactly on the cell rect throughout.
     let ht = anim::hover_t(ui.ctx(), resp.id.with("cell-hover"), resp.hovered());
+    // Frame follows input recency (2.10.24); the raised
+    // surface lift stays as plain hover feedback.
+    let ft = ht * selection_alpha.clamp(0.0, 1.0);
     painter.rect(
         rect,
         8.0,
         anim::blend(pal.cell_bg, pal.raised_bg, ht),
-        Stroke::new(1.0 + 0.5 * ht, anim::blend(pal.hairline, pal.accent, ht)),
+        Stroke::new(1.0 + 0.5 * ft, anim::blend(pal.hairline, pal.accent, ft)),
         egui::StrokeKind::Inside,
     );
     let inner = rect.shrink(8.0);

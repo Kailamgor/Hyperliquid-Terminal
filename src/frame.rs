@@ -69,7 +69,7 @@ impl eframe::App for App {
             });
         }
         self.maybe_daily_update_check();
-        self.ensure_ws_candle(ctx);
+        self.ensure_data_ws(ctx);
         self.step_win_anim(ctx);
         // Completion firework overlay (2.9.40), foreground so
         // it sits over whichever panel is showing.
@@ -100,7 +100,12 @@ impl eframe::App for App {
                 let frac = started.elapsed().as_secs_f32() / 0.9;
                 if frac >= 1.0 {
                     self.firework = None;
+                    // 2.10.28 residual-glow fix: force the
+                    // clean frame AND one more a beat later,
+                    // so the burst's last frame can never be
+                    // the last presented frame.
                     ctx.request_repaint();
+                    ctx.request_repaint_after(Duration::from_millis(16));
                 } else {
                     anim::border_firework(&painter, rect, frac, &pal_fw);
                     ctx.request_repaint();
@@ -218,6 +223,12 @@ impl eframe::App for App {
                 || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
         });
         let now = Instant::now();
+        // Wall selection frame (2.10.24): any key press
+        // counts as keyboard input and (re)shows the frame
+        // on the Wall; no keys + still mouse = no frame.
+        if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))) {
+            self.wall_key_input_at = Some(now);
+        }
         if user_action && self.smooth_render_at.map(|t| now >= t).unwrap_or(true) {
             self.smooth_render_at = Some(now + Duration::from_millis(300));
         }
@@ -553,6 +564,7 @@ impl eframe::App for App {
                                     View::Wall => TabPage::Wall,
                                     View::List => TabPage::List,
                                     View::Focus => TabPage::Single,
+                                    View::Data => TabPage::Data,
                                     View::Settings => TabPage::Settings,
                                 };
                                 let dir = if self.tab_shift { -1 } else { 1 };
@@ -563,19 +575,25 @@ impl eframe::App for App {
                                 let next = tab_cycle_page(
                                     &self.settings.sidebar_order, cur, dir);
                                 self.focus_zone = None;
+                                // Sidebar rows: 3 drag modes,
+                                // Data, Settings (2.10.28).
+                                let mode_pos = |item: SidebarItem| {
+                                    self.settings.sidebar_order.iter()
+                                        .filter(|i| !matches!(i, SidebarItem::Mini | SidebarItem::Data))
+                                        .position(|i| *i == item).unwrap_or(0)
+                                };
                                 self.sidebar_sel = match next {
                                     TabPage::Settings => 4,
-                                    TabPage::Wall => self.settings.sidebar_order
-                                        .iter().position(|i| *i == SidebarItem::Wall).unwrap_or(0),
-                                    TabPage::List => self.settings.sidebar_order
-                                        .iter().position(|i| *i == SidebarItem::List).unwrap_or(1),
-                                    TabPage::Single => self.settings.sidebar_order
-                                        .iter().position(|i| *i == SidebarItem::Single).unwrap_or(2),
+                                    TabPage::Data => 3,
+                                    TabPage::Wall => mode_pos(SidebarItem::Wall),
+                                    TabPage::List => mode_pos(SidebarItem::List),
+                                    TabPage::Single => mode_pos(SidebarItem::Single),
                                 };
                                 self.switch_view(match next {
                                     TabPage::Wall => View::Wall,
                                     TabPage::List => View::List,
                                     TabPage::Single => View::Focus,
+                                    TabPage::Data => View::Data,
                                     TabPage::Settings => View::Settings,
                                 });
                             }
@@ -609,17 +627,22 @@ impl eframe::App for App {
                             } else if up {
                                 self.sidebar_sel = (self.sidebar_sel + 4) % 5;
                             } else if enter {
-                                // Order follows the user's drag
-                                // reorder; last index is Settings,
-                                // pinned to the sidebar bottom.
+                                // Rows: drag modes, Data,
+                                // Settings pinned bottom.
                                 if self.sidebar_sel >= 4 {
                                     self.switch_view(View::Settings);
+                                } else if self.sidebar_sel == 3 {
+                                    self.switch_view(View::Data);
                                 } else {
-                                    match self.settings.sidebar_order[self.sidebar_sel] {
-                                        SidebarItem::Wall => self.switch_view(View::Wall),
-                                        SidebarItem::List => self.switch_view(View::List),
-                                        SidebarItem::Single => self.switch_view(View::Focus),
-                                        SidebarItem::Mini => self.toggle_mini(ctx),
+                                    let modes: Vec<SidebarItem> = self.settings.sidebar_order.iter()
+                                        .copied()
+                                        .filter(|i| !matches!(i, SidebarItem::Mini | SidebarItem::Data))
+                                        .collect();
+                                    match modes.get(self.sidebar_sel) {
+                                        Some(SidebarItem::Wall) => self.switch_view(View::Wall),
+                                        Some(SidebarItem::List) => self.switch_view(View::List),
+                                        Some(SidebarItem::Single) => self.switch_view(View::Focus),
+                                        _ => {}
                                     }
                                 }
                             }
@@ -651,7 +674,7 @@ impl eframe::App for App {
                         FocusZone::PointsGrid => {
                             if up || down {
                                 let dir = if up { 1 } else { -1 };
-                                if self.view == View::Focus {
+                                if matches!(self.view, View::Focus | View::Data) {
                                     self.chart_view.visible = cycle_points(
                                         clamp_points(self.chart_view.visible),
                                         dir,
@@ -727,7 +750,7 @@ impl eframe::App for App {
                                     }
                                 }
                             }
-                            View::Focus => {
+                            View::Focus | View::Data => {
                                 if left || right {
                                     // Full ranking (2.9.22), not Top 24.
                                     self.step_focus_full_rank(
@@ -794,6 +817,8 @@ impl eframe::App for App {
                     self.switch_view(View::Focus);
                 } else if pressed(egui::Key::F4) {
                     self.switch_view(View::Settings);
+                } else if pressed(egui::Key::F5) {
+                    self.switch_view(View::Data);
                 }
             }
             if short_esc && self.focus_zone == Some(FocusZone::Sidebar) {
@@ -850,7 +875,7 @@ impl eframe::App for App {
                             self.chart_view.offset = 0; // keep user candle count (2.9.3)
                         }
                     }
-                    View::Focus => {
+                    View::Focus | View::Data => {
                         if left || right {
                             let n = self.markets.len().max(1);
                             let dir = if right { 1i32 } else { -1 };
@@ -894,7 +919,7 @@ impl eframe::App for App {
             }
             // Mouse side buttons (2.9.3): Single back/forward
             // switch coin, same order as Left/Right keys.
-            if !sidebar_focus && self.view == View::Focus
+            if !sidebar_focus && matches!(self.view, View::Focus | View::Data)
                 && !self.markets.is_empty()
             {
                 let (back, fwd) = ctx.input(|i| (
@@ -960,6 +985,7 @@ impl eframe::App for App {
                     View::Wall => "wall",
                     View::List => "list",
                     View::Focus => "single",
+                    View::Data => "data",
                     View::Settings => "settings",
                 };
                 let layout = format!(
@@ -1151,6 +1177,7 @@ impl eframe::App for App {
                                     View::Wall => TabPage::Wall,
                                     View::List => TabPage::List,
                                     View::Focus => TabPage::Single,
+                                    View::Data => TabPage::Data,
                                     View::Settings => TabPage::Settings,
                                 };
                                 let next = tab_step_page(
@@ -1163,6 +1190,7 @@ impl eframe::App for App {
                                     TabPage::Wall => View::Wall,
                                     TabPage::List => View::List,
                                     TabPage::Single => View::Focus,
+                                    TabPage::Data => View::Data,
                                     TabPage::Settings => View::Settings,
                                 });
                             }
@@ -1213,7 +1241,7 @@ impl eframe::App for App {
                 // modes, not part of the drag-reorder group and
                 // never in the Tab page cycle.
                 let modes: Vec<(usize, SidebarItem)> = order.iter().copied().enumerate()
-                    .filter(|(_, i)| *i != SidebarItem::Mini).collect();
+                    .filter(|(_, i)| !matches!(i, SidebarItem::Mini | SidebarItem::Data)).collect();
                 let mut drag_move: Option<(usize, usize)> = None;
                 let mut fx_active_rect: Option<Rect> = None;
                 let mut drag_end = false;
@@ -1226,6 +1254,7 @@ impl eframe::App for App {
                         SidebarItem::Wall => (theme::NavIcon::Wall, texts.wall, None, self.view == View::Wall),
                         SidebarItem::List => (theme::NavIcon::List, texts.list_mode, None, self.view == View::List),
                         SidebarItem::Single => (theme::NavIcon::Single, texts.single_chart, Some(current_coin.clone()), self.view == View::Focus),
+                        SidebarItem::Data => (theme::NavIcon::Data, texts.data_page, Some(current_coin.clone()), self.view == View::Data),
                         SidebarItem::Mini => (theme::NavIcon::Mini, texts.mini_mode, None, false),
                     };
                     let (c, r, dragged, stopped, pointer) =
@@ -1258,6 +1287,7 @@ impl eframe::App for App {
                             SidebarItem::Wall => self.switch_view(View::Wall),
                             SidebarItem::List => self.switch_view(View::List),
                             SidebarItem::Single => self.switch_view(View::Focus),
+                            SidebarItem::Data => self.switch_view(View::Data),
                             SidebarItem::Mini => self.toggle_mini(ctx),
                         }
                     }
@@ -1274,6 +1304,22 @@ impl eframe::App for App {
                     self.settings.save(&self.db);
                 }
 
+
+                // Data page row (2.10.28): pinned between
+                // the Single group and Settings, self-drawn
+                // footprint icon, focus coin as sub-label.
+                ui.add_space(4.0);
+                {
+                    let (c, r, _, _, _) = nav_item(
+                        ui, theme::NavIcon::Data, texts.data_page,
+                        Some(current_coin.as_str()), self.view == View::Data, &pal, false,
+                    );
+                    if self.view == View::Data { fx_active_rect = Some(r); }
+                    self.sidebar_item_rects.push(r);
+                    if c {
+                        self.switch_view(View::Data);
+                    }
+                }
 
                 // Bottom: language + theme quick toggles, version
                 // Settings pinned to the bottom (2.9.1): the last
@@ -1531,6 +1577,28 @@ impl eframe::App for App {
                     let (vrect, resp) = ui.allocate_exact_size(
                         Vec2::new(avail_w, 30.0), egui::Sense::click_and_drag());
                     self.version_rect = Some(vrect);
+                    // 2.10.28 residual-glow fix: clear hold
+                    // state BEFORE drawing when the pointer
+                    // is no longer down (or the button left
+                    // the Check action, e.g. checking
+                    // started). The old order drew one more
+                    // full-charge frame on release and then
+                    // reset without requesting a repaint, so
+                    // the glow could stick as the last
+                    // presented frame.
+                    let prev_hold = self.version_hold_at.is_some();
+                    if !matches!(act, Act::Check) || !resp.is_pointer_button_down_on() {
+                        self.version_hold_at = None;
+                        self.version_hold_fired = false;
+                    }
+                    if fx_clear_repaint_needed(
+                        false, false,
+                        prev_hold, self.version_hold_at.is_some(),
+                        false, false,
+                    ) {
+                        ui.ctx().request_repaint();
+                        ui.ctx().request_repaint_after(Duration::from_millis(16));
+                    }
                     let vp = ui.painter_at(vrect);
                     // Hold-to-check (2.9.48): same dark surface
                     // + dark overlay as every hold button.
@@ -1541,12 +1609,14 @@ impl eframe::App for App {
                     } else { 0.0 };
                     anim::hold_surface(&vp, vrect, hold_frac, hot, &pal);
                     if matches!(self.update_state, UpdateState::Checking) {
-                        // Checking: button wave (2.9.48), then
-                        // border firework on completion.
-                        let progress = self.check_started
-                            .map(|t| (t.elapsed().as_secs_f32() / self.check_min_secs.max(0.1)).clamp(0.0, 1.0))
-                            .unwrap_or(0.0);
-                        anim::checking_wave(&vp, vrect, ui.ctx().input(|i| i.time), progress, &pal);
+                        // Checking: button wave + orb (2.9.48;
+                        // random agitation synced to rotation
+                        // speed 2.10.25), then border firework
+                        // on completion. Advance the integrated
+                        // phases by this frame's dt.
+                        let dt = ui.ctx().input(|i| i.stable_dt);
+                        self.check_orb.advance(dt);
+                        anim::checking_wave(&vp, vrect, &self.check_orb, &pal);
                         ui.ctx().request_repaint();
                     }
                     if lines.len() == 1 {
@@ -1587,9 +1657,6 @@ impl eframe::App for App {
                             self.version_hold_fired = true;
                             self.start_update_check();
                         }
-                    } else if !resp.is_pointer_button_down_on() {
-                        self.version_hold_at = None;
-                        self.version_hold_fired = false;
                     }
                     if resp.clicked() {
                         match act {
@@ -1675,7 +1742,8 @@ impl eframe::App for App {
                         View::Wall => vec![("↑↓←→", if zh {"揀格"} else {"cell"}), ("Enter", ""), ("T", "TF"), ("+/−", if zh {"折點"} else {"points"}), ("Tab", if zh {"切頁"} else {"page"}), ("Ctrl+Esc", if zh {"設定"} else {"Settings"})],
                         View::Focus => vec![("←→", if zh {"換幣"} else {"coin"}), (if zh {"滾輪"} else {"Wheel"}, if zh {"縮放"} else {"zoom"}), ("T", "TF"), ("Tab", if zh {"切頁"} else {"page"}), ("Ctrl+Esc", if zh {"設定"} else {"Settings"})],
                         View::List => vec![("↑↓", if zh {"揀行"} else {"row"}), ("Enter", ""), ("+/−", if zh {"折點"} else {"points"}), ("Tab", if zh {"切頁"} else {"page"}), ("L", if zh {"多圖牆"} else {"Wall"}), ("Ctrl+Esc", if zh {"設定"} else {"Settings"})],
-                        View::Settings => vec![("Tab", if zh {"切頁"} else {"page"}), ("F1–F4", if zh {"切頁"} else {"page"}), ("", if zh {"改動即時套用"} else {"Changes apply instantly"})],
+                        View::Data => vec![("←→", if zh {"換幣"} else {"coin"}), ("T", "TF"), ("F5", if zh {"數據"} else {"Data"}), ("Tab", if zh {"切頁"} else {"page"}), ("Ctrl+Esc", if zh {"設定"} else {"Settings"})],
+                        View::Settings => vec![("Tab", if zh {"切頁"} else {"page"}), ("F1–F5", if zh {"切頁"} else {"page"}), ("", if zh {"改動即時套用"} else {"Changes apply instantly"})],
                     }
                 };
                 let seg_w = |ui: &egui::Ui, segs: &[(&str, &str)], labels: bool| -> f32 {
@@ -1843,7 +1911,7 @@ impl eframe::App for App {
                     let now = ctx.input(|i| i.time);
                     let key = match self.view {
                         View::Wall => 0u8, View::Focus => 1,
-                        View::List => 2, View::Settings => 3,
+                        View::List => 2, View::Settings => 3, View::Data => 4,
                     };
                     let started: f64 = ctx.data_mut(|d| {
                         let v = d.get_temp_mut_or_insert_with(
@@ -1861,6 +1929,7 @@ impl eframe::App for App {
                     View::Wall => self.ui_wall(ui, &pal, &texts),
                     View::Focus => self.ui_focus(ui, &pal, &texts, live),
                     View::List => self.ui_list(ui, &pal, &texts),
+                    View::Data => self.ui_data(ui, &pal, &texts),
                     View::Settings => self.ui_settings(ui, ctx, &texts),
                 }
             });

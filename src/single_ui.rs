@@ -94,9 +94,11 @@ impl App {
         }
 
         let avail = ui.available_size();
-        // Bottom stats row removed (2.9.38): Price / 24h Change
-        // / Volume / High-Low / Funding / OI already live in
-        // the header; the chart now fills the full height.
+        // Pure candle Single restored (2.10.28, Yip:
+        // "single 頁回復 single 頁 footprint + dom +
+        // heatmap 新一頁"): footprint/DOM/heatmap moved
+        // to the Data page; this is the 2.10.26 layout --
+        // chart fills the full height, no bottom stats row.
         let chart_rect = Rect::from_min_size(
             ui.min_rect().min + Vec2::new(0.0, ui.cursor().top() - ui.min_rect().top()),
             Vec2::new(avail.x, avail.y.max(120.0)),
@@ -116,9 +118,7 @@ impl App {
         );
         self.hovered = hovered;
         // Pill sync (2.10.8): direct hover sets the sync
-        // time for every other chart; a sync time carried
-        // in from Wall/Dock/List stays while the pointer is
-        // on this page, clears when it leaves the page.
+        // time for every other chart; clears off-page.
         let next_sync = if pill_hover.is_some() {
             pill_hover
         } else if pointer_over {

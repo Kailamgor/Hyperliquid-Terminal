@@ -90,7 +90,7 @@ impl App {
         // negative raw x; wheel down is negative raw y in egui.
         let next_px = if dx != 0.0 {
             -dx
-        } else if zone == 3 && self.view != View::Focus {
+        } else if zone == 3 && !matches!(self.view, View::Focus | View::Data) {
             raw_y // points zone: raw sign kept; reversed x10 applied below, same as Wall wheel (2.9.7)
         } else {
             -raw_y
@@ -108,7 +108,7 @@ impl App {
         // Points zone syncs with the Wall wheel (2.9.7): reversed
         // direction, 10 points per notch. Single (Focus) shown
         // candles keep the old ±1 direction/step untouched.
-        if zone == 3 && self.view != View::Focus {
+        if zone == 3 && !matches!(self.view, View::Focus | View::Data) {
             steps = -steps * 10;
         }
         steps
@@ -145,7 +145,7 @@ impl App {
                 }
             }
             3 => {
-                if self.view == View::Focus {
+                if matches!(self.view, View::Focus | View::Data) {
                     self.chart_view.visible =
                         clamp_points((self.chart_view.visible as i32 + steps).max(0) as usize);
                     self.chart_view.offset = 0;
@@ -228,7 +228,7 @@ impl App {
                 }
             }
             3 => {
-                let cur = if self.view == View::Focus { clamp_points(self.chart_view.visible) } else { self.settings.points };
+                let cur = if matches!(self.view, View::Focus | View::Data) { clamp_points(self.chart_view.visible) } else { self.settings.points };
                 for v in [60usize, 90, 120, 180] {
                     options.push((v.to_string(), cur == v, v as i32));
                 }
@@ -342,7 +342,7 @@ impl App {
                 1 => self.set_market_state(id as usize),
                 2 => { let tf = TIMEFRAMES[id as usize]; self.set_tf(tf); }
                 3 => {
-                    if self.view == View::Focus {
+                    if matches!(self.view, View::Focus | View::Data) {
                         self.chart_view.visible = clamp_points(id as usize);
                         self.chart_view.offset = 0;
                     } else {
@@ -485,7 +485,7 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_min_size(Vec2::new(box_w - 6.0, 38.0));
                         ui.horizontal_centered(|ui| {
-                        if self.view == View::Focus {
+                        if matches!(self.view, View::Focus | View::Data) {
                             let shown = clamp_points(self.chart_view.visible);
                             if ui
                                 .add(egui::Button::new("−").min_size(Vec2::new(34.0, 38.0)))
@@ -665,7 +665,7 @@ impl App {
                     .or_else(|| self.candles.get(&m.coin))
                     .cloned()
                     .unwrap_or_default();
-                let (count, win_pct) = if self.view == View::Focus {
+                let (count, win_pct) = if matches!(self.view, View::Focus | View::Data) {
                     let (a, b) = chart::visible_range(series.len(), &self.chart_view);
                     (b - a, if b > a { window_change_pct(&series[a..b]) } else { None })
                 } else {
@@ -806,8 +806,9 @@ impl App {
                 self.toggle_header_menu(2, resp.rect);
             }
             ui.separator();
-            if self.view == View::Focus {
+            if matches!(self.view, View::Focus | View::Data) {
                 // Shown candles: one button, face = count.
+                // Data shares Single's candle count/TF/coin.
                 let shown = clamp_points(self.chart_view.visible);
                 let resp = ui
                     .add(

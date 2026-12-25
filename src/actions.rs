@@ -481,6 +481,10 @@ impl App {
             .map(|d| d.subsec_nanos())
             .unwrap_or(0);
         self.check_min_secs = 3.0 + (nanos % 2000) as f32 / 1000.0;
+        // Fresh random agitation path per check (2.10.25):
+        // seed from the same clock read, decorrelated from
+        // the duration draw.
+        self.check_orb = OrbMotion::new(nanos ^ 0x9E37_79B9);
         self.pending_update = None;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -536,6 +540,15 @@ impl App {
         self.update_state = next;
         self.check_started = None;
         if was_checking {
+            // 2.10.28 residual-glow fix: orb/hold state
+            // back to zero on completion; the firework
+            // overlay + its clearing repaint (frame.rs)
+            // guarantee a clean presented frame after.
+            self.check_orb = OrbMotion::new(0x2_10_28);
+            self.version_hold_at = None;
+            self.version_hold_fired = false;
+        }
+        if was_checking {
             // Checking done: firework bursts from the
             // version button frame (2.9.48).
             self.firework = Some((
@@ -548,25 +561,99 @@ impl App {
         }
     }
 
-    /// WS candle push for Single (2.10.12): subscribe the
-    /// focus coin+TF while on Single; leaving / switching
-    /// bumps the generation and the old thread exits.
-    pub(crate) fn ensure_ws_candle(&mut self, ctx: &egui::Context) {
-        let want = if self.view == View::Focus && !self.mini {
-            self.pinned_focus_coin.clone()
-                .or_else(|| self.markets.get(self.focus_idx).map(|m| m.coin.clone()))
-                .map(|c| (c, self.tf.clone()))
-        } else { None };
-        if want != self.ws_sub {
-            let g = self.ws_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if let Some((coin, tf)) = &want {
-                ws::spawn_candle(coin.clone(), tf.clone(), self.tx.clone(), self.ws_gen.clone(), g);
+    /// WS push (2.10.12 candle; 2.10.28 Data sources):
+    /// HL candle on Single/Data, HL book/trades only on
+    /// Data with HYPE enabled; BN/OKX/LIT threads only
+    /// while on Data with that source enabled -- leaving
+    /// Data disconnects them. Coin/source changes bump
+    /// the generation, clear old data, resubscribe.
+    pub(crate) fn ensure_data_ws(&mut self, ctx: &egui::Context) {
+        // Preview seed (HLTERMINAL_OF_SEED=1): keep the
+        // synthetic chips/panels frozen for screenshots;
+        // live threads would overwrite seed status with
+        // real connect/down state. Env-gated preview
+        // only -- the live path never takes this branch.
+        if env_override("OF_SEED").as_deref() == Some("1") {
+            if self.view == View::Data && !self.mini {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
-            self.ws_sub = want;
+            return;
         }
-        if self.ws_sub.is_some() {
+        let coin = self
+            .pinned_focus_coin
+            .clone()
+            .or_else(|| self.markets.get(self.focus_idx).map(|m| m.coin.clone()));
+        if self.view == View::Data && !self.mini {
+            if let Some(c) = &coin {
+                if *c != self.of_coin {
+                    self.of_coin = c.clone();
+                    self.clear_of_all();
+                }
+            }
+        }
+        let want_hl = if matches!(self.view, View::Focus | View::Data) && !self.mini {
+            coin.clone().map(|c| {
+                (c, self.tf.clone(), self.view == View::Data && self.of_sources[3].enabled)
+            })
+        } else {
+            None
+        };
+        if want_hl != self.ws_sub {
+            let g = self.ws_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if let Some((c, tf, want_of)) = &want_hl {
+                ws::spawn_candle(
+                    c.clone(),
+                    tf.clone(),
+                    *want_of,
+                    self.tx.clone(),
+                    self.ws_gen.clone(),
+                    g,
+                );
+                // HYPE seed (2.10.27 recentTrades) once per
+                // Data entry / coin / re-enable, so the
+                // footprint starts with prints.
+                if *want_of && self.of_sources[3].trades.is_empty() {
+                    let tx = self.tx.clone();
+                    let coin2 = c.clone();
+                    std::thread::spawn(move || {
+                        if let Ok(trades) = api::fetch_recent_trades(&coin2) {
+                            let _ = tx.send(Msg::WsTrades { src: 3, coin: coin2, trades });
+                        }
+                    });
+                }
+            }
+            self.ws_sub = want_hl;
+        }
+        for i in 0..3 {
+            let want = if self.view == View::Data && !self.mini && self.of_sources[i].enabled {
+                coin.clone()
+            } else {
+                None
+            };
+            if want != self.of_ext_sub[i] {
+                let g = self.of_ext_gen[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                self.of_sources[i].clear_data();
+                self.of_sources[i].note.clear();
+                self.of_sources[i].status = if want.is_some() { 0 } else { 3 };
+                if let Some(c) = &want {
+                    ws::spawn_source(
+                        i as u8,
+                        c.clone(),
+                        self.tx.clone(),
+                        self.of_ext_gen[i].clone(),
+                        g,
+                    );
+                }
+                self.of_ext_sub[i] = want;
+            }
+        }
+        if self.view == View::Data && !self.mini {
+            // Heatmap samples at 100ms.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if self.ws_sub.is_some() {
             // Push updates repaint on arrival; a 1s tick
-            // guarantees the 5s freshness bound visibly.
+            // guarantees the freshness bound visibly
+            // (2.10.26 Single behaviour).
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
     }
@@ -791,6 +878,78 @@ impl App {
                         }
                     }
                 }
+                Msg::WsBook { src, coin, bids, asks, ts } => {
+                    let i = src as usize;
+                    if coin == self.of_coin && i < 4 && self.of_sources[i].enabled
+                        && !bids.is_empty() && !asks.is_empty()
+                    {
+                        self.of_sources[i].book = Some((bids, asks, ts));
+                        self.of_sources[i].last_at = Some(Instant::now());
+                        self.of_sources[i].status = 1;
+                        self.of_sources[i].note.clear();
+                        // Heatmap: sample the merged book at
+                        // most every 100ms (900 cols cap).
+                        let now = now_ms();
+                        let last_ts = self.of_heat.back().map(|c| c.ts).unwrap_or(0);
+                        if now - last_ts >= 100 {
+                            if let (Some((mb, ma, _)), _) = self.merged_of_book() {
+                                if let (Some(bid), Some(ask)) = (mb.first(), ma.first()) {
+                                    let bucket = orderflow::heat_bucket((bid.px + ask.px) / 2.0);
+                                    self.of_heat.push_back(orderflow::make_heat_col(
+                                        now, &mb, &ma, bucket,
+                                    ));
+                                    while self.of_heat.len() > 900 {
+                                        self.of_heat.pop_front();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Msg::WsTrades { src, coin, trades } => {
+                    let i = src as usize;
+                    if coin == self.of_coin && i < 4 && self.of_sources[i].enabled {
+                        let st = &mut self.of_sources[i];
+                        let last_ts = st.trades.back().map(|t| t.ts).unwrap_or(i64::MIN);
+                        let mut added = 0u64;
+                        let mut out_of_order = false;
+                        for t in trades {
+                            if t.ts < last_ts {
+                                out_of_order = true;
+                            }
+                            let key = (t.ts, t.px.to_bits(), t.sz.to_bits(), t.buy);
+                            if st.seen.insert(key) {
+                                st.trades.push_back(t);
+                                added += 1;
+                            }
+                        }
+                        if added > 0 {
+                            st.trade_count += added;
+                            st.last_at = Some(Instant::now());
+                            st.status = 1;
+                            st.note.clear();
+                            if out_of_order {
+                                st.trades.make_contiguous().sort_by_key(|t| t.ts);
+                            }
+                            while st.trades.len() > 15_000 {
+                                st.trades.pop_front();
+                            }
+                            if st.seen.len() > 30_000 {
+                                st.seen.clear();
+                            }
+                        }
+                    }
+                }
+                Msg::OfStatus { src, coin, status, note } => {
+                    let i = src as usize;
+                    if coin == self.of_coin && i < 4 && self.of_sources[i].enabled {
+                        self.of_sources[i].status = status;
+                        self.of_sources[i].note = note;
+                        // Down: book stays but merged_of_book
+                        // flags it STALE / excludes it when a
+                        // fresh source exists -- never live.
+                    }
+                }
                 Msg::UpdateCheck(result) => {
                     let too_fast = self.check_started
                         .map(|s| s.elapsed().as_secs_f32() < self.check_min_secs)
@@ -936,7 +1095,7 @@ impl App {
             // Entering Single from List/Settings keeps the
             // user's own candle count (2.9.3).
             let from_wall = self.view == View::Wall;
-            let from_focus = self.view == View::Focus;
+            let from_focus = matches!(self.view, View::Focus | View::Data);
             self.view = target;
             // Single -> Wall (2.10.9): reverse of 2.10.6 —
             // however many candles Single shows, Wall points
@@ -944,7 +1103,7 @@ impl App {
             if from_focus && target == View::Wall {
                 self.set_points(self.chart_view.visible);
             }
-            if target == View::Focus {
+            if matches!(target, View::Focus | View::Data) {
                 if from_wall {
                     self.chart_view.visible = clamp_points(self.settings.points);
                     self.chart_view.offset = 0;

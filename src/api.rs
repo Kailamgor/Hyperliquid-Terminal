@@ -255,6 +255,30 @@ pub fn fetch_candles(coin: &str, interval: &str, points: usize) -> Result<Vec<Ca
     Ok(out)
 }
 
+/// Recent trades seed for the footprint (2.10.27): one
+/// REST call on entering Single so recent candles have
+/// prints immediately; WS trades take over after. Side
+/// "B" = taker bought, "A" = taker sold.
+pub fn fetch_recent_trades(
+    coin: &str,
+) -> Result<Vec<crate::model::TradePrint>, String> {
+    let v = post_info(json!({"type": "recentTrades", "coin": coin}))?;
+    let arr = v.as_array().ok_or("recentTrades not an array")?;
+    let mut out: Vec<crate::model::TradePrint> = arr
+        .iter()
+        .map(|t| crate::model::TradePrint {
+            ts: t.get("time").and_then(|x| x.as_i64()).unwrap_or(0),
+            px: f(&t["px"]),
+            sz: f(&t["sz"]),
+            buy: t.get("side").and_then(|x| x.as_str()) == Some("B"),
+            src: 3, // HYPE
+        })
+        .filter(|t| t.ts > 0 && t.px > 0.0 && t.sz > 0.0)
+        .collect();
+    out.sort_by_key(|t| t.ts);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -126,6 +126,41 @@ impl App {
             .and_then(|v| v.parse::<usize>().ok())
             .map(clamp_points)
             .unwrap_or(chart::FOCUS_DEFAULT_VISIBLE);
+        // Data-page sources + opacity (2.10.28), DB-backed;
+        // default HYPE only, 85%. Env OF_SOURCES=bn,okx,lit,
+        // hype overrides for preview screenshots only.
+        let mut of_mask = [false, false, false, true];
+        if let Some(v) = db.get_setting("of_sources") {
+            let parts: Vec<&str> = v.split(',').collect();
+            if parts.len() == 4 {
+                for (i, part) in parts.iter().enumerate() {
+                    of_mask[i] = *part == "1";
+                }
+                if of_mask.iter().all(|on| !*on) {
+                    of_mask = [false, false, false, true];
+                }
+            }
+        }
+        if let Some(v) = env_override("OF_SOURCES") {
+            let mut m = [false; 4];
+            for part in v.split(',') {
+                match part.trim().to_ascii_lowercase().as_str() {
+                    "bn" => m[0] = true,
+                    "okx" => m[1] = true,
+                    "lit" => m[2] = true,
+                    "hype" | "hl" => m[3] = true,
+                    _ => {}
+                }
+            }
+            if m.iter().any(|on| *on) {
+                of_mask = m;
+            }
+        }
+        let of_alpha_pct = env_override("OF_ALPHA")
+            .and_then(|v| v.parse::<i64>().ok())
+            .or_else(|| db.get_setting("of_alpha_pct").and_then(|v| v.parse::<i64>().ok()))
+            .map(hyperliquid_terminal::model::clamp_of_alpha_pct)
+            .unwrap_or(85);
         let start_maximized = settings.start_maximized;
         let mut app = App {
             db,
@@ -133,11 +168,13 @@ impl App {
             view: match env_override("VIEW").as_deref() {
                 Some("settings") => View::Settings,
                 Some("focus") | Some("single") => View::Focus,
+                Some("data") => View::Data,
                 Some("top48") | Some("list") | Some("watchlist") => View::List,
                 Some(_) => View::Wall,
                 None => match layout_view.as_deref() {
                     Some("list") => View::List,
                     Some("single") => View::Focus,
+                    Some("data") => View::Data,
                     Some("settings") => View::Settings,
                     _ => View::Wall,
                 },
@@ -149,6 +186,22 @@ impl App {
             focus_candles: HashMap::new(),
             ws_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             ws_sub: None,
+            of_coin: String::new(),
+            of_sources: [
+                OfSourceState::new(of_mask[0]),
+                OfSourceState::new(of_mask[1]),
+                OfSourceState::new(of_mask[2]),
+                OfSourceState::new(of_mask[3]),
+            ],
+            of_heat: std::collections::VecDeque::new(),
+            of_alpha_pct,
+            of_notice: String::new(),
+            of_ext_gen: [
+                std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            ],
+            of_ext_sub: [None, None, None],
             focus_fetched_at: HashMap::new(),
             focus_attempt_at: HashMap::new(),
             daily_hl: HashMap::new(),
@@ -263,6 +316,8 @@ impl App {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(0)
                 .min(WALL_COUNT - 1),
+            wall_mouse_input_at: None,
+            wall_key_input_at: None,
             wall_cols: 6,
             list_sel: 0,
             list_visible_coins: Vec::new(),
@@ -294,6 +349,7 @@ impl App {
             firework: None,
             check_started: None,
             check_min_secs: 2.5,
+            check_orb: OrbMotion::new(0x2_10_25),
             pending_update: None,
             dock_landed: false,
             dock_pin_tries: 0,
@@ -355,6 +411,144 @@ impl App {
             app.all_markets = items.clone();
             for list in app.top48_lists.iter_mut() {
                 *list = items.clone();
+            }
+        }
+        // Orderflow preview seed (2.10.27, env-gated;
+        // multi-source 2.10.28 via HLTERMINAL_OF_SOURCES):
+        // HLTERMINAL_OF_SEED=1 synthesises per-source
+        // book/trades/heat around the focus price so
+        // offline screenshots can verify the Data panels
+        // and source chips. Preview data only; the live
+        // path never fabricates prints or statuses.
+        if env_override("OF_SEED").as_deref() == Some("1") && !app.markets.is_empty() {
+            let m = app.markets[app.focus_idx.min(app.markets.len() - 1)].clone();
+            let mid = if m.price > 0.0 { m.price } else { 49_371.0 };
+            app.of_coin = m.coin.clone();
+            let tick = orderflow::heat_bucket(mid) / 5.0;
+            let mut bids = Vec::new();
+            let mut asks = Vec::new();
+            let mut rng: u64 = 0x2_10_27;
+            let mut rnd = move || {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((rng >> 33) % 1000) as f64 / 1000.0
+            };
+            for i in 0..20 {
+                bids.push(hyperliquid_terminal::model::BookLevel {
+                    px: mid - tick * (i as f64 + 1.0),
+                    sz: 0.2 + rnd() * 2.4,
+                    n: 1 + (rnd() * 9.0) as u32,
+                });
+                asks.push(hyperliquid_terminal::model::BookLevel {
+                    px: mid + tick * (i as f64 + 1.0),
+                    sz: 0.2 + rnd() * 2.4,
+                    n: 1 + (rnd() * 9.0) as u32,
+                });
+            }
+            let now = now_ms();
+            // Per enabled source: own book (OKX 5 levels,
+            // others 20, slight price offset per venue),
+            // live status for the chip preview.
+            let enabled: Vec<usize> = (0..4).filter(|i| app.of_sources[*i].enabled).collect();
+            for (k, i) in enabled.iter().enumerate() {
+                let off = (k as f64 - 1.0) * tick * 0.6;
+                let take = if *i == 1 { 5 } else { 20 };
+                let b: Vec<_> = bids.iter().take(take)
+                    .map(|l| hyperliquid_terminal::model::BookLevel { px: l.px + off, ..*l }).collect();
+                let a: Vec<_> = asks.iter().take(take)
+                    .map(|l| hyperliquid_terminal::model::BookLevel { px: l.px + off, ..*l }).collect();
+                app.of_sources[*i].book = Some((b, a, now));
+                app.of_sources[*i].status = 1;
+                app.of_sources[*i].last_at = Some(Instant::now() + Duration::from_secs(3600));
+            }
+            let bucket = orderflow::heat_bucket(mid);
+            for k in 0..300i64 {
+                let drift = ((k as f64 / 300.0) - 0.5) * bucket * 2.0;
+                let b: Vec<_> = bids.iter().map(|l| hyperliquid_terminal::model::BookLevel { px: l.px + drift, ..*l }).collect();
+                let a: Vec<_> = asks.iter().map(|l| hyperliquid_terminal::model::BookLevel { px: l.px + drift, ..*l }).collect();
+                app.of_heat.push_back(orderflow::make_heat_col(now - (300 - k) * 100, &b, &a, bucket));
+            }
+            // Trades across the last 14 TF candles,
+            // round-robin across enabled sources.
+            let tf_ms = tf_millis(&app.tf);
+            let base = now - now.rem_euclid(tf_ms);
+            let mut seq = 0usize;
+            for c in 0..14i64 {
+                for j in 0..90 {
+                    let px = mid + (rnd() - 0.5) * bucket * 36.0 + (c as f64 - 7.0) * bucket * 6.0;
+                    let src = enabled[seq % enabled.len().max(1)];
+                    seq += 1;
+                    app.of_sources[src].trades.push_back(hyperliquid_terminal::model::TradePrint {
+                        ts: base - (13 - c) * tf_ms + (j as i64 * tf_ms / 90),
+                        px,
+                        sz: 0.05 + rnd() * rnd() * 6.0,
+                        buy: rnd() > 0.48,
+                        src: src as u8,
+                    });
+                    app.of_sources[src].trade_count += 1;
+                }
+            }
+            // Preview-only big cluster (2.10.29): two
+            // adjacent candles with an outsized print in
+            // the same bucket (~11M notional at BTC scale)
+            // so the purple big-block + label can be
+            // verified offline. Synthetic seed only; the
+            // live path never fabricates prints.
+            {
+                let src = enabled[0];
+                let big_sz = 11_000_000.0 / mid.max(1.0);
+                for c in [10i64, 11] {
+                    app.of_sources[src].trades.push_back(hyperliquid_terminal::model::TradePrint {
+                        ts: base - (13 - c) * tf_ms + tf_ms / 2,
+                        px: mid + bucket * 2.0,
+                        sz: big_sz,
+                        buy: true,
+                        src: src as u8,
+                    });
+                    app.of_sources[src].trade_count += 1;
+                }
+                // One outsized recent print for the
+                // heatmap purple-edge bubble.
+                app.of_sources[src].trades.push_back(hyperliquid_terminal::model::TradePrint {
+                    ts: now - 8_000,
+                    px: mid + bucket * 0.5,
+                    sz: big_sz * 0.6,
+                    buy: true,
+                    src: src as u8,
+                });
+                app.of_sources[src].trade_count += 1;
+            }
+            // Recent prints inside the heatmap window so
+            // source-edge bubbles show in the preview.
+            for j in 0..56i64 {
+                let src = enabled[(j as usize) % enabled.len().max(1)];
+                app.of_sources[src].trades.push_back(hyperliquid_terminal::model::TradePrint {
+                    ts: now - 29_000 + j * 500,
+                    px: mid + (rnd() - 0.5) * bucket * 8.0,
+                    sz: 0.05 + rnd() * rnd() * 2.0,
+                    buy: rnd() > 0.48,
+                    src: src as u8,
+                });
+                app.of_sources[src].trade_count += 1;
+            }
+            // Seed focus candles if DB cache is empty so the
+            // footprint columns exist in the preview.
+            if app.focus_candles.get(&m.coin).map(|c| c.is_empty()).unwrap_or(true) {
+                let mut cs = Vec::new();
+                let mut px = mid - bucket * 5.0;
+                for c in 0..120i64 {
+                    let open = px;
+                    let close = open + (rnd() - 0.46) * bucket * 3.0;
+                    cs.push(Candle {
+                        ts: base - (119 - c) * tf_ms,
+                        open,
+                        high: open.max(close) + rnd() * bucket,
+                        low: open.min(close) - rnd() * bucket,
+                        close,
+                        volume: 40.0 + rnd() * 160.0,
+                    });
+                    px = close;
+                }
+                app.focus_candles.insert(m.coin.clone(), cs);
             }
         }
         app

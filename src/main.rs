@@ -18,6 +18,8 @@ mod overlays;
 mod picker;
 mod settings_page;
 mod sidebar;
+mod orderflow;
+mod data_ui;
 mod single_ui;
 mod util;
 mod wall_ui;
@@ -36,10 +38,11 @@ use hyperliquid_terminal::db::{default_db_path, Db};
 use hyperliquid_terminal::model::{
     clamp_window, cycle_tf, hold_frac, HOLD_TOGGLE_SECS, ease_out_cubic, cycle_tf_wrap, dock_anchor_phys, dock_anchor_pos_exact, dock_window_indices, pick_dock_monitor, mini_next_idx, MINI_POOL, DOCK_W, DOCK_H, lerp_rect, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
     MIN_WINDOW_H, MIN_WINDOW_W,
-    classify_first_letter, classify_tab, move_sidebar_item, move_wall_cursor, move_watchlist, wall_cell_at,
+    classify_first_letter, classify_tab, move_sidebar_item, move_wall_cursor, move_watchlist, wall_cell_at, wall_selection_alpha, OrbMotion,
     resolve_pending_letter, search_markets, secs_to_next_funding, sort_items, tf_millis,
     LetterKeyOutcome, PendingLetterOutcome,
-    sidebar_focus_allows, tab_cycle_page, tab_step_page, wheel_steps, TabPage, classify_esc,
+    sidebar_focus_allows, tab_cycle_page, tab_step_page, wheel_steps, dock_wheel_coin_steps,
+    firework_fade, fx_clear_repaint_needed, TabPage, classify_esc,
     EscGesture, SidebarItem, TabGesture,
     toggle_watchlist, window_change_pct, candle_priority, rate_cooldown_secs, fit_label, auto_scroll_wheel_on, Candle, GridMode, Market, Scope,
     candle_request_weight, candle_budget_refill_per_sec, incremental_fetch_points,
@@ -63,7 +66,44 @@ pub(crate) enum View {
     Wall,
     Focus,
     List,
+    /// Data page (2.10.28): footprint + DOM + heatmap,
+    /// multi-source. Shares the Single focus coin + TF.
+    Data,
     Settings,
+}
+
+/// Per-source orderflow state (2.10.28 Data page).
+/// status: 0 connecting, 1 live, 2 down, 3 off.
+pub(crate) struct OfSourceState {
+    pub(crate) enabled: bool,
+    pub(crate) status: u8,
+    pub(crate) book: Option<(Vec<hyperliquid_terminal::model::BookLevel>, Vec<hyperliquid_terminal::model::BookLevel>, i64)>,
+    pub(crate) trades: std::collections::VecDeque<hyperliquid_terminal::model::TradePrint>,
+    pub(crate) seen: std::collections::HashSet<(i64, u64, u64, bool)>,
+    pub(crate) trade_count: u64,
+    pub(crate) last_at: Option<Instant>,
+    pub(crate) note: String,
+}
+impl OfSourceState {
+    pub(crate) fn new(enabled: bool) -> Self {
+        OfSourceState {
+            enabled,
+            status: 3,
+            book: None,
+            trades: std::collections::VecDeque::new(),
+            seen: std::collections::HashSet::new(),
+            trade_count: 0,
+            last_at: None,
+            note: String::new(),
+        }
+    }
+    pub(crate) fn clear_data(&mut self) {
+        self.book = None;
+        self.trades.clear();
+        self.seen.clear();
+        self.trade_count = 0;
+        self.last_at = None;
+    }
 }
 
 /// Env override lookup: new HLTERMINAL_* name first, legacy
@@ -108,7 +148,22 @@ pub(crate) struct App {
     /// WS candle push (2.10.12): generation + subscribed
     /// (coin, tf); bump gen to stop the old thread.
     pub(crate) ws_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    pub(crate) ws_sub: Option<(String, String)>,
+    /// (coin, tf, want orderflow subs) -- orderflow subs
+    /// only on the Data page with HYPE enabled (2.10.28);
+    /// Single is candle-only again like 2.10.26.
+    pub(crate) ws_sub: Option<(String, String, bool)>,
+    /// Orderflow (2.10.28 Data page): per-source state
+    /// [BN, OKX, LIT, HYPE], merged heatmap columns,
+    /// red/green opacity percent (DB), inline notice.
+    pub(crate) of_coin: String,
+    pub(crate) of_sources: [OfSourceState; 4],
+    pub(crate) of_heat: std::collections::VecDeque<orderflow::HeatCol>,
+    pub(crate) of_alpha_pct: u8,
+    pub(crate) of_notice: String,
+    /// External source threads (BN/OKX/LIT): generation +
+    /// subscribed coin each; bump gen to stop a thread.
+    pub(crate) of_ext_gen: [std::sync::Arc<std::sync::atomic::AtomicU64>; 3],
+    pub(crate) of_ext_sub: [Option<String>; 3],
     pub(crate) focus_fetched_at: HashMap<String, Instant>,
     pub(crate) focus_attempt_at: HashMap<String, Instant>,
     pub(crate) daily_hl: HashMap<String, (f64, f64)>,
@@ -281,6 +336,12 @@ pub(crate) struct App {
     pub(crate) focus_zone: Option<FocusZone>,
     pub(crate) sidebar_sel: usize,
     pub(crate) wall_cursor: usize,
+    /// Last mouse input over the Wall / last key press
+    /// (2.10.24): the Wall selection frame only shows
+    /// while input is recent; still mouse + no keys =
+    /// no frame. None = no such input yet this session.
+    pub(crate) wall_mouse_input_at: Option<Instant>,
+    pub(crate) wall_key_input_at: Option<Instant>,
     pub(crate) wall_cols: usize,
     pub(crate) list_sel: usize,
     /// Coins on screen in List/picker this frame (2.10.12):
@@ -359,6 +420,10 @@ pub(crate) struct App {
     /// 2.0-3.0s per check; result held until it elapses.
     pub(crate) check_started: Option<Instant>,
     pub(crate) check_min_secs: f32,
+    /// Checking orb motion (2.10.25): random smooth
+    /// agitation driving rotation speed (integrated
+    /// phase) + wave; reseeded on every check start.
+    pub(crate) check_orb: OrbMotion,
     pub(crate) pending_update: Option<Result<Release, String>>,
     /// True once this Dock entry has been corrected onto
     /// the anchor spot (2.9.44); reset on every toggle.

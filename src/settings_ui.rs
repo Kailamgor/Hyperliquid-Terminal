@@ -22,12 +22,6 @@ pub enum SettingsAction {
     None,
     ClearData,
     ExportCsv,
-    /// Back clicked (2.10.3, no hold): open the return
-    /// popup; confirming leaves (preview reverts).
-    Back,
-    /// Restore clicked (2.10.3, no hold): open the restore
-    /// popup; confirming discards the draft.
-    Restore,
 }
 
 const SEG_H: f32 = 30.0;
@@ -773,43 +767,11 @@ fn hold_action_button(
     fired
 }
 
-/// Click-to-popup action button (2.10.3): Back / Restore
-/// no longer hold — a plain click opens the confirm popup.
-/// Same dark surface, no progress sweep.
-fn click_action_button(
-    ui: &mut Ui,
-    pal: &theme::Palette,
-    label: &str,
-    hint: &str,
-    enabled: bool,
-    width: f32,
-) -> bool {
-    let size = Vec2::new(width.max(0.0), 38.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let painter = ui.painter_at(rect);
-    anim::hold_surface(&painter, rect, 0.0, false, pal);
-    let color = if enabled { pal.text } else { pal.muted };
-    painter.text(
-        Pos2::new(rect.center().x, rect.center().y - 7.0),
-        egui::Align2::CENTER_CENTER,
-        label,
-        egui::FontId::proportional(14.0),
-        color,
-    );
-    painter.text(
-        Pos2::new(rect.center().x, rect.center().y + 9.0),
-        egui::Align2::CENTER_CENTER,
-        hint,
-        egui::FontId::proportional(10.5),
-        pal.muted,
-    );
-    enabled && resp.clicked()
-}
-
 /// Returns (edited, confirmed, action). Edits go into the
-/// draft `s`; nothing applies until `confirmed` (Hold to
-/// confirm, 2.9.17). `applied` is only read for dirty state
-/// and page language.
+/// draft `s` and apply immediately (2.10.23); `confirmed`
+/// is always false (kept for the caller's shape). There is
+/// no bottom Back/Restore/Applied button row (2.10.26,
+/// Yip: 移除按鈕) -- leave via sidebar/Tab/F1-F4/Esc.
 pub fn draw(
     ui: &mut Ui,
     applied: &Settings,
@@ -849,7 +811,7 @@ pub fn draw(
 
 fn draw_column(
     ui: &mut Ui,
-    applied: &Settings,
+    _applied: &Settings,
     s: &mut Settings,
     texts: &T,
     db_path: &str,
@@ -862,12 +824,12 @@ fn draw_column(
     let pal = theme::palette(theme::resolve_dark(s.theme), s.accent_hue); // draft = live preview (2.9.27)
     // 2.9.39: no cell hover wheel; the wheel scrolls the
     // settings page normally over every cell.
-    // Fixed title (not scrolled); Back / Restore / Confirm
-    // sit in a fixed row at the BOTTOM (2.9.29, moved from
-    // under the title), all hold-to-act, always reachable
-    // while the cards above scroll.
-    let dirty = applied.page_draft_dirty(s);
-    let mut confirmed = false;
+    // Fixed title (not scrolled). No bottom button row
+    // (2.10.26, Yip: 移除按鈕): immediate apply (2.10.23)
+    // made Back/Restore/Applied-status redundant --
+    // edits save on edit, leaving is sidebar/Tab/F1-F4/Esc.
+    // The cards scroll through the full remaining height.
+    let confirmed = false;
     ui.heading(texts.settings);
     ui.label(
         RichText::new(format!(
@@ -878,35 +840,7 @@ fn draw_column(
         .weak(),
     );
     ui.add_space(8.0);
-    // Immediate apply (2.10.23): Back leaves directly,
-    // Restore returns to the entry snapshot, third cell is
-    // a status indicator -- there is no confirm step.
-    // `dirty` now means "differs from entry snapshot".
-    let (back, restore, confirm) = match (s.lang, dirty) {
-        (Lang::Zh, true) => (
-            ("返回", "改動已即時套用"),
-            ("復原", "還原入頁前設定"),
-            ("已即時套用", "改完即保存，唔使確認"),
-        ),
-        (Lang::Zh, false) => (
-            ("返回", "改動已即時套用"),
-            ("復原", "同入頁前一樣"),
-            ("已即時套用", "改完即保存，唔使確認"),
-        ),
-        (Lang::En, true) => (
-            ("Back", "Changes applied instantly"),
-            ("Restore", "Back to entry settings"),
-            ("Applied instantly", "Saved on edit, no confirm"),
-        ),
-        (Lang::En, false) => (
-            ("Back", "Changes applied instantly"),
-            ("Restore", "Same as on entry"),
-            ("Applied instantly", "Saved on edit, no confirm"),
-        ),
-    };
-    // Reserve the fixed bottom action row (38 + gaps) so the
-    // cards scroll above it and never slide underneath.
-    let scroll_h = (ui.available_height() - 56.0).max(120.0);
+    let scroll_h = ui.available_height().max(120.0);
     egui::ScrollArea::vertical()
         .max_height(scroll_h)
         .auto_shrink([false, false])
@@ -1144,8 +1078,8 @@ fn draw_column(
             ui.add_space(10.0);
             row(ui, texts.clear_data, texts.desc_clear, |ui, w| {
                 // Hold to confirm (2.9.29): destructive action
-                // uses the same hold language as Back/Restore/
-                // Confirm; a plain click does nothing.
+                // uses the hold language; a plain click does
+                // nothing.
                 let hint = if s.lang == Lang::Zh { "長按清除，唔可以復原" } else { "Hold to clear; cannot undo" };
                 if hold_action_button(ui, &pal, "settings-hold-clear", texts.clear_data, hint, true, false, w) {
                     action = SettingsAction::ClearData;
@@ -1216,32 +1150,6 @@ fn draw_column(
         // Bottom breathing room: last card never touches / hides
         // under the status bar when scrolled to the end.
         ui.add_space(16.0);
-    });
-    ui.add_space(10.0);
-    // Bottom action row follows the centred column (2.9.39):
-    // three capped buttons grouped in the middle of the
-    // column instead of stretching edge to edge, same
-    // scrollbar reserve as the cards above.
-    let bar_w = (ui.available_width() - 28.0).max(0.0);
-    let btn_w = ((bar_w - 16.0) / 3.0).clamp(0.0, 200.0);
-    let group_w = btn_w * 3.0 + 16.0;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        ui.add_space(((bar_w - group_w) / 2.0).max(0.0));
-        // Back leaves directly, Restore re-applies the
-        // entry snapshot, third cell only reports status
-        // (2.10.23 immediate apply, no popup, no hold).
-        // Back uses the unified Wall back-button language
-        // (2.10.13): same surface/Wall grid icon as Single back-to-Wall,
-        // not the dark hold surface Restore/Confirm keep.
-        if theme::back_action_button(ui, &pal, back.0, back.1, btn_w, 38.0, false) {
-            action = SettingsAction::Back;
-        }
-        if click_action_button(ui, &pal, restore.0, restore.1, dirty, btn_w) {
-            action = SettingsAction::Restore;
-        }
-        let _ = click_action_button(ui, &pal, confirm.0, confirm.1, false, btn_w);
-        confirmed = false;
     });
     (changed, confirmed, action)
 }

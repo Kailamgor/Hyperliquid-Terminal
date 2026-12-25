@@ -101,6 +101,58 @@ impl App {
                 }
             }
         }
+        // Selection frame follows input (2.10.24, Yip:
+        // mouse/keyboard no input -> no selection frame).
+        // Mouse movement / press / wheel over the Wall and
+        // any key press (recorded in frame.rs) show it;
+        // 2.2s still then a 0.3s fade and it is gone, so a
+        // resting mouse leaves a clean Wall. Preview hook
+        // HLTERMINAL_SELECTION=1 pins it on for shots.
+        if pointer_over_wall {
+            let mouse_input = ui.ctx().input(|i| {
+                i.pointer.delta() != egui::Vec2::ZERO
+                    || i.pointer.any_pressed()
+                    || i.raw_scroll_delta.x.abs() > 0.01
+                    || i.raw_scroll_delta.y.abs() > 0.01
+            });
+            if mouse_input {
+                self.wall_mouse_input_at = Some(Instant::now());
+            }
+        }
+        let force_selection =
+            std::env::var("HLTERMINAL_SELECTION").as_deref() == Ok("1");
+        let mouse_alpha = if force_selection {
+            1.0
+        } else if pointer_over_wall {
+            wall_selection_alpha(
+                self.wall_mouse_input_at.map(|t| t.elapsed().as_secs_f32()),
+            )
+        } else {
+            0.0
+        };
+        let key_alpha = if force_selection {
+            1.0
+        } else {
+            wall_selection_alpha(
+                self.wall_key_input_at.map(|t| t.elapsed().as_secs_f32()),
+            )
+        };
+        let cursor_alpha = mouse_alpha.max(key_alpha);
+        // Wake for the fade: repaint through the 0.3s fade,
+        // and once when the hold expires to start it.
+        if !force_selection && cursor_alpha > 0.0 {
+            let recent = [self.wall_mouse_input_at, self.wall_key_input_at]
+                .into_iter().flatten()
+                .map(|t| t.elapsed().as_secs_f32())
+                .fold(f32::INFINITY, f32::min);
+            if recent > 2.2 {
+                ui.ctx().request_repaint();
+            } else if recent.is_finite() {
+                ui.ctx().request_repaint_after(
+                    Duration::from_secs_f32((2.2 - recent).max(0.01)),
+                );
+            }
+        }
         let mut clicked: Option<usize> = None;
         let mut copy_coin: Option<String> = None;
         let mut pill_hover: Option<i64> = None;
@@ -147,6 +199,7 @@ impl App {
                     } else {
                         self.ticker_signals.get(&m.coin).copied().unwrap_or((0, 0.0))
                     },
+                    mouse_alpha,
                 );
                 if cell_hover_ts.is_some() {
                     pill_hover = cell_hover_ts;
@@ -271,9 +324,11 @@ impl App {
                 ui.painter().rect_filled(bar, 1.5, pal.accent);
             }
         }
-        // RPG cell cursor (2.9.2): always on the Wall, arrows
-        // move it, Enter opens that cell's Single chart.
-        {
+        // RPG cell cursor (2.9.2): arrows move it, Enter
+        // opens that cell's Single chart. Shown only while
+        // mouse/keyboard input is recent (2.10.24) -- a
+        // still Wall carries no selection frame.
+        if cursor_alpha > 0.01 {
             if let Some(slot) = self.wall_cursor.checked_sub(range.start) {
                 if slot < mode.cells() {
                     let (r, c) = (slot / cols, slot % cols);
@@ -293,7 +348,9 @@ impl App {
                         rect.shrink(0.75),
                         7.25,
                         egui::Stroke::new(1.5_f32,
-                            egui::Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 150)),
+                            egui::Color32::from_rgba_unmultiplied(
+                                a.r(), a.g(), a.b(),
+                                (150.0 * cursor_alpha) as u8)),
                         egui::StrokeKind::Inside,
                     );
                 }

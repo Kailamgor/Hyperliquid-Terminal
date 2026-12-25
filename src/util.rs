@@ -64,6 +64,15 @@ pub(crate) enum Msg {
     UpdateCheck(Result<Release, String>),
     /// WebSocket candle push for Single (2.10.12).
     WsCandle { coin: String, tf: String, candle: Candle },
+    /// Orderflow (2.10.27; multi-source 2.10.28): book /
+    /// trades push + seed, tagged by source index
+    /// (0 BN, 1 OKX, 2 LIT, 3 HYPE).
+    WsBook { src: u8, coin: String, bids: Vec<hyperliquid_terminal::model::BookLevel>, asks: Vec<hyperliquid_terminal::model::BookLevel>, ts: i64 },
+    WsTrades { src: u8, coin: String, trades: Vec<hyperliquid_terminal::model::TradePrint> },
+    /// Source connection status (2.10.28): 0 connecting,
+    /// 1 live (first data seen), 2 down. Note carries the
+    /// honest reason (handshake status, no such market...).
+    OfStatus { src: u8, coin: String, status: u8, note: String },
     UpdateProgress(u64, u64),
     /// (is_exe, version, result path)
     UpdateDownloaded(bool, String, Result<std::path::PathBuf, String>),

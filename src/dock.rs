@@ -59,16 +59,14 @@ impl App {
             raw_x
         };
         if delta != 0.0 {
-            self.mini_wheel_accum += delta;
-            // One coin per wheel notch (~40px), remainder kept.
-            while self.mini_wheel_accum >= 40.0 {
-                self.mini_cycle_coin(-1, false); // wheel: rank ends stop
-                self.mini_wheel_accum -= 40.0;
-                self.mini_cycle_at = Instant::now();
-            }
-            while self.mini_wheel_accum <= -40.0 {
-                self.mini_cycle_coin(1, false);
-                self.mini_wheel_accum += 40.0;
+            // 2.10.28: one notch = one coin (120pt
+            // threshold), capped 3/frame, excess dropped,
+            // ends stop -- see model::dock_wheel_coin_steps.
+            let (steps, rem) =
+                dock_wheel_coin_steps(self.mini_wheel_accum, delta);
+            self.mini_wheel_accum = rem;
+            if steps != 0 {
+                self.mini_cycle_coin(steps, false);
                 self.mini_cycle_at = Instant::now();
             }
         }
@@ -768,7 +766,29 @@ impl App {
             .clone()
             .or_else(|| self.markets.get(self.focus_idx).map(|m| m.coin.clone()))
             .unwrap_or_default();
-        let idx = pool.iter().position(|c| *c == cur);
+        let idx = pool.iter().position(|c| *c == cur).or_else(|| {
+            // 2.10.28: coin outside the Top-48 pool (rank
+            // below 48, or another market scope): step
+            // from its full-ranking position clamped into
+            // the pool, so one notch moves one coin --
+            // never teleports to the pool end.
+            if wrap || pool.is_empty() {
+                return None;
+            }
+            let full: Vec<String> = self
+                .all_markets
+                .iter()
+                .filter(|t| {
+                    self.dock_scope == Scope::Hl || t.source == self.dock_scope
+                })
+                .map(|t| t.market.coin.clone())
+                .collect();
+            full.iter()
+                .position(|c| *c == cur)
+                .map(|pos| {
+                    (pos as i32).clamp(0, pool.len() as i32 - 1) as usize
+                })
+        });
         let Some(ni) = mini_next_idx(idx, pool.len(), dir, wrap) else { return };
         self.pinned_focus_coin = Some(pool[ni].clone());
         self.apply_pinned_focus();

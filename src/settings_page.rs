@@ -15,7 +15,8 @@ impl App {
         // draft is only an edit buffer; every edit applies
         // to the live settings and saves to DB in the same
         // frame. No OK/Cancel/Apply, no leave popup. The
-        // backup is the entry snapshot Restore returns to.
+        // backup is the entry snapshot (kept for the
+        // dormant restore path; no Restore button, 2.10.26).
         if self.settings_draft.is_none() {
             self.settings_draft = Some(self.settings.clone());
             self.settings_backup = Some(self.settings.clone());
@@ -85,23 +86,6 @@ impl App {
                 self.last_meta_at = None;
             }
             SettingsAction::ExportCsv => self.export_csv(),
-            SettingsAction::Back => {
-                // Back (2.10.23): straight to the entry page,
-                // edits already applied -- no popup.
-                let target = self.settings_return_view;
-                self.switch_view(target);
-            }
-            SettingsAction::Restore => {
-                // Restore (2.10.23): re-apply the entry
-                // snapshot immediately, stay on the page.
-                if let Some(backup) = self.settings_backup.clone() {
-                    self.settings_draft = Some(backup.clone());
-                    self.settings.apply_page_draft(&backup);
-                    self.settings.save(&self.db);
-                    self.saved_at = Some(Instant::now());
-                    theme::apply(ctx, theme::resolve_dark(self.settings.theme), self.settings.accent_hue);
-                }
-            }
             SettingsAction::None => {}
         }
     }

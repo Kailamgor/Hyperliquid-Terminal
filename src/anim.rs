@@ -22,7 +22,7 @@
 
 use crate::theme::Palette;
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, Vec2};
-use hyperliquid_terminal::model::ease_out_cubic;
+use hyperliquid_terminal::model::{ease_out_cubic, firework_fade, OrbMotion};
 
 fn rgba(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a.clamp(0.0, 255.0) as u8)
@@ -158,21 +158,30 @@ pub fn hold_surface(painter: &egui::Painter, rect: Rect, frac: f32, accent_borde
     );
 }
 
-/// Checking wave (2.9.48; slowed 2.10.23, Yip: orb too
-/// fast, checking process 3-5s, let it move slowly):
-/// progress 0..1 over the random 3-5s minimum. One slow
-/// shallow swell the whole way -- no calm->agitated
-/// build-up, no late chop, border breathing slow. The
-/// thinking orb beside the label turns at a constant
-/// slow rate. Libraries.dev placement: the wait is known
-/// >=3s, so the orb may show from the start; it never
-/// covers the label text.
-pub fn checking_wave(painter: &egui::Painter, rect: Rect, time: f64, progress: f32, pal: &Palette) {
+/// Checking wave (2.9.48; slowed 2.10.23; random
+/// agitation 2.10.25, Yip: random agitation, rotation
+/// speed synchronised with the agitation). One trunk:
+/// `motion.agitation` (smooth seeded noise, model::
+/// OrbMotion) drives everything here -- orb rotation
+/// speed (integrated phase, 0.18..=0.72 rad/s, overall
+/// slow), wave amplitude / spatial frequency / travel
+/// speed, orb brightness and border breathing -- so the
+/// pill reads as one synchronised state. No calm->
+/// agitated ramp: agitation wanders randomly for the
+/// whole random 3-5s check. Libraries.dev placement:
+/// the wait is known >=3s, so the orb may show from the
+/// start; it never covers the label text.
+pub fn checking_wave(painter: &egui::Painter, rect: Rect, motion: &OrbMotion, pal: &Palette) {
     let p = painter.with_clip_rect(rect.shrink(1.0));
     let a = pal.accent;
-    let g = progress.clamp(0.0, 1.0);
-    // Slow phase: one swell travels the button in ~4s.
-    let phase = (time * 1.5) as f32;
+    let ag = motion.agitation.clamp(0.0, 1.0);
+    // Wave follows the same agitation: calm = shallow,
+    // long, faint swell; agitated = taller, tighter,
+    // brighter. Phase is integrated (motion.wave_phase),
+    // so travel speed changes never jump the wave.
+    let amp_scale = 0.55 + 0.9 * ag;
+    let spatial = 2.6 + 1.8 * ag;
+    let alpha_scale = 0.7 + 0.6 * ag;
     let waves = [
         (2.6_f32, 16.0_f32, 5.0_f32, 0.0_f32),
         (1.6, 44.0, 1.4, 0.9),
@@ -184,24 +193,27 @@ pub fn checking_wave(painter: &egui::Painter, rect: Rect, time: f64, progress: f
             let u = i as f32 / steps as f32;
             let env = (u * std::f32::consts::PI).sin(); // calm at both edges
             let y = rect.center().y
-                + amp * env * (phase - lag + u * 3.2).sin();
+                + amp * amp_scale * env
+                    * (motion.wave_phase - lag + u * spatial).sin();
             let pos = Pos2::new(rect.left() + 4.0 + u * (rect.width() - 8.0), y);
             if let Some(pr) = prev {
-                p.line_segment([pr, pos], Stroke::new(width, rgba(a, alpha)));
+                p.line_segment([pr, pos],
+                    Stroke::new(width, rgba(a, alpha * alpha_scale)));
             }
             prev = Some(pos);
         }
     }
-    let _ = g;
-    // Thinking orb at the right end, slow constant turn.
+    // Thinking orb at the right end; rotation phase is
+    // integrated from speed(agitation) in OrbMotion.
     thinking_orb(painter, Pos2::new(rect.right() - 16.0, rect.center().y),
-        8.0, time, progress, a);
-    // Border breathing, slow and shallow.
-    let breathe = 0.5 + 0.5 * (time * 1.5).sin() as f32;
+        8.0, motion, a);
+    // Border breathing on the same integrated wave phase,
+    // deeper when agitated, shallow when calm.
+    let breathe = 0.5 + 0.5 * motion.wave_phase.sin();
     painter.rect_stroke(
         rect,
         8.0,
-        Stroke::new(1.2_f32, rgba(a, 60.0 + 70.0 * breathe)),
+        Stroke::new(1.2_f32, rgba(a, 45.0 + (35.0 + 65.0 * ag) * breathe)),
         StrokeKind::Inside,
     );
 }
@@ -259,7 +271,7 @@ fn perimeter_point(rect: Rect, u: f32) -> (Pos2, Vec2) {
 pub fn border_firework(painter: &egui::Painter, rect: Rect, frac: f32, pal: &Palette) {
     let f = frac.clamp(0.0, 1.0);
     if f >= 0.88 { return; } // hard clean end
-    let fade = if f < 0.62 { 1.0 } else { 1.0 - (f - 0.62) / 0.26 };
+    let fade = firework_fade(f); // exactly 0 by 0.88 (model, tested)
     let colors: [Color32; 6] = if pal.dark {
         [
             pal.accent,
@@ -537,13 +549,15 @@ pub fn border_beam_color(painter: &egui::Painter, rect: Rect, time: f64, color: 
 /// pattern, "searching" state): dotted globe with a scan
 /// meridian sweeping it, beside the Checking label. Only
 /// for waits >=2s (Checking runs a random 3-5s process,
-/// 2.10.23); dot size/alpha follow sphere depth, rotation
-/// is a slow constant turn the whole way (Yip: orb too
-/// fast, let it move slowly) -- no speed build-up.
-pub fn thinking_orb(painter: &egui::Painter, center: Pos2, radius: f32, time: f64, progress: f32, color: Color32) {
-    let g = progress.clamp(0.0, 1.0);
-    let ease = g * g * (3.0 - 2.0 * g);
-    let rot = (time * 0.45) as f32; // slow constant turn (2.10.23)
+/// 2.10.23); dot size/alpha follow sphere depth.
+/// Rotation (2.10.25): phase integrated in OrbMotion
+/// from speed(agitation) -- random smooth agitation,
+/// more agitated spins faster, calmer slower, slow band
+/// 0.18..=0.72 rad/s overall; brightness follows the
+/// same agitation value.
+pub fn thinking_orb(painter: &egui::Painter, center: Pos2, radius: f32, motion: &OrbMotion, color: Color32) {
+    let ag = motion.agitation.clamp(0.0, 1.0);
+    let rot = motion.phase;
     let tilt = 0.42_f32;
     let (st, ct) = tilt.sin_cos();
     // Latitude rings x longitude points on a unit sphere.
@@ -565,8 +579,9 @@ pub fn thinking_orb(painter: &egui::Painter, center: Pos2, radius: f32, time: f6
                 - std::f32::consts::PI).abs();
             let scan_g = (1.0 - scan / 0.55).clamp(0.0, 1.0);
             let alpha = (36.0 + 150.0 * depth + 90.0 * scan_g * depth)
-                * (0.75 + 0.45 * ease);
-            let r = radius * (0.055 + 0.075 * depth + 0.05 * scan_g);
+                * (0.7 + 0.55 * ag);
+            let r = radius * (0.055 + 0.075 * depth + 0.05 * scan_g
+                + 0.02 * ag * depth);
             let pos = Pos2::new(center.x + x * radius, center.y - y2 * radius);
             painter.circle_filled(pos, r.max(0.55), rgba(color, alpha));
         }

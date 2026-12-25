@@ -4,6 +4,7 @@ use hyperliquid_terminal::settings::Lang;
 pub struct T {
     pub wall: &'static str,
     pub single_chart: &'static str,
+    pub data_page: &'static str,
     pub settings: &'static str,
     pub pause: &'static str,
     pub resume: &'static str,
@@ -131,6 +132,7 @@ pub fn t(lang: Lang) -> T {
         Lang::Zh => T {
             wall: "多圖牆",
             single_chart: "單圖",
+            data_page: "數據",
             settings: "設定",
             pause: "⏸ 暫停",
             resume: "▶ 繼續",
@@ -254,6 +256,7 @@ pub fn t(lang: Lang) -> T {
         Lang::En => T {
             wall: "Wall",
             single_chart: "Single",
+            data_page: "Data",
             settings: "Settings",
             pause: "⏸ Pause",
             resume: "▶ Resume",
