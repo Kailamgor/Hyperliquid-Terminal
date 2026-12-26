@@ -3,6 +3,141 @@
 
 use crate::*;
 
+/// Tooltip gate (2.10.30): the ONE entry point for hover
+/// tooltips app-wide. egui tooltips render on
+/// Order::Tooltip -- above the Foreground picker /
+/// dropdown / popup layers -- so an underlying control's
+/// tooltip pierces the open layer and covers its title
+/// (Yip photo: coin-button tooltip over the picker
+/// title). While any floating layer is open, underlying
+/// tooltips are suppressed (model::tooltip_suppressed);
+/// the top layer's own tooltips use hover_text_top.
+/// Frame state: frame.rs publishes picker / header-menu
+/// / cheatsheet each frame; the settings dropdown
+/// registers itself below; egui context menus are read
+/// from egui popup memory (tooltips themselves never
+/// register there, so this cannot self-suppress).
+pub(crate) fn set_tooltip_layer_open(ctx: &egui::Context, open: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("hl_tooltip_layer_open"), open));
+}
+
+/// Data-page floating hover card (2.10.32): while it is
+/// open, underlying tooltips are suppressed exactly
+/// like the picker (the card is a Foreground layer and
+/// egui tooltips would pierce it), but the card's OWN
+/// tooltips (chevrons, screener rows) still show via
+/// hover_text_top. Kept as a separate flag from the
+/// picker/menu layer so the strip can tell "another
+/// layer blocks me" apart from "my own card is open"
+/// (other_floating_layer_open) -- otherwise the card
+/// would block itself.
+pub(crate) fn set_data_card_float_open(ctx: &egui::Context, open: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("hl_data_card_float_open"), open));
+}
+
+fn data_card_float_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::new("hl_data_card_float_open")))
+        .unwrap_or(false)
+}
+
+pub(crate) fn set_settings_dropdown_open(ctx: &egui::Context, salt: &str, open: bool) {
+    ctx.data_mut(|d| {
+        let id = egui::Id::new("hl_settings_dropdowns_open");
+        let mut set: Vec<String> = d.get_temp(id).unwrap_or_default();
+        set.retain(|s| s != salt);
+        if open {
+            set.push(salt.to_string());
+        }
+        d.insert_temp(id, set);
+    });
+}
+
+pub(crate) fn clear_settings_dropdowns(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new("hl_settings_dropdowns_open"), Vec::<String>::new())
+    });
+}
+
+fn tooltip_gate_closed(ctx: &egui::Context, top_layer_own: bool) -> bool {
+    let layer_open = ctx
+        .data(|d| d.get_temp::<bool>(egui::Id::new("hl_tooltip_layer_open")))
+        .unwrap_or(false);
+    let dropdown_open = ctx
+        .data(|d| d.get_temp::<Vec<String>>(egui::Id::new("hl_settings_dropdowns_open")))
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    // The top layer's own tooltip ignores the layer it
+    // belongs to, but a context menu above it still wins.
+    // The data-card float (2.10.32) suppresses underlying
+    // tooltips the same way; its own use hover_text_top.
+    tooltip_suppressed(
+        (layer_open || data_card_float_open(ctx)) && !top_layer_own,
+        false,
+        false,
+        dropdown_open && !top_layer_own,
+        egui::Popup::is_any_open(ctx),
+    )
+}
+
+/// Whether a floating layer OTHER than the data-card
+/// float is open (picker / header menu / cheatsheet /
+/// settings dropdown / context menu). The card strip
+/// uses this as its mutual-exclusion block: a menu or
+/// picker opening closes the floating card and the
+/// strip never pops a card underneath it (2.10.32).
+pub(crate) fn other_floating_layer_open(ctx: &egui::Context) -> bool {
+    let layer_open = ctx
+        .data(|d| d.get_temp::<bool>(egui::Id::new("hl_tooltip_layer_open")))
+        .unwrap_or(false);
+    let dropdown_open = ctx
+        .data(|d| d.get_temp::<Vec<String>>(egui::Id::new("hl_settings_dropdowns_open")))
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    tooltip_suppressed(
+        layer_open,
+        false,
+        false,
+        dropdown_open,
+        egui::Popup::is_any_open(ctx),
+    )
+}
+
+/// Hover tooltips go through this trait, never
+/// Response::on_hover_text directly (2.10.30 gate).
+pub(crate) trait HoverTextGate {
+    /// Underlying control: suppressed while a picker /
+    /// dropdown / popup layer is open.
+    fn hover_text(self, text: impl Into<egui::WidgetText>) -> egui::Response;
+    /// Top floating layer's own tooltip (e.g. picker
+    /// star): shows while that layer is open, still
+    /// suppressed under a context menu.
+    fn hover_text_top(self, text: impl Into<egui::WidgetText>) -> egui::Response;
+}
+
+impl HoverTextGate for egui::Response {
+    fn hover_text(self, text: impl Into<egui::WidgetText>) -> egui::Response {
+        if tooltip_gate_closed(&self.ctx, false) {
+            self
+        } else {
+            self.on_hover_text(text)
+        }
+    }
+    fn hover_text_top(self, text: impl Into<egui::WidgetText>) -> egui::Response {
+        if tooltip_gate_closed(&self.ctx, true) {
+            self
+        } else {
+            self.on_hover_text(text)
+        }
+    }
+}
+
+/// Whether a floating layer is open (for suppressing
+/// other hover surfaces, e.g. the ticker hover card
+/// drawing over the picker title).
+pub(crate) fn floating_layer_open(ctx: &egui::Context) -> bool {
+    tooltip_gate_closed(ctx, false)
+}
+
 pub(crate) fn env_override(suffix: &str) -> Option<String> {
     std::env::var(format!("HLTERMINAL_{suffix}"))
         .or_else(|_| std::env::var(format!("HLWALL_{suffix}")))
@@ -64,6 +199,14 @@ pub(crate) enum Msg {
     UpdateCheck(Result<Release, String>),
     /// WebSocket candle push for Single (2.10.12).
     WsCandle { coin: String, tf: String, candle: Candle },
+    /// WS trunk (2.10.35): allMids batch (every coin's
+    /// mid, coalesced in the WS thread) + activeAssetCtx
+    /// batch for the Wall Top-24 (latest per coin, at
+    /// most 10 flushes/s) + trunk connection status
+    /// (live only after first data; down carries reason).
+    WsMids(Vec<(String, f64)>),
+    WsCtx(Vec<hyperliquid_terminal::model::CtxTick>),
+    WsTrunkStatus { live: bool, note: String },
     /// Orderflow (2.10.27; multi-source 2.10.28): book /
     /// trades push + seed, tagged by source index
     /// (0 BN, 1 OKX, 2 LIT, 3 HYPE).
@@ -73,6 +216,12 @@ pub(crate) enum Msg {
     /// 1 live (first data seen), 2 down. Note carries the
     /// honest reason (handshake status, no such market...).
     OfStatus { src: u8, coin: String, status: u8, note: String },
+    /// Liquidation feed (2.10.31): real Binance
+    /// forceOrder prints + connection status for the
+    /// Data-page Liq card. Status: 0 connecting,
+    /// 1 live (connected, awaiting prints), 2 down.
+    WsLiq { coin: String, print: hyperliquid_terminal::model::LiqPrint },
+    LiqStatus { coin: String, status: u8, note: String },
     UpdateProgress(u64, u64),
     /// (is_exe, version, result path)
     UpdateDownloaded(bool, String, Result<std::path::PathBuf, String>),

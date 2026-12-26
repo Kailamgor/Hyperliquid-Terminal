@@ -11,6 +11,7 @@
 use crate::i18n::T;
 use crate::anim;
 use crate::theme;
+use crate::util::{set_settings_dropdown_open, HoverTextGate};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Ui, Vec2};
 use hyperliquid_terminal::model::{Scope, TIMEFRAMES};
 use hyperliquid_terminal::settings::{
@@ -211,7 +212,7 @@ fn segmented_theme(
         let color = if active { pal.accent } else { pal.muted };
         // Icon only (no text label), bigger, tooltip explains.
         theme::draw_theme_icon(&painter, *value, seg.center(), 17.0, color, seg_bg);
-        let resp = resp.on_hover_text(*label);
+        let resp = resp.hover_text(*label);
         if resp.clicked() && !active {
             *current = *value;
             changed = true;
@@ -666,6 +667,9 @@ fn dropdown(
         }
         union = rect.union(list);
     }
+    // Tooltip gate (2.10.30): while this dropdown list
+    // is open, underlying tooltips are suppressed.
+    set_settings_dropdown_open(ui.ctx(), salt, open);
     ui.data_mut(|d| {
         d.insert_temp(open_id, open);
         d.insert_temp(rect_id, union);
@@ -1055,7 +1059,7 @@ fn draw_column(
                 egui::Label::new(format!("{}: {}", texts.db_path, db_path))
                     .truncate(),
             )
-            .on_hover_text(db_path);
+            .hover_text(db_path);
             // DB usage (2.9.19): rows + on-disk size (incl. WAL).
             let rows_fmt = {
                 let raw = db_rows.to_string();

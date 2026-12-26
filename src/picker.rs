@@ -4,12 +4,17 @@
 use crate::*;
 
 pub(crate) enum RowAction {
+    /// Double click / Enter: open the K-line.
     Pick(String, Scope),
+    /// Single click: select only (row index + coin),
+    /// no page switch (2.10.31).
+    Select(String, Scope, usize),
     ToggleWatch(String),
     MoveWatch(String, i32),
     Sort(SortMode),
     OpenHl(String),
-    Pin(String),
+    /// Context menu item 3: focus coin on Data page.
+    OpenData(String, Scope),
 }
 
 /// Shared list rows (picker dropdown + List mode): star / rank /
@@ -36,6 +41,9 @@ pub(crate) fn picker_rows(
     volume_color: hyperliquid_terminal::settings::VolumeColor,
     sync_ts: Option<i64>,
     tz_min: Option<i32>,
+    // True inside the picker overlay: the star tooltip
+    // belongs to the top layer and still shows (2.10.30).
+    in_picker: bool,
 ) -> (Option<RowAction>, Option<i64>, std::ops::Range<usize>) {
     // Fixed-pixel columns (2.8.1): the old fraction-of-width
     // columns squeezed the window-% label into the price at
@@ -224,14 +232,14 @@ pub(crate) fn picker_rows(
                     egui::FontId::proportional(16.0),
                     if starred { pal.accent } else { pal.muted },
                 );
-                if star_resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(if starred {
-                        texts.remove_watch
-                    } else {
-                        texts.add_watch
-                    })
-                    .clicked()
+                let star_resp = star_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                let star_tip = if starred { texts.remove_watch } else { texts.add_watch };
+                let star_resp = if in_picker {
+                    star_resp.hover_text_top(star_tip)
+                } else {
+                    star_resp.hover_text(star_tip)
+                };
+                if star_resp.clicked()
                 {
                     action = Some(RowAction::ToggleWatch(m.coin.clone()));
                 }
@@ -355,14 +363,29 @@ pub(crate) fn picker_rows(
                         }
                     }
                 }
-                if resp
-                    .clone()
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    action = Some(RowAction::Pick(m.coin.clone(), item.source));
+                // Single click selects immediately,
+                // double click opens the K-line
+                // (2.10.31); no double-click wait.
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                match hyperliquid_terminal::model::click_intent(
+                    resp.clicked(),
+                    resp.double_clicked(),
+                ) {
+                    2 => action = Some(RowAction::Pick(m.coin.clone(), item.source)),
+                    1 => {
+                        action = Some(RowAction::Select(
+                            m.coin.clone(),
+                            item.source,
+                            this_idx,
+                        ))
+                    }
+                    _ => {}
                 }
-                resp.context_menu(|ui| {
+                // Preview hook: force row 2's real
+                // context menu open for shots.
+                let force_menu = this_idx == 1
+                    && std::env::var("HLTERMINAL_CONTEXT_MENU").as_deref() == Ok("1");
+                let menu = |ui: &mut egui::Ui| {
                     if wall::menu_item(ui, &pal, 0, texts.open_hl, true, true) {
                         action = Some(RowAction::OpenHl(m.coin.clone()));
                         ui.close();
@@ -378,15 +401,23 @@ pub(crate) fn picker_rows(
                         action = Some(RowAction::ToggleWatch(m.coin.clone()));
                         ui.close();
                     }
-                    if wall::menu_item(ui, &pal, 1, texts.open_single, false, false) {
-                        action = Some(RowAction::Pick(m.coin.clone(), item.source));
+                    // Item 3 = Open Data (2.10.31);
+                    // K-line by double click / Enter,
+                    // Pin item deleted. Same menu on
+                    // Wall / List / picker.
+                    if wall::menu_item(ui, &pal, 5, texts.open_data, false, false) {
+                        action = Some(RowAction::OpenData(m.coin.clone(), item.source));
                         ui.close();
                     }
-                    if wall::menu_item(ui, &pal, 3, texts.pin_coin, false, false) {
-                        action = Some(RowAction::Pin(m.coin.clone()));
-                        ui.close();
-                    }
-                });
+                };
+                if force_menu {
+                    egui::Popup::context_menu(&resp)
+                        .open(true)
+                        .at_pointer()
+                        .show(menu);
+                } else {
+                    resp.context_menu(menu);
+                }
             }
         });
     (action, pill_hover, visible_range)
@@ -411,20 +442,23 @@ impl App {
         } else {
             format!("{} {} · {}", scope.hotkey_digit(), scope.label(), items.len())
         };
+        // Opens in the main screen area BELOW the header
+        // (2.10.30, Yip: release Market/TF buttons): the
+        // old fixed y=118 covered the Market/TF row, and
+        // the coin tooltip drew over the picker title.
+        // Top = measured header bottom + 8; height clamps
+        // above the bottom bar at the 980x640 minimum.
+        let screen = ctx.screen_rect().size();
+        let top_y = picker_top_y(self.header_bottom_y, screen.y);
         egui::Window::new(title)
             .collapsible(false)
             .resizable(false)
             .movable(false)
-            .anchor(egui::Align2::LEFT_TOP, Vec2::new(206.0, 118.0))
-            // Clamped inside the window (2.8.1): at the 980x640
-            // minimum the old fixed 640x540 spilled off the bottom.
-            .fixed_size({
-                let screen = ctx.screen_rect().size();
-                Vec2::new(
-                    640.0f32.min((screen.x - 216.0).max(420.0)),
-                    540.0f32.min((screen.y - 130.0).max(320.0)),
-                )
-            })
+            .anchor(egui::Align2::LEFT_TOP, Vec2::new(206.0, top_y))
+            .fixed_size(Vec2::new(
+                640.0f32.min((screen.x - 216.0).max(420.0)),
+                540.0f32.min((screen.y - top_y - 52.0).max(300.0)),
+            ))
             .frame(
                 egui::Frame::new()
                     .fill(pal.cell_bg)
@@ -496,6 +530,7 @@ impl App {
                     self.settings.volume_color,
                     self.pill_sync_ts,
                     self.settings.clock_tz_min,
+                    true,
                 );
                 action = row_action;
                 self.queue_list_visible(&items, vis_range);
@@ -516,8 +551,40 @@ impl App {
         if close {
             self.picker_open = None;
             self.picker_query.clear();
+            self.picker_hover_armed = false;
         }
         self.handle_row_action(action, scope);
+        // Hover-release (2.10.30): once the pointer has
+        // been inside the picker, moving it out to the
+        // header/main area releases (closes) the picker
+        // so Market/TF etc. are immediately operable --
+        // no click/Esc needed, no tooltip/layer in the
+        // way. Unarmed (keyboard/click open, pointer not
+        // yet inside) never auto-closes; a row context
+        // menu holds it open. Query is kept for reopen.
+        if self.picker_open.is_some() {
+            let pointer = ctx.input(|i| i.pointer.hover_pos());
+            let inside = pointer
+                .map(|pos| {
+                    self.picker_rect
+                        // Top expansion covers the window
+                        // title bar above the content rect.
+                        .map(|r| r.expand2(Vec2::new(6.0, 28.0)).contains(pos))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if inside {
+                self.picker_hover_armed = true;
+            } else if picker_hover_release(
+                self.picker_hover_armed,
+                inside,
+                egui::Popup::is_any_open(ctx),
+            ) {
+                self.picker_open = None;
+                self.picker_hover_armed = false;
+                ctx.request_repaint();
+            }
+        }
     }
 
     // Top ticker tape: 3 markets combined (Crypto + xyz = HL pool),

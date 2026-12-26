@@ -202,7 +202,7 @@ impl App {
                     pal.text,
                 );
                 resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(tip.to_string())
+                    .hover_text(tip.to_string())
             };
             // Centred on the one-line info bar (2.9.41).
             let y = right.top() + 3.0;
@@ -711,7 +711,7 @@ impl App {
         }
         let resp = resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(if self.settings.lang == Lang::Zh { "長按空格去 Dashboard" } else { "Hold Space to Dashboard" });
+            .hover_text(if self.settings.lang == Lang::Zh { "長按空格去 Dashboard" } else { "Hold Space to Dashboard" });
         if resp.is_pointer_button_down_on() {
             if self.hold_toggle_source == 0 {
                 self.hold_toggle_at = Some(Instant::now());

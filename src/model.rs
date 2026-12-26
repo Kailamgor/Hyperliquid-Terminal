@@ -1654,6 +1654,77 @@ pub fn bn_symbol(coin: &str) -> String {
     format!("{}usdt", of_base_symbol(coin).to_ascii_lowercase())
 }
 
+/// Binance USD-M routed stream paths (2026 routing
+/// upgrade, 2.10.30 fix): aggTrade lives on /market,
+/// depth20 on /public. The legacy combined /stream
+/// path only delivers /public data since 2026-04-23 --
+/// connected, depth flowing, trades silently never
+/// arriving (chip live, trade count stuck at 0).
+/// Mixed streams need two connections; ws.rs runs one
+/// thread per route and aggregates the chip status.
+/// Returns (market_path, public_path).
+pub fn bn_stream_paths(coin: &str) -> (String, String) {
+    let sym = bn_symbol(coin);
+    (
+        format!("/market/stream?streams={sym}@aggTrade"),
+        format!("/public/stream?streams={sym}@depth20@100ms"),
+    )
+}
+
+/// Parse an HTTPS_PROXY value for the WS CONNECT tunnel
+/// (2.10.30: REST already honoured the proxy, WS did
+/// not, so on proxied networks every source chip was
+/// down while the wall loaded). Returns
+/// (proxy_host_port, Option<user:pass>); credentials are
+/// only ever sent to the proxy, never logged.
+pub fn parse_proxy_url(url: &str) -> Option<(String, Option<String>)> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))?;
+    let rest = rest.trim_end_matches('/');
+    if rest.is_empty() {
+        return None;
+    }
+    let (auth, host_port) = match rest.rsplit_once('@') {
+        Some((a, h)) => (Some(a.to_string()), h),
+        None => (None, rest),
+    };
+    if host_port.is_empty() || host_port.contains('/') {
+        return None;
+    }
+    let host_port = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:8080")
+    };
+    Some((host_port, auth))
+}
+
+/// Short down-reason category for a source chip face
+/// the full note stays in the tooltip, the chip shows
+/// the category so "down" is never unexplained.
+pub fn of_down_reason(note: &str, zh: bool) -> String {
+    let n = note.to_ascii_lowercase();
+    let pick = |z: &str, e: &str| if zh { z.to_string() } else { e.to_string() };
+    if n.contains("451") || n.contains("restricted") {
+        pick("地區封鎖", "geo-block")
+    } else if n.contains("no such market") {
+        pick("無此市場", "no market")
+    } else if n.contains("nonce") {
+        pick("重同步", "resync")
+    } else if n.contains("403") {
+        pick("被拒403", "403")
+    } else if n.contains("timed out") || n.contains("timeout") || n.contains("idle") {
+        pick("逾時", "timeout")
+    } else if n.contains("handshake") {
+        pick("握手失敗", "handshake")
+    } else if n.is_empty() {
+        pick("斷線", "down")
+    } else {
+        pick("斷線重連", "retrying")
+    }
+}
+
 /// OKX swap instrument id: "<SYM>-USDT-SWAP".
 pub fn okx_inst_id(coin: &str) -> String {
     format!("{}-USDT-SWAP", of_base_symbol(coin))
@@ -2087,9 +2158,1450 @@ impl LitBook {
     }
 }
 
+/// Data-page card modules (2.10.31 six cards; 2.10.32
+/// hover strip). The trio (Footprint / Heatmap / DOM)
+/// always owns the full Data-page height: the six cards
+/// no longer sit in the layout or shrink the trio. They
+/// live in a bottom strip split into six equal cells
+/// (Yip: "卡片類 懸浮 把空間讓出來 給 三件套" +
+/// "下面6個 分6格 鼠標懸浮show"); hovering a cell
+/// floats that card above the strip as an overlay.
+/// All six cards are always present -- there is no
+/// on/off mask, no trio preset and no density any more
+/// (2.10.31 controls removed, not kept as dead code).
+/// The only customisation left is the cell order
+/// (card-header chevrons swap neighbours, ends stop),
+/// persisted as data_card_order. The old 2.10.31 DB
+/// keys data_cards / data_card_density are simply not
+/// read any more: stale values can neither hide a cell
+/// nor break the strip. A bad order value falls back
+/// to the default order, never to a broken strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataCard {
+    Liq,
+    Cvd,
+    Oi,
+    Trades,
+    Screener,
+    Funding,
+}
+impl DataCard {
+    pub const ALL: [DataCard; 6] = [
+        DataCard::Liq,
+        DataCard::Cvd,
+        DataCard::Oi,
+        DataCard::Trades,
+        DataCard::Screener,
+        DataCard::Funding,
+    ];
+    pub fn index(self) -> usize {
+        match self {
+            DataCard::Liq => 0,
+            DataCard::Cvd => 1,
+            DataCard::Oi => 2,
+            DataCard::Trades => 3,
+            DataCard::Screener => 4,
+            DataCard::Funding => 5,
+        }
+    }
+    pub fn from_index(i: usize) -> DataCard {
+        DataCard::ALL[i.min(5)]
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            DataCard::Liq => "liq",
+            DataCard::Cvd => "cvd",
+            DataCard::Oi => "oi",
+            DataCard::Trades => "trades",
+            DataCard::Screener => "screener",
+            DataCard::Funding => "funding",
+        }
+    }
+    pub fn from_key(s: &str) -> Option<DataCard> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "liq" | "liquidations" | "liquidation" => Some(DataCard::Liq),
+            "cvd" => Some(DataCard::Cvd),
+            "oi" => Some(DataCard::Oi),
+            "trades" | "trade" => Some(DataCard::Trades),
+            "screener" | "screen" => Some(DataCard::Screener),
+            "funding" | "funding_arb" => Some(DataCard::Funding),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataCardLayout {
+    /// Strip order as card indices, always a
+    /// permutation of 0..6 (parse enforces it).
+    pub order: [usize; 6],
+}
+impl Default for DataCardLayout {
+    fn default() -> Self {
+        DataCardLayout { order: [0, 1, 2, 3, 4, 5] }
+    }
+}
+impl DataCardLayout {
+    /// Parse the persisted order. Strict: anything that
+    /// is not a full permutation of the six cards
+    /// (missing / duplicate / short / unknown -- e.g. a
+    /// stale or hand-edited DB value) falls back to the
+    /// default order.
+    pub fn parse_order(s: Option<&str>) -> [usize; 6] {
+        let default = [0, 1, 2, 3, 4, 5];
+        let Some(s) = s else { return default };
+        let mut order = [0usize; 6];
+        let mut seen = [false; 6];
+        let parts: Vec<&str> = s.split(',').collect();
+        if parts.len() != 6 {
+            return default;
+        }
+        for (i, part) in parts.iter().enumerate() {
+            let idx = match DataCard::from_key(part) {
+                Some(c) => c.index(),
+                None => match part.trim().parse::<usize>() {
+                    Ok(n) if n < 6 => n,
+                    _ => return default,
+                },
+            };
+            if seen[idx] {
+                return default;
+            }
+            seen[idx] = true;
+            order[i] = idx;
+        }
+        order
+    }
+    pub fn order_key(order: [usize; 6]) -> String {
+        order
+            .iter()
+            .map(|i| DataCard::from_index(*i).key())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+    pub fn from_db(order: Option<&str>) -> Self {
+        DataCardLayout { order: Self::parse_order(order) }
+    }
+    /// The six strip cards left to right, in the user's
+    /// order. Always all six (2.10.32: no on/off mask).
+    pub fn strip_cards(&self) -> [DataCard; 6] {
+        self.order.map(DataCard::from_index)
+    }
+    /// Move a card one strip cell left/right (floating
+    /// card-header chevrons): swap with the neighbouring
+    /// cell, ends stop (no wrap). Returns true when the
+    /// order changed (caller persists it).
+    pub fn move_card(&mut self, card: DataCard, dir: i32) -> bool {
+        let Some(pos) = self.order.iter().position(|i| *i == card.index()) else {
+            return false;
+        };
+        let next = pos as i32 + dir.signum();
+        if next < 0 || next as usize >= 6 {
+            return false;
+        }
+        self.order.swap(pos, next as usize);
+        true
+    }
+}
+
+/// Bottom card strip geometry (2.10.32): six equal
+/// cells across `strip` (x, y, w, h) with `gap` between
+/// them. Pixel-derived: cell width is whatever remains
+/// after the gaps, split six ways; the last cell's
+/// right edge lands exactly on the strip's right edge.
+pub fn card_strip_cells(strip: (f32, f32, f32, f32), gap: f32) -> [(f32, f32, f32, f32); 6] {
+    let (x, y, w, h) = strip;
+    let cell_w = ((w - gap * 5.0) / 6.0).max(0.0);
+    let mut cells = [(0.0, 0.0, 0.0, 0.0); 6];
+    for (i, cell) in cells.iter_mut().enumerate() {
+        *cell = (x + i as f32 * (cell_w + gap), y, cell_w, h);
+    }
+    cells
+}
+
+/// Floating hover-card rect (2.10.32): sized to stay
+/// readable (about the old in-layout card, never
+/// full-screen), centred on the hovered strip `cell`,
+/// clamped inside `bounds` (the Data-page area) so the
+/// leftmost/rightmost cells never push it off-screen,
+/// and sitting ABOVE the strip with `gap` clearance so
+/// the strip itself stays hoverable underneath. It
+/// overlays the trio's lower half by design (hover
+/// means float); it never moves the layout.
+pub fn card_float_rect(
+    cell: (f32, f32, f32, f32),
+    strip_top: f32,
+    bounds: (f32, f32, f32, f32),
+    gap: f32,
+) -> (f32, f32, f32, f32) {
+    let (bx, by, bw, bh) = bounds;
+    let w = (bw * 0.38).clamp(400.0, 580.0).min((bw - 16.0).max(120.0));
+    // Height: readable list/sparkline room, capped so
+    // the card top never leaves the bounds.
+    let max_h = (strip_top - gap - by).max(120.0);
+    let h = (bh * 0.55).clamp(280.0, 400.0).min(max_h);
+    let cell_cx = cell.0 + cell.2 / 2.0;
+    let x = (cell_cx - w / 2.0).clamp(bx, (bx + bw - w).max(bx));
+    let y = (strip_top - gap - h).max(by);
+    (x, y, w, h)
+}
+
+/// Hover open/switch/close state for the card strip
+/// (2.10.32). Pure state machine so the feel is unit
+/// tested, not eyeballed:
+/// - entering a cell opens its card after a short
+///   dwell (90ms) so sweeping across the strip does
+///   not flash cards, but never feels laggy;
+/// - once open, moving to another cell switches
+///   instantly (no second dwell);
+/// - moving from the cell up into the floating card
+///   itself (or the bridge gap between them) keeps it
+///   open -- the caller reports that as `in_float`;
+/// - leaving strip + float closes after a 150ms grace
+///   so a slightly-off pointer path does not flicker;
+/// - `blocked` (picker / header menu / cheatsheet /
+///   dropdown / context menu open) closes immediately
+///   and never opens: floating layers are mutually
+///   exclusive, the strip must not pop cards under a
+///   menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CardHover {
+    pub open: Option<DataCard>,
+    candidate: Option<DataCard>,
+    candidate_since: f64,
+    last_inside: f64,
+}
+impl Default for CardHover {
+    fn default() -> Self {
+        CardHover { open: None, candidate: None, candidate_since: 0.0, last_inside: 0.0 }
+    }
+}
+pub const CARD_HOVER_DWELL_SECS: f64 = 0.09;
+pub const CARD_HOVER_CLOSE_GRACE_SECS: f64 = 0.15;
+impl CardHover {
+    /// Advance the state machine. `cell` = card whose
+    /// strip cell the pointer is in (None = not on the
+    /// strip); `in_float` = pointer inside the open
+    /// card or the bridge between card and strip;
+    /// `now` = egui input time (seconds). Returns the
+    /// card to show this frame.
+    pub fn update(
+        &mut self,
+        cell: Option<DataCard>,
+        in_float: bool,
+        blocked: bool,
+        now: f64,
+    ) -> Option<DataCard> {
+        if blocked {
+            self.open = None;
+            self.candidate = None;
+            return None;
+        }
+        if let Some(card) = cell {
+            self.last_inside = now;
+            if self.open.is_some() {
+                // Already open: switch instantly.
+                self.open = Some(card);
+                self.candidate = None;
+            } else if self.candidate == Some(card) {
+                if now - self.candidate_since >= CARD_HOVER_DWELL_SECS {
+                    self.open = Some(card);
+                    self.candidate = None;
+                }
+            } else {
+                self.candidate = Some(card);
+                self.candidate_since = now;
+            }
+            return self.open;
+        }
+        // Pointer off the strip.
+        self.candidate = None;
+        if self.open.is_some() {
+            if in_float {
+                self.last_inside = now;
+            } else if now - self.last_inside > CARD_HOVER_CLOSE_GRACE_SECS {
+                self.open = None;
+            }
+        }
+        self.open
+    }
+    /// Seconds until the next state change needs a
+    /// repaint (dwell completing / grace expiring), so
+    /// the UI can schedule exactly one wake-up instead
+    /// of spinning. None = no pending transition.
+    pub fn pending_in(&self, now: f64) -> Option<f64> {
+        if self.open.is_none() && self.candidate.is_some() {
+            return Some((self.candidate_since + CARD_HOVER_DWELL_SECS - now).max(0.0));
+        }
+        if self.open.is_some() {
+            // Grace may be running; wake once to close
+            // if the pointer really left. Harmless if
+            // the pointer is still inside (update keeps
+            // last_inside fresh and this just re-arms).
+            return Some((self.last_inside + CARD_HOVER_CLOSE_GRACE_SECS - now).max(0.0));
+        }
+        None
+    }
+    pub fn close(&mut self) {
+        self.open = None;
+        self.candidate = None;
+    }
+}
+
+/// CVD (cumulative volume delta) over merged trades:
+/// signed notional summed in time order, bucketed for
+/// the sparkline. Positive = taker buys dominate.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CvdSummary {
+    pub cum: f64,
+    pub buy_notional: f64,
+    pub sell_notional: f64,
+    pub n: usize,
+}
+pub fn cvd_summary(trades: &[TradePrint]) -> CvdSummary {
+    let mut s = CvdSummary::default();
+    for t in trades {
+        if t.px <= 0.0 || t.sz <= 0.0 {
+            continue;
+        }
+        let notional = t.px * t.sz;
+        if t.buy {
+            s.buy_notional += notional;
+            s.cum += notional;
+        } else {
+            s.sell_notional += notional;
+            s.cum -= notional;
+        }
+        s.n += 1;
+    }
+    s
+}
+/// Bucketed cumulative-delta line: (bucket start ms,
+/// cum at bucket end), starting from a 0 point at the
+/// first bucket so the line's origin is honest.
+pub fn cvd_series(trades: &[TradePrint], bucket_ms: i64) -> Vec<(i64, f64)> {
+    let mut sorted: Vec<&TradePrint> = trades
+        .iter()
+        .filter(|t| t.px > 0.0 && t.sz > 0.0)
+        .collect();
+    if sorted.is_empty() || bucket_ms <= 0 {
+        return Vec::new();
+    }
+    sorted.sort_by_key(|t| t.ts);
+    let first_bucket = sorted[0].ts.div_euclid(bucket_ms) * bucket_ms;
+    let mut out = vec![(first_bucket, 0.0)];
+    let mut cum = 0.0;
+    let mut cur_bucket = first_bucket;
+    for t in sorted {
+        let b = t.ts.div_euclid(bucket_ms) * bucket_ms;
+        if b != cur_bucket {
+            out.push((cur_bucket, cum));
+            cur_bucket = b;
+        }
+        let notional = t.px * t.sz;
+        cum += if t.buy { notional } else { -notional };
+    }
+    out.push((cur_bucket, cum));
+    out
+}
+
+/// Open-interest notional and session change.
+pub fn oi_notional(open_interest: f64, price: f64) -> f64 {
+    if open_interest > 0.0 && price > 0.0 {
+        open_interest * price
+    } else {
+        0.0
+    }
+}
+pub fn oi_change_pct(first: f64, last: f64) -> Option<f64> {
+    if first > 0.0 && last > 0.0 {
+        Some((last / first - 1.0) * 100.0)
+    } else {
+        None
+    }
+}
+
+/// Funding equivalents from the HL hourly rate:
+/// (1h, 8h equivalent, APR), all as fractions.
+/// Positive funding: longs pay shorts.
+pub fn funding_rates(hourly: f64) -> (f64, f64, f64) {
+    (hourly, hourly * 8.0, hourly * 24.0 * 365.0)
+}
+
+/// Largest prints by notional + the median print and
+/// the big-print threshold (8x median, same rule as
+/// the footprint purple blocks; uncalibrated).
+pub fn big_trades(trades: &[TradePrint], n: usize) -> (Vec<TradePrint>, f64, f64) {
+    let mut notionals: Vec<f64> = trades
+        .iter()
+        .filter(|t| t.px > 0.0 && t.sz > 0.0)
+        .map(|t| t.px * t.sz)
+        .collect();
+    if notionals.is_empty() {
+        return (Vec::new(), 0.0, f64::INFINITY);
+    }
+    notionals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = notionals[notionals.len() / 2];
+    let threshold = if notionals.len() >= 8 && median > 0.0 {
+        median * 8.0
+    } else {
+        f64::INFINITY
+    };
+    let mut top: Vec<TradePrint> = trades
+        .iter()
+        .copied()
+        .filter(|t| t.px > 0.0 && t.sz > 0.0)
+        .collect();
+    top.sort_by(|a, b| {
+        (b.px * b.sz)
+            .partial_cmp(&(a.px * a.sz))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(b.ts.cmp(&a.ts))
+    });
+    top.truncate(n);
+    (top, median, threshold)
+}
+
+/// Screener row: composite anomaly score from
+/// percentile ranks of |24h%| (50%), 24h volume (30%)
+/// and |funding| (20%) across the supplied universe.
+/// Percentiles keep the three unlike units honest;
+/// the weights are a stated, uncalibrated choice.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScreenerRow {
+    pub coin: String,
+    pub chg24_pct: f64,
+    pub day_volume: f64,
+    pub funding: f64,
+    pub score: f64,
+}
+pub fn screener_rank(markets: &[Market], n: usize) -> Vec<ScreenerRow> {
+    let valid: Vec<&Market> = markets
+        .iter()
+        .filter(|m| m.price > 0.0 && m.prev_day_px > 0.0 && m.day_volume > 0.0)
+        .collect();
+    if valid.is_empty() {
+        return Vec::new();
+    }
+    let pct_rank = |vals: &[f64], v: f64| -> f64 {
+        if vals.len() <= 1 {
+            return 1.0;
+        }
+        let below = vals.iter().filter(|x| **x < v).count() as f64;
+        below / (vals.len() - 1) as f64
+    };
+    let chgs: Vec<f64> = valid.iter().map(|m| m.change_24h_pct().abs()).collect();
+    let vols: Vec<f64> = valid.iter().map(|m| m.day_volume.ln()).collect();
+    let funds: Vec<f64> = valid.iter().map(|m| m.funding.abs()).collect();
+    let mut rows: Vec<ScreenerRow> = valid
+        .iter()
+        .map(|m| {
+            let score = 0.5 * pct_rank(&chgs, m.change_24h_pct().abs())
+                + 0.3 * pct_rank(&vols, m.day_volume.ln())
+                + 0.2 * pct_rank(&funds, m.funding.abs());
+            ScreenerRow {
+                coin: m.coin.clone(),
+                chg24_pct: m.change_24h_pct(),
+                day_volume: m.day_volume,
+                funding: m.funding,
+                score,
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(
+                b.day_volume
+                    .partial_cmp(&a.day_volume)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+            .then(a.coin.cmp(&b.coin))
+    });
+    rows.truncate(n);
+    rows
+}
+
+/// Funding extremes across the universe, |funding|
+/// descending (candidates only; HL funding only --
+/// no cross-venue rate is invented).
+pub fn funding_extremes(markets: &[Market], n: usize) -> Vec<(String, f64)> {
+    let mut rows: Vec<(String, f64)> = markets
+        .iter()
+        .filter(|m| m.price > 0.0 && m.funding != 0.0)
+        .map(|m| (m.coin.clone(), m.funding))
+        .collect();
+    rows.sort_by(|a, b| {
+        b.1.abs()
+            .partial_cmp(&a.1.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
+    rows.truncate(n);
+    rows
+}
+
+/// One real liquidation print (Binance forceOrder).
+/// `long_liquidated`: the forced order was a SELL
+/// closing a long; BUY = a short was liquidated.
+/// Ordinary trades are never dressed up as these.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiqPrint {
+    pub ts: i64,
+    pub px: f64,
+    pub sz: f64,
+    pub long_liquidated: bool,
+}
+impl LiqPrint {
+    pub fn notional(&self) -> f64 {
+        self.px * self.sz
+    }
+}
+pub fn bn_force_order_path(coin: &str) -> String {
+    format!("/market/stream?streams={}@forceOrder", bn_symbol(coin))
+}
+/// Parse a Binance forceOrder message (combined-stream
+/// wrapper or bare). Fields: e="forceOrder", o={s,S,
+/// q,p,ap,T,...}; average price `ap` wins over `p`.
+pub fn parse_bn_force_order(text: &str) -> Option<LiqPrint> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let d = v.get("data").unwrap_or(&v);
+    if d.get("e").and_then(|e| e.as_str()) != Some("forceOrder") {
+        return None;
+    }
+    let o = d.get("o")?;
+    let side = o.get("S").and_then(|s| s.as_str())?;
+    let sz = o.get("q").and_then(json_f64)?;
+    let ap = o.get("ap").and_then(json_f64).unwrap_or(0.0);
+    let px = if ap > 0.0 {
+        ap
+    } else {
+        o.get("p").and_then(json_f64)?
+    };
+    if px <= 0.0 || sz <= 0.0 {
+        return None;
+    }
+    let ts = o
+        .get("T")
+        .and_then(json_i64)
+        .or_else(|| d.get("E").and_then(json_i64))
+        .unwrap_or(0);
+    Some(LiqPrint {
+        ts,
+        px,
+        sz,
+        long_liquidated: side.eq_ignore_ascii_case("SELL"),
+    })
+}
+/// (long-liquidated $, short-liquidated $, count)
+/// inside the trailing window.
+pub fn liq_summary(prints: &[LiqPrint], now_ms: i64, window_ms: i64) -> (f64, f64, usize) {
+    let mut long_usd = 0.0;
+    let mut short_usd = 0.0;
+    let mut n = 0usize;
+    for p in prints {
+        if p.ts > 0 && now_ms - p.ts > window_ms {
+            continue;
+        }
+        if p.long_liquidated {
+            long_usd += p.notional();
+        } else {
+            short_usd += p.notional();
+        }
+        n += 1;
+    }
+    (long_usd, short_usd, n)
+}
+
+/// Click intent for Wall cells / List + picker rows
+/// (2.10.31, Yip: single click selects, double click
+/// opens the K-line). Single click applies immediately
+/// (no double-click wait, so selection never feels
+/// laggy); the second click of a double also reports
+/// clicked, and double wins. 0 none, 1 select, 2 open.
+pub fn click_intent(clicked: bool, double_clicked: bool) -> u8 {
+    if double_clicked {
+        2
+    } else if clicked {
+        1
+    } else {
+        0
+    }
+}
+
+/// Wall corner badges (2.10.33, Yip: "wall 24h 排名變動
+/// 右上角 小圓角顯示 1m 異動 90m次數 累計 小圓角顯示";
+/// display narrowed in 2.10.34, Yip: "懸浮 選定 才出現
+/// 0 不出現 排名 不轉動 -- 表示"; restyled 2.10.35, Yip:
+/// "泡泡懸浮在框線右上角 1m 異動跟隨出現 懸浮出現
+/// 🔥x2 排行 懸浮出現 右上角排序 左到右 排名
+/// 🔼xx 🔽xx 圖標做好 跟風格"). Two floating bubbles
+/// in ONE row straddling the cell's top frame at the
+/// top-right corner -- rank bubble left, flame bubble
+/// right -- shown
+/// ONLY while that cell is hovered or selected (keyboard
+/// cursor / single-click focus, while its selection frame
+/// is still visible -- see wall_badge_selected); every
+/// other cell stays clean and reclaims the header space.
+///   A. 24h-volume rank move vs ~1m ago (the existing
+///      ticker signal, zero extra fetch): drawn triangle
+///      + n (theme::draw_rank_triangle, never an emoji or
+///      font glyph), "--"
+///      when the rank did not move (delta 0), "—" when
+///      there is no ~1m baseline yet (unknown is never
+///      dressed up as no-move); green/red emphasis only
+///      at |delta| >= 3, muted below that (noise filter,
+///      same threshold the ticker tape has used since
+///      2.10.12).
+///   B. Drawn flame (theme::draw_flame) + count of 1m
+///      price anomalies (|move| >= 0.30%,
+///      the existing threshold) in the trailing 90
+///      minutes: at most one count per minute bucket no
+///      matter how often meta refreshes, events older
+///      than 90m expire, persisted in the settings kv so
+///      a restart keeps the in-window count. A true zero
+///      hides the whole bubble (no "×0"); counts above zero
+///      show, carrying a "*" while the observed history
+///      is shorter than 90m (still accumulating -- never
+///      pretend a full 90m history exists). No detection
+///      coverage yet shows "—", distinct from the hidden
+///      true zero.
+pub const ANOMALY_MOVE_PCT: f32 = 0.30;
+pub const ANOMALY_WINDOW_MS: i64 = 90 * 60_000;
+
+/// Colour grade for a corner badge value; the wall maps
+/// these onto palette colours (up/down semantic, accent
+/// signal, plain text, muted).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PillTier {
+    Up,
+    Down,
+    Accent,
+    Text,
+    Muted,
+}
+
+/// Badge visibility (2.10.34 hover/selected gate, widened
+/// 2.10.35, Yip: "排名泡泡 變動時持續顯示15分鐘+懸浮
+/// 顯示 異動出現跟隨一齊出現 或 懸浮出現"): the bubble
+/// row appears while the cell is hovered, selected, OR
+/// inside its 15-minute rank-change trigger window. The
+/// flame bubble has no trigger of its own -- it follows
+/// the row (rank trigger or hover/selected) and still
+/// hides at a true zero count. Hover is the
+/// pointer resting on the cell itself (like the hover
+/// surface lift and crosshair pill, it lasts as long as
+/// the pointer stays); selection is gated separately by
+/// wall_badge_selected so a faded selection frame never
+/// leaves a lone badged cell on a clean Wall.
+pub fn wall_badge_visible(hovered: bool, selected: bool, triggered: bool) -> bool {
+    hovered || selected || triggered
+}
+
+/// Rank-change trigger window (2.10.35): from the moment
+/// a coin's 24h-volume rank position changes, its bubble
+/// row stays up for 15 minutes without hover; another
+/// change inside the window restarts the 15 minutes; with
+/// no new change it folds away and only hover/selected
+/// brings it back. Persisted in the settings kv
+/// ("wall_rank_trigger_15m") so an unexpired trigger
+/// survives a restart and an expired one does not.
+pub const RANK_TRIGGER_MS: i64 = 15 * 60_000;
+
+/// Record one rank observation: a position change against
+/// the previous snapshot (re)starts the trigger at
+/// `now_ms` and returns true. No previous snapshot (first
+/// sighting / no baseline, the "—" state) never triggers,
+/// and an unchanged rank (the "--" state) never triggers
+/// or extends an existing window.
+pub fn rank_trigger_record(
+    map: &mut std::collections::HashMap<String, i64>,
+    coin: &str,
+    prev_rank: Option<usize>,
+    rank: usize,
+    now_ms: i64,
+) -> bool {
+    match prev_rank {
+        Some(prev) if prev != rank => {
+            map.insert(coin.to_string(), now_ms);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// True while `triggered_at` is inside the 15-minute
+/// window. Future stamps (clock skew beyond a small
+/// allowance handled at parse) do not count as active.
+pub fn rank_trigger_active(triggered_at: Option<i64>, now_ms: i64) -> bool {
+    match triggered_at {
+        Some(at) => now_ms >= at && now_ms - at < RANK_TRIGGER_MS,
+        None => false,
+    }
+}
+
+/// Serialise rank triggers for the settings kv: a "v1"
+/// header, then "coin<TAB>triggered_ms" per coin, expired
+/// entries omitted, coins sorted for stable output.
+pub fn rank_trigger_serialize(
+    map: &std::collections::HashMap<String, i64>,
+    now_ms: i64,
+) -> String {
+    let mut out = String::from("v1\n");
+    let mut coins: Vec<&String> = map.keys().collect();
+    coins.sort();
+    for coin in coins {
+        if rank_trigger_active(Some(map[coin]), now_ms) {
+            out.push_str(&format!("{coin}\t{}\n", map[coin]));
+        }
+    }
+    out
+}
+
+/// Parse the settings-kv rank triggers, tolerating any
+/// corruption: bad lines/numbers skipped, expired and
+/// far-future stamps dropped (2m clock-skew allowance,
+/// clamped to now so the window never runs long).
+pub fn rank_trigger_parse(
+    text: &str,
+    now_ms: i64,
+) -> std::collections::HashMap<String, i64> {
+    let mut map = std::collections::HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line == "v1" {
+            continue;
+        }
+        let Some((coin, stamp)) = line.split_once('\t') else {
+            continue;
+        };
+        let coin = coin.trim();
+        if coin.is_empty() {
+            continue;
+        }
+        if let Ok(ts) = stamp.trim().parse::<i64>() {
+            let ts = ts.min(now_ms);
+            if rank_trigger_active(Some(ts), now_ms)
+                && stamp.trim().parse::<i64>().map(|raw| raw - now_ms <= 120_000).unwrap_or(false)
+            {
+                map.insert(coin.to_string(), ts);
+            }
+        }
+    }
+    map
+}
+
+/// Whether the keyboard-cursor / single-click-selected
+/// cell counts as "selected" for badge display: only
+/// while its selection frame is visible (2.10.24 input
+/// recency: hold, then 0.3s fade, then gone). Once the
+/// frame has faded the badges go with it -- the Wall
+/// returns to clean, exactly as the frame does.
+pub fn wall_badge_selected(is_cursor: bool, selection_alpha: f32) -> bool {
+    is_cursor && selection_alpha > 0.01
+}
+
+/// Rank bubble content (2.10.35): (triangle direction --
+/// Some(true) up / Some(false) down / None for flat or
+/// unknown, which draw no triangle --, number text, tier).
+/// No move (delta 0) reads "--" (2.10.34); no baseline yet
+/// (None) reads "—" so unknown never poses as no-move.
+/// The triangle is drawn vector (theme::draw_rank_triangle),
+/// never the ▲/▼ glyph or an emoji.
+pub fn rank_bubble(delta: Option<i32>) -> (Option<bool>, String, PillTier) {
+    match delta {
+        Some(d) if d > 0 => (
+            Some(true),
+            format!("{d}"),
+            if d >= 3 { PillTier::Up } else { PillTier::Muted },
+        ),
+        Some(d) if d < 0 => (
+            Some(false),
+            format!("{}", -d),
+            if d <= -3 { PillTier::Down } else { PillTier::Muted },
+        ),
+        Some(_) => (None, "--".to_string(), PillTier::Muted),
+        None => (None, "\u{2014}".to_string(), PillTier::Muted),
+    }
+}
+
+/// Flame bubble content (2.10.35): (count text, tier), or
+/// None when the bubble must not be drawn at all. A true
+/// zero count hides the whole bubble (2.10.34: no "×0",
+/// warming or not) and the rank bubble then sits alone,
+/// right-aligned with no reserved gap. No detection
+/// coverage yet (count None) shows "—" beside the flame,
+/// distinct from the hidden true zero; warming appends
+/// "*" while observed history is under 90 minutes. The
+/// flame is drawn vector (theme::draw_flame), never the
+/// fire emoji.
+pub fn flame_bubble(
+    count: Option<usize>,
+    warming: bool,
+) -> Option<(String, PillTier)> {
+    let (value, tier) = match count {
+        Some(0) => return None,
+        None => ("\u{2014}".to_string(), PillTier::Muted),
+        Some(n) => (
+            format!("\u{00d7}{n}{}", if warming { "*" } else { "" }),
+            match n {
+                1..=4 => PillTier::Text,
+                _ => PillTier::Accent,
+            },
+        ),
+    };
+    Some((value, tier))
+}
+
+/// Corner-bubble geometry (2.10.35): one row straddling
+/// the cell's top frame at the top-right corner, rank
+/// bubble left of the flame bubble. Height 16 with the
+/// centre ON the top border line, so exactly half (8)
+/// floats above the cell -- the Wall grid gap is 8, so
+/// the bubble fills the gap and touches but never covers
+/// the cell above or its data; radius 8 is both the app
+/// frame radius and half the bubble height (full pill).
+/// The group's right edge overhangs the cell's right
+/// frame by 4 (half the 8 gap), so it never reaches the
+/// neighbouring cell; the bottom half ends 8 below the
+/// top frame, clear of the header-row glyphs (~11 down).
+/// `widths` are the measured bubble widths left-to-right;
+/// returns (x, y, w, h) per bubble in the same order. A
+/// single width (flame hidden at zero count) right-aligns
+/// alone -- no empty slot is reserved for the flame.
+pub const CORNER_BUBBLE_H: f32 = 16.0;
+pub const CORNER_BUBBLE_GAP: f32 = 6.0;
+pub const CORNER_BUBBLE_RIGHT_OVERHANG: f32 = 4.0;
+pub fn corner_bubble_rects(
+    cell_x: f32,
+    cell_y: f32,
+    cell_w: f32,
+    widths: &[f32],
+) -> Vec<(f32, f32, f32, f32)> {
+    let total: f32 = widths.iter().sum::<f32>()
+        + CORNER_BUBBLE_GAP * widths.len().saturating_sub(1) as f32;
+    let mut x = cell_x + cell_w + CORNER_BUBBLE_RIGHT_OVERHANG - total;
+    widths
+        .iter()
+        .map(|&w| {
+            let r = (x, cell_y - CORNER_BUBBLE_H / 2.0, w, CORNER_BUBBLE_H);
+            x += w + CORNER_BUBBLE_GAP;
+            r
+        })
+        .collect()
+}
+
+/// Drop events at or beyond the 90m horizon. Returns
+/// true when anything was removed.
+pub fn anomaly_prune(events: &mut std::collections::VecDeque<i64>, now_ms: i64) -> bool {
+    let before = events.len();
+    events.retain(|ts| now_ms - ts < ANOMALY_WINDOW_MS);
+    events.len() != before
+}
+
+/// Record one anomaly observation at `now_ms`: prunes
+/// expired events, then counts at most once per minute
+/// bucket (meta may refresh several times inside one
+/// minute; the same minute never double-counts).
+/// Returns true when a new event was added.
+pub fn anomaly_record(events: &mut std::collections::VecDeque<i64>, now_ms: i64) -> bool {
+    anomaly_prune(events, now_ms);
+    let bucket = now_ms.div_euclid(60_000);
+    if events.iter().any(|ts| ts.div_euclid(60_000) == bucket) {
+        return false;
+    }
+    events.push_back(now_ms);
+    true
+}
+
+/// Events inside the trailing 90m window (non-mutating).
+pub fn anomaly_count(events: &std::collections::VecDeque<i64>, now_ms: i64) -> usize {
+    events
+        .iter()
+        .filter(|ts| now_ms - **ts < ANOMALY_WINDOW_MS)
+        .count()
+}
+
+/// True while observed coverage is shorter than the
+/// 90m window (fresh start, or a restart after a gap):
+/// the count is still accumulating and wears "*".
+pub fn anomaly_warming(since_ms: Option<i64>, now_ms: i64) -> bool {
+    match since_ms {
+        Some(s) => now_ms - s < ANOMALY_WINDOW_MS,
+        None => true,
+    }
+}
+
+/// Coverage start after a restart: a quick restart
+/// (last heartbeat within 2 minutes) keeps the original
+/// coverage start; a longer gap means detection was off
+/// while closed, so coverage restarts now (events in
+/// the window are still kept and counted, but the "*"
+/// warming mark returns until 90m is observed again).
+pub fn anomaly_restore_coverage(
+    since_ms: Option<i64>,
+    last_seen_ms: Option<i64>,
+    now_ms: i64,
+) -> Option<i64> {
+    let since = since_ms?;
+    match last_seen_ms {
+        Some(last) if now_ms - last <= 120_000 => Some(since),
+        _ => Some(now_ms),
+    }
+}
+
+/// Serialise the anomaly log for the settings kv:
+/// a "v1 since=<ms> last=<ms>" header line, then one
+/// "coin<TAB>ts,ts,..." line per coin (coin names may
+/// contain ':' but never tab/comma). Expired events and
+/// empty coins are omitted; coins sorted for stable
+/// output.
+pub fn anomaly_serialize(
+    map: &std::collections::HashMap<String, std::collections::VecDeque<i64>>,
+    since_ms: Option<i64>,
+    last_seen_ms: i64,
+    now_ms: i64,
+) -> String {
+    let mut out = format!(
+        "v1 since={} last={}\n",
+        since_ms.unwrap_or(0),
+        last_seen_ms
+    );
+    let mut coins: Vec<&String> = map.keys().collect();
+    coins.sort();
+    for coin in coins {
+        let live: Vec<String> = map[coin]
+            .iter()
+            .filter(|ts| now_ms - **ts < ANOMALY_WINDOW_MS)
+            .map(|ts| ts.to_string())
+            .collect();
+        if !live.is_empty() {
+            out.push_str(&format!("{coin}\t{}\n", live.join(",")));
+        }
+    }
+    out
+}
+
+/// Parse the settings-kv anomaly log, tolerating any
+/// corruption: bad lines/numbers are skipped, duplicate
+/// minute buckets collapse, expired and far-future
+/// events drop, events sort ascending. Returns
+/// (events by coin, coverage since, last heartbeat).
+pub fn anomaly_parse(
+    text: &str,
+    now_ms: i64,
+) -> (
+    std::collections::HashMap<String, std::collections::VecDeque<i64>>,
+    Option<i64>,
+    Option<i64>,
+) {
+    let mut map: std::collections::HashMap<String, std::collections::VecDeque<i64>> =
+        std::collections::HashMap::new();
+    let mut since = None;
+    let mut last = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("v1 ") {
+            for part in rest.split_whitespace() {
+                if let Some(v) = part.strip_prefix("since=") {
+                    since = v.parse::<i64>().ok().filter(|s| *s > 0);
+                } else if let Some(v) = part.strip_prefix("last=") {
+                    last = v.parse::<i64>().ok().filter(|s| *s > 0);
+                }
+            }
+            continue;
+        }
+        let Some((coin, stamps)) = line.split_once('\t') else {
+            continue;
+        };
+        let coin = coin.trim();
+        if coin.is_empty() {
+            continue;
+        }
+        let mut buckets: Vec<i64> = Vec::new();
+        for part in stamps.split(',') {
+            if let Ok(ts) = part.trim().parse::<i64>() {
+                // In-window only; allow 2m of clock skew.
+                if now_ms - ts < ANOMALY_WINDOW_MS && ts - now_ms <= 120_000 {
+                    let bucket = ts.div_euclid(60_000);
+                    if !buckets.iter().any(|b| b.div_euclid(60_000) == bucket) {
+                        buckets.push(ts);
+                    }
+                }
+            }
+        }
+        if !buckets.is_empty() {
+            buckets.sort_unstable();
+            map.insert(coin.to_string(), buckets.into());
+        }
+    }
+    (map, since, last)
+}
+
+/// WS trunk ticks (2.10.35, Yip: "web socket 即時更新
+/// 渲染面數據 後續存db"): ONE Hyperliquid connection
+/// feeds every render surface -- allMids (mid price for
+/// every coin, ~5s) plus activeAssetCtx for the Wall
+/// Top-24 coins (~1s each: mark, prev-day, 24h volume,
+/// funding, OI). Ticks are coalesced in the WS thread
+/// (latest per coin, flushed at most every 100ms) so the
+/// render thread applies at most 10 batches/s however
+/// fast the exchange pushes; DB writes follow behind
+/// (batched, off the render path). REST meta (default
+/// 20s) still owns the full ranking universe, ticker
+/// Top-48 lists and candle history -- HL has no single
+/// WS channel carrying day volume for every coin, and
+/// allMids is price-only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CtxTick {
+    pub coin: String,
+    pub mark: f64,
+    pub prev_day: f64,
+    pub day_vol: f64,
+    pub funding: f64,
+    pub open_interest: f64,
+}
+
+/// Parse an allMids frame: {"channel":"allMids","data":
+/// {"mids":{"BTC":"123.4",...}}}. Spot "@index" keys and
+/// non-positive prices are dropped.
+pub fn parse_all_mids(text: &str) -> Option<Vec<(String, f64)>> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    if v.get("channel")?.as_str()? != "allMids" {
+        return None;
+    }
+    let mids = v.get("data")?.get("mids")?.as_object()?;
+    let mut out: Vec<(String, f64)> = mids
+        .iter()
+        .filter(|(coin, _)| !coin.starts_with('@'))
+        .filter_map(|(coin, px)| {
+            let px = px.as_str()?.parse::<f64>().ok()?;
+            (px > 0.0).then(|| (coin.clone(), px))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(out)
+}
+
+/// Parse an activeAssetCtx frame: {"channel":
+/// "activeAssetCtx","data":{"coin":"BTC","ctx":
+/// {"markPx":..,"prevDayPx":..,"dayNtlVlm":..,
+/// "funding":..,"openInterest":..}}}.
+pub fn parse_active_ctx(text: &str) -> Option<CtxTick> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    if v.get("channel")?.as_str()? != "activeAssetCtx" {
+        return None;
+    }
+    let d = v.get("data")?;
+    let coin = d.get("coin")?.as_str()?.to_string();
+    let ctx = d.get("ctx")?;
+    let f = |k: &str| {
+        ctx.get(k)
+            .and_then(|x| x.as_str())
+            .and_then(|x| x.parse::<f64>().ok())
+            .unwrap_or(0.0)
+    };
+    let mark = f("markPx");
+    if mark <= 0.0 {
+        return None;
+    }
+    Some(CtxTick {
+        coin,
+        mark,
+        prev_day: f("prevDayPx"),
+        day_vol: f("dayNtlVlm"),
+        funding: f("funding"),
+        open_interest: f("openInterest"),
+    })
+}
+
+/// Coalesce a burst of ctx ticks to the latest per coin
+/// (render only ever needs the newest value), sorted by
+/// coin for stable application order.
+pub fn coalesce_ctx(ticks: Vec<CtxTick>) -> Vec<CtxTick> {
+    let mut map: std::collections::HashMap<String, CtxTick> =
+        std::collections::HashMap::new();
+    for t in ticks {
+        map.insert(t.coin.clone(), t);
+    }
+    let mut out: Vec<CtxTick> = map.into_values().collect();
+    out.sort_by(|a, b| a.coin.cmp(&b.coin));
+    out
+}
+
+/// Apply one ctx tick onto a market row in place.
+/// Zero/absent fields never overwrite known values.
+pub fn apply_ctx_tick(m: &mut Market, t: &CtxTick) {
+    if t.mark > 0.0 {
+        m.price = t.mark;
+    }
+    if t.prev_day > 0.0 {
+        m.prev_day_px = t.prev_day;
+    }
+    if t.day_vol > 0.0 {
+        m.day_volume = t.day_vol;
+    }
+    m.funding = t.funding;
+    if t.open_interest > 0.0 {
+        m.open_interest = t.open_interest;
+    }
+}
+
+/// Live rank order (indices into `markets`) by 24h
+/// volume, descending; ties keep the current order.
+pub fn live_rank_order(markets: &[Market]) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..markets.len()).collect();
+    idx.sort_by(|&a, &b| {
+        markets[b]
+            .day_volume
+            .partial_cmp(&markets[a].day_volume)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    idx
+}
+
+/// 1m price move % from a (ts_ms, price) ring: the
+/// oldest sample at or before 55s ago vs `price`.
+/// None until the ring covers ~1m (no fake signal).
+pub fn move_1m_pct(
+    hist: &std::collections::VecDeque<(i64, f64)>,
+    now_ms: i64,
+    price: f64,
+) -> Option<f32> {
+    let (_, old) = hist.iter().find(|(ts, _)| now_ms - ts >= 55_000)?;
+    if *old <= 0.0 || price <= 0.0 {
+        return None;
+    }
+    Some(((price / old - 1.0) * 100.0) as f32)
+}
+
+/// WS reconnect backoff: 1,2,4,8,16,30,30... seconds.
+pub fn ws_backoff_secs(attempt: u32) -> u64 {
+    (1u64 << attempt.min(5)).min(30)
+}
+
+/// Trunk data is stale when nothing arrived for 15s
+/// (allMids pushes ~5s, ctx ~1s, so 15s of silence is a
+/// dead feed, never dressed up as live).
+pub fn ws_data_stale(last_ms: Option<i64>, now_ms: i64) -> bool {
+    match last_ms {
+        Some(t) => now_ms - t > 15_000,
+        None => true,
+    }
+}
+
+/// DB batch gate (render-first): flush accumulated WS
+/// candle updates to the DB writer at most every
+/// `interval_ms`, and only when something is dirty.
+pub fn ws_db_flush_due(last_flush_ms: i64, now_ms: i64, dirty: bool, interval_ms: i64) -> bool {
+    dirty && now_ms - last_flush_ms >= interval_ms
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wall_badges_rank_bubble() {
+        // 2.10.35: drawn triangle direction + bare number,
+        // green/red emphasis at |d| >= 3, small moves muted.
+        assert_eq!(rank_bubble(Some(3)), (Some(true), "3".into(), PillTier::Up));
+        assert_eq!(rank_bubble(Some(-5)), (Some(false), "5".into(), PillTier::Down));
+        assert_eq!(rank_bubble(Some(2)).2, PillTier::Muted);
+        assert_eq!(rank_bubble(Some(-1)), (Some(false), "1".into(), PillTier::Muted));
+        // No move reads -- with NO triangle (2.10.34, two
+        // hyphens, never a 0 with an arrow); no baseline
+        // yet still reads \u{2014} so unknown never poses
+        // as no-move.
+        assert_eq!(rank_bubble(Some(0)), (None, "--".into(), PillTier::Muted));
+        assert_eq!(rank_bubble(None), (None, "\u{2014}".into(), PillTier::Muted));
+    }
+
+    #[test]
+    fn wall_badges_flame_bubble() {
+        // No coverage yet is \u{2014} beside the flame,
+        // distinct from a true zero.
+        assert_eq!(flame_bubble(None, true).unwrap().0, "\u{2014}");
+        // A true zero hides the whole bubble (2.10.34: no
+        // \u{00d7}0), warming or not.
+        assert_eq!(flame_bubble(Some(0), false), None);
+        assert_eq!(flame_bubble(Some(0), true), None);
+        // Warming history wears *; tiers rise with count.
+        assert_eq!(flame_bubble(Some(2), true).unwrap().0, "\u{00d7}2*");
+        assert_eq!(flame_bubble(Some(2), false).unwrap().0, "\u{00d7}2");
+        assert_eq!(flame_bubble(Some(1), false).unwrap().1, PillTier::Text);
+        assert_eq!(flame_bubble(Some(9), false).unwrap().1, PillTier::Accent);
+    }
+
+    #[test]
+    fn wall_badges_bubble_row_geometry() {
+        // 2.10.35: one row straddling the top frame at the
+        // top-right corner, rank left of flame. Cell at
+        // (100, 200) w=215 (wide) and w=185 (narrow 980px
+        // window, 4 cols); measured bubble widths ~34/38.
+        for cell_w in [215.0f32, 185.0] {
+            let rects = corner_bubble_rects(100.0, 200.0, cell_w, &[34.0, 38.0]);
+            assert_eq!(rects.len(), 2);
+            let (rank, flame) = (rects[0], rects[1]);
+            // Left-to-right order: rank first, flame second,
+            // fixed gap between, no overlap.
+            assert!(rank.0 + rank.2 < flame.0);
+            assert_eq!(flame.0 - (rank.0 + rank.2), CORNER_BUBBLE_GAP);
+            // Group right edge overhangs the right frame by
+            // 4 -- inside the 8px grid gap, never reaching
+            // the neighbouring cell (which starts 8 right).
+            assert_eq!(flame.0 + flame.2, 100.0 + cell_w + 4.0);
+            assert!(flame.0 + flame.2 < 100.0 + cell_w + 8.0);
+            // Centre ON the top frame: half above (8 = the
+            // grid gap, touching but never covering the cell
+            // above), half below (ends 8 under the frame,
+            // clear of header glyphs ~11 down).
+            for r in rects {
+                assert_eq!(r.1, 200.0 - CORNER_BUBBLE_H / 2.0);
+                assert_eq!(r.3, CORNER_BUBBLE_H);
+                assert_eq!(200.0 - r.1, 8.0);
+                assert_eq!(r.1 + r.3 - 200.0, 8.0);
+                // Fully inside the cell horizontally apart
+                // from the 4px right overhang.
+                assert!(r.0 >= 100.0);
+            }
+        }
+        // Zero count: flame hidden, rank bubble alone
+        // right-aligns at the same corner -- no empty slot.
+        let solo = corner_bubble_rects(100.0, 200.0, 215.0, &[34.0]);
+        assert_eq!(solo.len(), 1);
+        assert_eq!(solo[0].0 + solo[0].2, 100.0 + 215.0 + 4.0);
+        // No bubbles at all is an empty row, not a panic.
+        assert!(corner_bubble_rects(0.0, 0.0, 100.0, &[]).is_empty());
+    }
+
+    #[test]
+    fn wall_badges_hover_selected_or_triggered() {
+        // 2.10.35 gate: hovered OR selected OR inside the
+        // 15-minute rank-change trigger; none -> clean Wall.
+        assert!(wall_badge_visible(true, false, false));
+        assert!(wall_badge_visible(false, true, false));
+        assert!(wall_badge_visible(false, false, true));
+        assert!(!wall_badge_visible(false, false, false));
+        // Selected counts only while the selection frame
+        // is visible (2.10.24 fade): cursor cell with a
+        // faded frame shows no bubbles unless hovered or
+        // triggered; a non-cursor cell never counts.
+        assert!(wall_badge_selected(true, 1.0));
+        assert!(wall_badge_selected(true, 0.5));
+        assert!(!wall_badge_selected(true, 0.0));
+        assert!(!wall_badge_selected(true, 0.01));
+        assert!(!wall_badge_selected(false, 1.0));
+        assert!(!wall_badge_visible(false, wall_badge_selected(true, 0.0), false));
+        // Hover still shows after trigger expiry; trigger
+        // still shows after the selection frame fades.
+        assert!(wall_badge_visible(true, wall_badge_selected(true, 0.0), false));
+        assert!(wall_badge_visible(false, wall_badge_selected(true, 0.0), true));
+    }
+
+    #[test]
+    fn wall_badges_rank_trigger_15m() {
+        let t0 = 1_700_000_000_000i64;
+        let mut map = std::collections::HashMap::new();
+        // No baseline (first sighting, the \u{2014} state)
+        // never triggers; unchanged rank (the -- state)
+        // never triggers.
+        assert!(!rank_trigger_record(&mut map, "BTC", None, 1, t0));
+        assert!(!rank_trigger_record(&mut map, "BTC", Some(1), 1, t0));
+        assert!(map.is_empty());
+        // A rank change triggers: active for 15 minutes
+        // without hover, folds at exactly 15:00.
+        assert!(rank_trigger_record(&mut map, "ETH", Some(3), 2, t0));
+        assert!(rank_trigger_active(map.get("ETH").copied(), t0));
+        assert!(rank_trigger_active(
+            map.get("ETH").copied(), t0 + RANK_TRIGGER_MS - 1));
+        assert!(!rank_trigger_active(
+            map.get("ETH").copied(), t0 + RANK_TRIGGER_MS));
+        // Unchanged rank inside the window does NOT extend
+        // it; a fresh change restarts the 15 minutes.
+        assert!(!rank_trigger_record(
+            &mut map, "ETH", Some(2), 2, t0 + 10 * 60_000));
+        assert_eq!(map["ETH"], t0);
+        assert!(rank_trigger_record(
+            &mut map, "ETH", Some(2), 4, t0 + 10 * 60_000));
+        assert!(rank_trigger_active(
+            map.get("ETH").copied(), t0 + 10 * 60_000 + RANK_TRIGGER_MS - 1));
+        assert!(!rank_trigger_active(
+            map.get("ETH").copied(), t0 + 10 * 60_000 + RANK_TRIGGER_MS));
+        // Flame follows the row but a true zero still
+        // hides it; >0 shows beside the rank bubble.
+        assert_eq!(flame_bubble(Some(0), false), None);
+        assert!(flame_bubble(Some(2), false).is_some());
+        // Persistence: unexpired trigger survives a restart
+        // roundtrip, expired and garbage do not.
+        let text = rank_trigger_serialize(&map, t0 + 11 * 60_000);
+        let back = rank_trigger_parse(&text, t0 + 11 * 60_000);
+        assert_eq!(back["ETH"], t0 + 10 * 60_000);
+        let expired = rank_trigger_parse(&text, t0 + 26 * 60_000);
+        assert!(expired.is_empty());
+        let junk = format!(
+            "v1\nETH\t{}\nSOL\toops\n\t123\nDOGE no-tab\nXRP\t{}\n",
+            t0,
+            t0 + 3_600_000,
+        );
+        let back = rank_trigger_parse(&junk, t0 + 60_000);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back["ETH"], t0);
+        assert!(rank_trigger_parse("", t0).is_empty());
+    }
+
+    #[test]
+    fn ws_trunk_parse_coalesce_and_apply() {
+        // allMids: spot @keys and bad prices dropped.
+        let mids = parse_all_mids(
+            r#"{"channel":"allMids","data":{"mids":{"BTC":"100.5","ETH":"10","@107":"1","SOL":"0"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(mids, vec![("BTC".to_string(), 100.5), ("ETH".to_string(), 10.0)]);
+        assert_eq!(parse_all_mids(r#"{"channel":"candle","data":{}}"#), None);
+        // activeAssetCtx: full ctx fields.
+        let tick = parse_active_ctx(
+            r#"{"channel":"activeAssetCtx","data":{"coin":"xyz:TSLA","ctx":{"markPx":"250.5","prevDayPx":"240","dayNtlVlm":"1234567","funding":"0.0001","openInterest":"999"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(tick.coin, "xyz:TSLA");
+        assert_eq!(tick.mark, 250.5);
+        assert_eq!(tick.day_vol, 1234567.0);
+        assert_eq!(parse_active_ctx(r#"{"channel":"allMids","data":{}}"#), None);
+        // Coalesce: latest per coin wins, sorted.
+        let mk = |coin: &str, mark: f64| CtxTick {
+            coin: coin.into(), mark, prev_day: 0.0, day_vol: 0.0,
+            funding: 0.0, open_interest: 0.0,
+        };
+        let out = coalesce_ctx(vec![mk("ETH", 1.0), mk("BTC", 2.0), mk("ETH", 3.0)]);
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].coin.as_str(), out[0].mark), ("BTC", 2.0));
+        assert_eq!((out[1].coin.as_str(), out[1].mark), ("ETH", 3.0));
+        // Apply: zero fields never overwrite known values.
+        let mut m = Market {
+            coin: "BTC".into(), price: 100.0, prev_day_px: 90.0,
+            day_volume: 5.0, funding: 0.0, open_interest: 7.0,
+            day_high: 0.0, day_low: 0.0,
+        };
+        apply_ctx_tick(&mut m, &mk("BTC", 101.0));
+        assert_eq!(m.price, 101.0);
+        assert_eq!(m.prev_day_px, 90.0);
+        assert_eq!(m.day_volume, 5.0);
+        assert_eq!(m.open_interest, 7.0);
+        // Live rank order by volume, ties stable.
+        let mk_m = |coin: &str, vol: f64| Market {
+            coin: coin.into(), price: 1.0, prev_day_px: 1.0,
+            day_volume: vol, funding: 0.0, open_interest: 0.0,
+            day_high: 0.0, day_low: 0.0,
+        };
+        let markets = vec![mk_m("A", 10.0), mk_m("B", 30.0), mk_m("C", 30.0)];
+        assert_eq!(live_rank_order(&markets), vec![1, 2, 0]);
+    }
+
+    #[test]
+    fn ws_trunk_move_backoff_stale_and_db_batch() {
+        // 1m move needs ~55s of ring coverage.
+        let mut hist = std::collections::VecDeque::new();
+        hist.push_back((0i64, 100.0f64));
+        assert_eq!(move_1m_pct(&hist, 30_000, 101.0), None);
+        let mv = move_1m_pct(&hist, 60_000, 100.42).unwrap();
+        assert!((mv - 0.42).abs() < 0.001);
+        // Backoff doubles to the 30s cap.
+        assert_eq!(
+            (0..8).map(ws_backoff_secs).collect::<Vec<_>>(),
+            vec![1, 2, 4, 8, 16, 30, 30, 30]
+        );
+        // Stale after 15s of silence; never-live is stale.
+        assert!(ws_data_stale(None, 100_000));
+        assert!(!ws_data_stale(Some(90_000), 100_000));
+        assert!(ws_data_stale(Some(80_000), 100_000));
+        // DB batch: dirty + interval elapsed, render first.
+        assert!(!ws_db_flush_due(0, 4_999, true, 5_000));
+        assert!(ws_db_flush_due(0, 5_000, true, 5_000));
+        assert!(!ws_db_flush_due(0, 60_000, false, 5_000));
+    }
+
+    #[test]
+    fn wall_badges_minute_bucket_dedup_and_expiry() {
+        use std::collections::VecDeque;
+        let t0 = 1_700_000_040_000i64; // on a minute boundary
+        let mut ev: VecDeque<i64> = VecDeque::new();
+        assert!(anomaly_record(&mut ev, t0 + 5_000));
+        // Same minute, later refresh: never double-counts.
+        assert!(!anomaly_record(&mut ev, t0 + 45_000));
+        assert_eq!(anomaly_count(&ev, t0 + 45_000), 1);
+        // Next minute counts again.
+        assert!(anomaly_record(&mut ev, t0 + 65_000));
+        assert_eq!(anomaly_count(&ev, t0 + 65_000), 2);
+        // Exactly 90m after the first event it has expired.
+        let t1 = t0 + 5_000 + ANOMALY_WINDOW_MS;
+        assert_eq!(anomaly_count(&ev, t1), 1);
+        assert!(anomaly_prune(&mut ev, t1));
+        assert_eq!(ev.len(), 1);
+        // Recording after expiry prunes as it goes.
+        assert!(anomaly_record(&mut ev, t1 + 120_000));
+        assert_eq!(anomaly_count(&ev, t1 + 120_000), 1);
+    }
+
+    #[test]
+    fn wall_badges_warming_and_restore_coverage() {
+        let now = 1_700_000_000_000i64;
+        assert!(anomaly_warming(None, now));
+        assert!(anomaly_warming(Some(now - 10 * 60_000), now));
+        assert!(!anomaly_warming(Some(now - ANOMALY_WINDOW_MS), now));
+        // Quick restart keeps coverage; a gap restarts it.
+        let since = Some(now - 3_600_000);
+        assert_eq!(
+            anomaly_restore_coverage(since, Some(now - 30_000), now),
+            since
+        );
+        assert_eq!(
+            anomaly_restore_coverage(since, Some(now - 1_800_000), now),
+            Some(now)
+        );
+        assert_eq!(anomaly_restore_coverage(None, Some(now), now), None);
+        assert_eq!(anomaly_restore_coverage(since, None, now), Some(now));
+    }
+
+    #[test]
+    fn wall_badges_serialize_parse_roundtrip_and_garbage() {
+        use std::collections::{HashMap, VecDeque};
+        let now = 1_700_000_040_000i64;
+        let mut map: HashMap<String, VecDeque<i64>> = HashMap::new();
+        map.insert("BTC".into(), VecDeque::from([now - 120_000, now - 60_000]));
+        map.insert("xyz:TSLA".into(), VecDeque::from([now - 180_000]));
+        // Expired-only coin is omitted from the stored form.
+        map.insert("OLD".into(), VecDeque::from([now - ANOMALY_WINDOW_MS - 1]));
+        let text = anomaly_serialize(&map, Some(now - 3_600_000), now, now);
+        let (back, since, last) = anomaly_parse(&text, now);
+        assert_eq!(since, Some(now - 3_600_000));
+        assert_eq!(last, Some(now));
+        assert_eq!(back["BTC"].len(), 2);
+        assert_eq!(back["xyz:TSLA"].len(), 1);
+        assert!(!back.contains_key("OLD"));
+        // Garbage tolerance: bad lines, bad numbers, duplicate
+        // minute buckets, expired and far-future stamps.
+        let junk = format!(
+            "nonsense\nv1 since=abc last={now}\nETH\t{},{},oops,{},{}\n\t123\nSOL no-tab\n",
+            now - 30_000,
+            now - 10_000, // same minute bucket as previous
+            now - ANOMALY_WINDOW_MS - 60_000,
+            now + 3_600_000,
+        );
+        let (back, since, last) = anomaly_parse(&junk, now);
+        assert_eq!(since, None);
+        assert_eq!(last, Some(now));
+        assert_eq!(back["ETH"].len(), 1);
+        assert_eq!(back.len(), 1);
+        // Empty stored value parses to empty state.
+        let (back, since, last) = anomaly_parse("", now);
+        assert!(back.is_empty() && since.is_none() && last.is_none());
+    }
 
 #[test]
     fn mini_pool_top48() {
@@ -3025,49 +4537,44 @@ pub fn wall_selection_alpha(elapsed_secs: Option<f32>) -> f32 {
     }
 }
 
-/// Checking orb motion (2.10.25, Yip: random agitation,
-/// rotation speed synchronised with the agitation --
-/// more agitated spins faster, calmer spins slower).
-/// One trunk: a single agitation value in 0..=1 drives
-/// the orb rotation speed, the checking-wave amplitude /
-/// frequency / speed and the orb brightness, so the whole
-/// pill reads as one state, not separate animations.
-/// Overall pace stays slow (2.10.23: check runs a random
-/// 3-5s, orb never frantic): rotation speed is the old
-/// constant 0.45 rad/s scaled by 0.4x (calm) to 1.6x
-/// (agitated), i.e. 0.18..=0.72 rad/s.
-/// Agitation is smooth random noise -- a sum of three
-/// sine octaves with per-check random phases -- never
-/// per-frame jitter. Rotation and wave phases are
-/// INTEGRATED from the instantaneous speed
-/// (phase += speed(agitation) * dt), so a speed change
-/// can never make the orb jump position.
+/// Checking orb motion (2.10.30, Yip: back to the earlier
+/// slow-to-fast -- "version checking from slow to fast",
+/// replacing the 2.10.25 random agitation). One trunk: a
+/// single agitation value in 0..=1 ramps monotonically
+/// calm -> agitated over the check's minimum duration
+/// (smoothstep of elapsed/duration, so it starts gentle,
+/// gathers pace, and settles at full speed; a check that
+/// runs long simply stays at full speed, never frantic).
+/// The same value drives the orb rotation speed, the
+/// checking-wave amplitude / frequency / travel speed,
+/// the orb brightness and the flowing border beam
+/// (2.10.30: the beam laps the version button several
+/// times, slow -> fast, tail stretching and brightening
+/// as it accelerates -- variation without random speed
+/// reversals), so the whole pill reads as one state.
+/// Speed bands are the approved slow ones: rotation
+/// 0.18..=0.72 rad/s (0.4x..1.6x of the 0.45 constant),
+/// wave 0.9..=2.3 rad/s, beam 0.30..=1.25 laps/s
+/// (integrated over a 3-5s check that is roughly
+/// 2.3-3.9 laps). All phases are INTEGRATED from the
+/// instantaneous speed (phase += speed(agitation) * dt),
+/// so accelerating never makes anything jump position.
 pub const ORB_BASE_ROT_SPEED: f32 = 0.45; // rad/s, 2.10.23 constant
 pub const ORB_SPEED_FACTOR_MIN: f32 = 0.4; // calm
 pub const ORB_SPEED_FACTOR_MAX: f32 = 1.6; // agitated
+pub const BEAM_LAPS_PER_SEC_MIN: f32 = 0.30; // calm: one lap ~3.3s
+pub const BEAM_LAPS_PER_SEC_MAX: f32 = 1.25; // agitated: one lap 0.8s
 
-fn orb_seed_phase(seed: u32, salt: u32) -> f32 {
-    // Deterministic hash -> phase in 0..TAU (same family
-    // as anim::seed_rand; per-check seed, per-octave salt).
-    let mut x = seed.wrapping_add(salt.wrapping_mul(0x9E37_79B9));
-    x = x.wrapping_mul(2654435761);
-    x ^= x >> 15;
-    x = x.wrapping_mul(2246822519);
-    x ^= x >> 13;
-    (x % 10000) as f32 / 10000.0 * std::f32::consts::TAU
-}
-
-/// Smooth random agitation 0..=1 at `elapsed_secs` into a
-/// check seeded by `seed`. Octave periods 3.4s / 2.1s /
-/// 1.15s, weights 0.55 / 0.30 / 0.15 (sum 1.0, so the
-/// result is in bounds by construction).
-pub fn orb_agitation(elapsed_secs: f32, seed: u32) -> f32 {
-    let t = elapsed_secs.max(0.0);
-    let tau = std::f32::consts::TAU;
-    let raw = 0.55 * (tau * t / 3.4 + orb_seed_phase(seed, 1)).sin()
-        + 0.30 * (tau * t / 2.1 + orb_seed_phase(seed, 2)).sin()
-        + 0.15 * (tau * t / 1.15 + orb_seed_phase(seed, 3)).sin();
-    (0.5 + 0.5 * raw).clamp(0.0, 1.0)
+/// Slow-to-fast agitation 0..=1 at `elapsed_secs` into a
+/// check whose minimum duration is `duration_secs`:
+/// smoothstep progress -- monotonic, 0 at the start,
+/// 1 at (and after) the duration. No randomness: every
+/// check accelerates the same way (2.10.30).
+pub fn orb_agitation(elapsed_secs: f32, duration_secs: f32) -> f32 {
+    if duration_secs <= 0.0 {
+        return 1.0;
+    }
+    smoothstep(elapsed_secs.max(0.0) / duration_secs)
 }
 
 /// Orb rotation speed (rad/s) for an agitation level:
@@ -3079,35 +4586,55 @@ pub fn orb_rot_speed(agitation: f32) -> f32 {
 }
 
 /// Checking-wave travel speed (rad/s) for the same
-/// agitation value: 0.9 calm .. 2.3 agitated (the old
-/// constant was 1.5, mid-agitation matches it).
+/// agitation value: 0.9 calm .. 2.3 agitated.
 pub fn orb_wave_speed(agitation: f32) -> f32 {
     0.9 + 1.4 * agitation.clamp(0.0, 1.0)
+}
+
+/// Flowing border-beam speed (laps/s) for the same
+/// agitation value: 0.30 calm .. 1.25 agitated, so the
+/// beam visibly gathers pace over the check and laps
+/// the button several times (2.10.30).
+pub fn beam_laps_per_sec(agitation: f32) -> f32 {
+    BEAM_LAPS_PER_SEC_MIN
+        + (BEAM_LAPS_PER_SEC_MAX - BEAM_LAPS_PER_SEC_MIN) * agitation.clamp(0.0, 1.0)
+}
+
+/// Beam tail length as a fraction of the frame perimeter:
+/// short and faint while calm, stretching as it speeds
+/// up (the "variation" is in the tail/brightness, the
+/// speed itself only ever rises).
+pub fn beam_tail_len(agitation: f32) -> f32 {
+    0.18 + 0.22 * agitation.clamp(0.0, 1.0)
 }
 
 /// Stateful checking-orb motion for one check. Advance
 /// once per frame with the frame dt; phases integrate
 /// the instantaneous speeds, agitation follows the
-/// smooth seeded noise. Reset (new seed) per check.
+/// slow-to-fast ramp over `duration` seconds.
 #[derive(Clone, Copy, Debug)]
 pub struct OrbMotion {
-    pub seed: u32,
+    pub duration: f32,
     pub elapsed: f32,
     pub agitation: f32,
     /// Integrated rotation phase (rad).
     pub phase: f32,
     /// Integrated wave phase (rad).
     pub wave_phase: f32,
+    /// Integrated beam position (laps, fractional part
+    /// is the head position around the frame).
+    pub beam_laps: f32,
 }
 
 impl OrbMotion {
-    pub fn new(seed: u32) -> Self {
+    pub fn new(duration_secs: f32) -> Self {
         Self {
-            seed,
+            duration: duration_secs.max(0.1),
             elapsed: 0.0,
-            agitation: orb_agitation(0.0, seed),
+            agitation: 0.0,
             phase: 0.0,
             wave_phase: 0.0,
+            beam_laps: 0.0,
         }
     }
 
@@ -3119,12 +4646,75 @@ impl OrbMotion {
         if dt <= 0.0 {
             return;
         }
-        let mid = orb_agitation(self.elapsed + dt * 0.5, self.seed);
+        let mid = orb_agitation(self.elapsed + dt * 0.5, self.duration);
         self.phase += orb_rot_speed(mid) * dt;
         self.wave_phase += orb_wave_speed(mid) * dt;
+        self.beam_laps += beam_laps_per_sec(mid) * dt;
         self.elapsed += dt;
-        self.agitation = orb_agitation(self.elapsed, self.seed);
+        self.agitation = orb_agitation(self.elapsed, self.duration);
     }
+}
+
+/// Tooltip layering (2.10.30, Yip photo: the coin
+/// button tooltip drew over the open coin picker's
+/// title). egui tooltips live on Order::Tooltip, above
+/// every Foreground floating layer, so an underlying
+/// control's tooltip always pierces a picker / dropdown
+/// / popup. Correct UX: while any floating layer is
+/// open, underlying tooltips are suppressed entirely
+/// (the layer is the focus; the tooltip would only
+/// cover its title/data). The top layer's OWN tooltips
+/// (e.g. the picker star) still show. One gate for the
+/// whole app -- see util::hover_text.
+pub fn tooltip_suppressed(
+    picker_open: bool,
+    header_menu_open: bool,
+    cheatsheet_open: bool,
+    settings_dropdown_open: bool,
+    context_menu_open: bool,
+) -> bool {
+    picker_open
+        || header_menu_open
+        || cheatsheet_open
+        || settings_dropdown_open
+        || context_menu_open
+}
+
+/// Picker hover-release (2.10.30, Yip: moving to the
+/// main screen area releases the picker so Market / TF
+/// and the other header buttons are operable). The
+/// picker opens in the main area below the header, so
+/// the header is never covered; on top of that, once
+/// the pointer has been INSIDE the picker (armed), moving
+/// it out to the header/main area closes the picker.
+/// Arming matters: a keyboard-opened picker (1/2/3)
+/// with the mouse parked elsewhere must not instantly
+/// close, and a click-opened picker must survive the
+/// pointer still sitting on the coin button. A context
+/// menu opened from a picker row extends outside the
+/// picker rect, so it holds the release while open.
+pub fn picker_hover_release(
+    armed: bool,
+    pointer_inside_picker: bool,
+    context_menu_open: bool,
+) -> bool {
+    armed && !pointer_inside_picker && !context_menu_open
+}
+
+/// Picker top edge (2.10.30): in the main screen area,
+/// below the universal header (coin / Market / TF /
+/// points row), never covering it. `header_bottom` is
+/// last frame's measured header-panel bottom; before
+/// the first header frame (0) fall back below title +
+/// ticker + header. Clamped so at least a usable list
+/// height remains above the bottom bar.
+pub fn picker_top_y(header_bottom: f32, screen_h: f32) -> f32 {
+    let want = if header_bottom > 0.0 {
+        header_bottom + 8.0
+    } else {
+        158.0
+    };
+    want.min((screen_h - 360.0).max(96.0))
 }
 
 /// Wall cell cursor movement (2.9.2): arrows always select cells.
@@ -3544,28 +5134,30 @@ mod focus_loop_tests {
         assert_eq!(pick_dock_monitor(&areas, "9,9,9,9"), Some(work));
     }
     #[test]
-    fn orb_agitation_random_smooth_bounded() {
-        // 2.10.25: agitation stays in 0..=1, actually
-        // varies over a 4s check (random per seed, not a
-        // fixed ramp), and moves smoothly -- no jitter.
-        for seed in [1u32, 42, 123_456, 0xDEAD_BEEF, 987_654_321] {
-            let mut lo = 1.0f32;
-            let mut hi = 0.0f32;
-            let mut prev = orb_agitation(0.0, seed);
+    fn orb_agitation_slow_to_fast_ramp() {
+        // 2.10.30: agitation is a monotonic slow-to-fast
+        // ramp over the check duration (calm 0 at the
+        // start, full 1 at/after the duration), identical
+        // every check -- no random wandering (2.10.25
+        // behaviour replaced at Yip's request).
+        for dur in [3.0f32, 4.0, 5.0] {
+            assert_eq!(orb_agitation(0.0, dur), 0.0);
+            assert_eq!(orb_agitation(dur, dur), 1.0);
+            assert_eq!(orb_agitation(dur + 2.0, dur), 1.0, "long check stays full");
+            let mut prev = 0.0f32;
             for i in 0..=240 {
-                let a = orb_agitation(i as f32 / 60.0, seed);
-                assert!((0.0..=1.0).contains(&a), "seed {seed} a {a}");
-                // One 60fps frame never jumps (smooth noise).
-                assert!((a - prev).abs() < 0.03, "seed {seed} jump {} -> {a}", prev);
+                let a = orb_agitation(i as f32 / 60.0, dur);
+                assert!((0.0..=1.0).contains(&a), "dur {dur} a {a}");
+                assert!(a >= prev, "dur {dur} went backwards {prev} -> {a}");
+                assert!((a - prev).abs() < 0.03, "dur {dur} jump {prev} -> {a}");
                 prev = a;
-                lo = lo.min(a);
-                hi = hi.max(a);
             }
-            assert!(hi - lo > 0.4, "seed {seed} barely varies: {lo}..{hi}");
+            // Slow start: first quarter of the check is
+            // still calm; last quarter is near full speed.
+            assert!(orb_agitation(dur * 0.25, dur) < 0.2);
+            assert!(orb_agitation(dur * 0.75, dur) > 0.8);
         }
-        // Different checks, different agitation paths.
-        assert!((orb_agitation(1.0, 1) - orb_agitation(1.0, 42)).abs() > 0.01
-            || (orb_agitation(2.0, 1) - orb_agitation(2.0, 42)).abs() > 0.01);
+        assert_eq!(orb_agitation(1.0, 0.0), 1.0, "zero duration = full");
     }
     #[test]
     fn orb_speed_synced_to_agitation() {
@@ -3578,50 +5170,109 @@ mod focus_loop_tests {
         // Out-of-range agitation clamps, never frantic.
         assert_eq!(orb_rot_speed(-1.0), orb_rot_speed(0.0));
         assert_eq!(orb_rot_speed(2.0), orb_rot_speed(1.0));
-        // Wave speed follows the same agitation value.
+        // Wave + beam follow the same agitation value.
         assert!(orb_wave_speed(0.0) < orb_wave_speed(1.0));
+        assert!((beam_laps_per_sec(0.0) - 0.30).abs() < 1e-6);
+        assert!((beam_laps_per_sec(1.0) - 1.25).abs() < 1e-6);
+        assert!(beam_laps_per_sec(0.0) < beam_laps_per_sec(0.5));
+        assert!(beam_laps_per_sec(0.5) < beam_laps_per_sec(1.0));
+        assert_eq!(beam_laps_per_sec(-1.0), beam_laps_per_sec(0.0));
+        assert_eq!(beam_laps_per_sec(2.0), beam_laps_per_sec(1.0));
+        // Tail stretches as it accelerates (variation).
+        assert!(beam_tail_len(0.0) < beam_tail_len(1.0));
+        assert!((beam_tail_len(1.0) - 0.40).abs() < 1e-6);
     }
     #[test]
     fn orb_phase_integrates_without_jumps() {
-        // Phase is integrated from instantaneous speed:
-        // every frame step is bounded by max speed * dt,
-        // phase only moves forward, and 30fps vs 60fps
-        // partitions of the same 4s check land on (nearly)
-        // the same phase -- speed changes never teleport.
+        // Phases integrate instantaneous speed: every frame
+        // step is bounded by max speed * dt, phases only
+        // move forward, instantaneous speed rises over the
+        // check (slow -> fast), and 30fps vs 60fps
+        // partitions land on (nearly) the same phases.
         let run = |dt: f32| {
-            let mut m = OrbMotion::new(42);
-            let mut prev_phase = m.phase;
-            let mut prev_wave = m.wave_phase;
+            let mut m = OrbMotion::new(4.0);
+            let (mut pp, mut pw, mut pb) = (m.phase, m.wave_phase, m.beam_laps);
+            let mut first_step = None;
+            let mut last_step = 0.0f32;
             let steps = (4.0 / dt).round() as usize;
             for _ in 0..steps {
                 m.advance(dt);
-                let step = m.phase - prev_phase;
-                assert!(step >= 0.0, "phase went backwards {step}");
-                assert!(step <= orb_rot_speed(1.0) * dt + 1e-6,
-                    "phase jump {step} in dt {dt}");
-                let wstep = m.wave_phase - prev_wave;
-                assert!(wstep >= 0.0 && wstep <= orb_wave_speed(1.0) * dt + 1e-6,
-                    "wave jump {wstep} in dt {dt}");
-                prev_phase = m.phase;
-                prev_wave = m.wave_phase;
+                let step = m.phase - pp;
+                assert!(step >= 0.0 && step <= orb_rot_speed(1.0) * dt + 1e-6,
+                    "phase step {step} dt {dt}");
+                let wstep = m.wave_phase - pw;
+                assert!(wstep >= 0.0 && wstep <= orb_wave_speed(1.0) * dt + 1e-6);
+                let bstep = m.beam_laps - pb;
+                assert!(bstep >= 0.0 && bstep <= beam_laps_per_sec(1.0) * dt + 1e-6,
+                    "beam step {bstep} dt {dt}");
+                if first_step.is_none() { first_step = Some(bstep); }
+                last_step = bstep;
+                pp = m.phase; pw = m.wave_phase; pb = m.beam_laps;
             }
+            // Beam really accelerates: last frame covers
+            // several times the first frame's laps.
+            assert!(last_step > first_step.unwrap() * 2.5,
+                "beam did not gather pace: {} -> {last_step}", first_step.unwrap());
             m
         };
         let m60 = run(1.0 / 60.0);
         let m30 = run(1.0 / 30.0);
-        assert!((m60.phase - m30.phase).abs() < 0.01,
-            "fps-dependent phase: {} vs {}", m60.phase, m30.phase);
-        assert!((m60.wave_phase - m30.wave_phase).abs() < 0.02,
-            "fps-dependent wave phase: {} vs {}", m60.wave_phase, m30.wave_phase);
-        // Mean speed over the check stays in the slow band.
-        let mean = m60.phase / 4.0;
-        assert!(mean > orb_rot_speed(0.0) && mean < orb_rot_speed(1.0),
-            "mean speed {mean}");
+        assert!((m60.phase - m30.phase).abs() < 0.01);
+        assert!((m60.wave_phase - m30.wave_phase).abs() < 0.02);
+        assert!((m60.beam_laps - m30.beam_laps).abs() < 0.01);
+        // Several laps over a 4s check, agitation full.
+        assert!(m60.beam_laps > 2.5 && m60.beam_laps < 4.0,
+            "laps {}", m60.beam_laps);
+        assert_eq!(m60.agitation, 1.0);
+        // Shortest (3s) and longest (5s) checks also lap
+        // several times.
+        for dur in [3.0f32, 5.0] {
+            let mut m = OrbMotion::new(dur);
+            for _ in 0..(dur * 60.0) as usize { m.advance(1.0 / 60.0); }
+            assert!(m.beam_laps > 2.0 && m.beam_laps < 4.5,
+                "dur {dur} laps {}", m.beam_laps);
+        }
         // A stall dt is clamped: no teleport after a hang.
-        let mut m = OrbMotion::new(7);
+        let mut m = OrbMotion::new(4.0);
         m.advance(5.0);
         assert!(m.phase <= orb_rot_speed(1.0) * 0.1 + 1e-6);
         assert!(m.elapsed <= 0.1 + 1e-6);
+    }
+    #[test]
+    fn tooltip_suppressed_while_layer_open() {
+        // 2.10.30: any floating layer suppresses the
+        // underlying tooltip; none open = tooltip shows.
+        assert!(!tooltip_suppressed(false, false, false, false, false));
+        assert!(tooltip_suppressed(true, false, false, false, false), "picker");
+        assert!(tooltip_suppressed(false, true, false, false, false), "header menu");
+        assert!(tooltip_suppressed(false, false, true, false, false), "cheatsheet");
+        assert!(tooltip_suppressed(false, false, false, true, false), "settings dropdown");
+        assert!(tooltip_suppressed(false, false, false, false, true), "context menu");
+    }
+    #[test]
+    fn picker_hover_release_needs_arming() {
+        // Not armed (keyboard/click open, pointer never
+        // inside): moving in the main area never closes.
+        assert!(!picker_hover_release(false, false, false));
+        assert!(!picker_hover_release(false, true, false));
+        // Armed + still inside: stays.
+        assert!(!picker_hover_release(true, true, false));
+        // Armed + moved out to header/main: releases.
+        assert!(picker_hover_release(true, false, false));
+        // Context menu from a picker row holds it open.
+        assert!(!picker_hover_release(true, false, true));
+    }
+    #[test]
+    fn picker_opens_below_header() {
+        // Below the measured header bottom (+8 gap), so
+        // Market/TF row is never covered.
+        assert_eq!(picker_top_y(150.0, 900.0), 158.0);
+        assert_eq!(picker_top_y(118.0, 900.0), 126.0);
+        // Before the first header frame: fallback.
+        assert_eq!(picker_top_y(0.0, 900.0), 158.0);
+        // Short window: clamped so a usable list remains.
+        assert_eq!(picker_top_y(150.0, 640.0), 158.0);
+        assert!(picker_top_y(400.0, 640.0) <= 280.0);
     }
     #[test]
     fn orderflow_bucket_and_delta_labels() {
@@ -3791,6 +5442,30 @@ mod focus_loop_tests {
         assert_eq!(okx_ct_val("ETH"), 0.1);
         assert_eq!(okx_ct_val("SOL"), 1.0);
         assert_eq!(okx_ct_val("DOGE"), 1.0);
+        // 2.10.30 BN routed paths: trades /market, depth /public.
+        let (market, public) = bn_stream_paths("BTC");
+        assert_eq!(market, "/market/stream?streams=btcusdt@aggTrade");
+        assert_eq!(public, "/public/stream?streams=btcusdt@depth20@100ms");
+        // Down-reason categories for the chip face.
+        assert_eq!(of_down_reason("handshake HTTP/1.1 451", true), "地區封鎖");
+        assert_eq!(of_down_reason("no such market on Lighter", false), "no market");
+        assert_eq!(of_down_reason("ws idle 45s, reconnect", true), "逾時");
+        assert_eq!(of_down_reason("", false), "down");
+        // Proxy URL parse for the WS CONNECT tunnel.
+        assert_eq!(
+            parse_proxy_url("http://127.0.0.1:3128"),
+            Some(("127.0.0.1:3128".into(), None))
+        );
+        assert_eq!(
+            parse_proxy_url("http://user:pass@proxy.example:8080/"),
+            Some(("proxy.example:8080".into(), Some("user:pass".into())))
+        );
+        assert_eq!(
+            parse_proxy_url("http://proxy.example"),
+            Some(("proxy.example:8080".into(), None))
+        );
+        assert_eq!(parse_proxy_url("socks5://127.0.0.1:1080"), None);
+        assert_eq!(parse_proxy_url(""), None);
     }
     #[test]
     fn of_mixed_footprint_and_book_merge() {
@@ -3916,4 +5591,300 @@ mod focus_loop_tests {
         );
     }
 
+    #[test]
+    fn data_card_layout_order_move_and_migration() {
+        // Default order; strip always shows all six
+        // (2.10.32: no mask can hide a cell).
+        let d = DataCardLayout::default();
+        assert_eq!(d.order, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(d.strip_cards(), DataCard::ALL);
+        // Order parse: valid permutation kept, bad DB
+        // values (dup / short / unknown / empty) fall
+        // back to the default order -- a stale 2.10.31
+        // row or hand-edited value never breaks the
+        // strip. (The old data_cards / data_card_density
+        // keys are not read at all any more.)
+        assert_eq!(
+            DataCardLayout::parse_order(Some("funding,liq,cvd,oi,trades,screener")),
+            [5, 0, 1, 2, 3, 4]
+        );
+        assert_eq!(DataCardLayout::parse_order(Some("liq,liq,cvd,oi,trades,screener")), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(DataCardLayout::parse_order(Some("liq,cvd")), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(DataCardLayout::parse_order(Some("x,y,z,a,b,c")), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(DataCardLayout::parse_order(Some("")), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(DataCardLayout::parse_order(Some("none")), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(DataCardLayout::parse_order(None), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(
+            DataCardLayout::order_key([5, 0, 1, 2, 3, 4]),
+            "funding,liq,cvd,oi,trades,screener"
+        );
+        // Round trip: order -> key -> parse is identity
+        // (what save_data_cards writes is what startup
+        // reads back).
+        let mut l = DataCardLayout::from_db(Some("funding,liq,cvd,oi,trades,screener"));
+        assert_eq!(
+            l.strip_cards(),
+            [
+                DataCard::Funding,
+                DataCard::Liq,
+                DataCard::Cvd,
+                DataCard::Oi,
+                DataCard::Trades,
+                DataCard::Screener
+            ]
+        );
+        assert_eq!(
+            DataCardLayout::parse_order(Some(&DataCardLayout::order_key(l.order))),
+            l.order
+        );
+        // Chevron move: swap with neighbour, ends stop,
+        // no wrap; persisted order reflects the swap.
+        assert!(l.move_card(DataCard::Liq, -1));
+        assert_eq!(l.order, [0, 5, 1, 2, 3, 4]);
+        assert!(!l.move_card(DataCard::Liq, -1), "left end stops");
+        assert!(l.move_card(DataCard::Screener, -1));
+        assert_eq!(l.order, [0, 5, 1, 2, 4, 3]);
+        assert!(!l.move_card(DataCard::Trades, 1), "right end stops");
+        assert_eq!(
+            DataCardLayout::order_key(l.order),
+            "liq,funding,cvd,oi,screener,trades"
+        );
+    }
+
+    #[test]
+    fn data_card_strip_cells_equal_split() {
+        // Six equal cells, gaps accounted, last cell
+        // flush with the strip's right edge.
+        let strip = (100.0, 800.0, 1200.0, 46.0);
+        let cells = card_strip_cells(strip, 8.0);
+        let w = cells[0].2;
+        for (i, c) in cells.iter().enumerate() {
+            assert_eq!(c.2, w, "cell {i} same width");
+            assert_eq!(c.1, 800.0);
+            assert_eq!(c.3, 46.0);
+            if i > 0 {
+                let prev = cells[i - 1];
+                assert!((c.0 - (prev.0 + prev.2) - 8.0).abs() < 0.001, "gap {i}");
+            }
+        }
+        assert!((cells[0].0 - 100.0).abs() < 0.001);
+        assert!((cells[5].0 + cells[5].2 - 1300.0).abs() < 0.001, "flush right");
+        // Narrow strip still splits evenly, never negative.
+        let narrow = card_strip_cells((0.0, 0.0, 600.0, 46.0), 8.0);
+        assert!(narrow.iter().all(|c| c.2 > 90.0));
+        assert!((narrow[5].0 + narrow[5].2 - 600.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn data_card_float_rect_clamps_and_clears_strip() {
+        // Data area 1200x700 at (100,100), strip top at
+        // y=754 (46px strip at the bottom), gap 8.
+        let bounds = (100.0, 100.0, 1200.0, 700.0);
+        let strip = (100.0, 754.0, 1200.0, 46.0);
+        let cells = card_strip_cells(strip, 8.0);
+        let left = card_float_rect(cells[0], strip.1, bounds, 8.0);
+        let mid = card_float_rect(cells[2], strip.1, bounds, 8.0);
+        let right = card_float_rect(cells[5], strip.1, bounds, 8.0);
+        for (name, r) in [("left", left), ("mid", mid), ("right", right)] {
+            // Inside bounds horizontally, never off-screen.
+            assert!(r.0 >= bounds.0, "{name} left inside");
+            assert!(r.0 + r.2 <= bounds.0 + bounds.2 + 0.001, "{name} right inside");
+            // Above the strip: bottom clears strip top
+            // by the gap, strip stays hoverable.
+            assert!((r.1 + r.3 - (strip.1 - 8.0)).abs() < 0.001, "{name} above strip");
+            assert!(r.1 >= bounds.1, "{name} top inside");
+            // Readable size, not full-screen.
+            assert!(r.2 >= 400.0 && r.2 <= 580.0, "{name} width {}", r.2);
+            assert!(r.3 >= 280.0 && r.3 <= 400.0, "{name} height {}", r.3);
+            assert!(r.2 < bounds.2 && r.3 < bounds.3, "{name} not fullscreen");
+        }
+        // Edge cells clamp to the bounds edges; the
+        // middle cell centres on its cell.
+        assert!((left.0 - bounds.0).abs() < 0.001, "left clamped to edge");
+        assert!((right.0 + right.2 - (bounds.0 + bounds.2)).abs() < 0.001, "right clamped");
+        let mid_cx = cells[2].0 + cells[2].2 / 2.0;
+        assert!(((mid.0 + mid.2 / 2.0) - mid_cx).abs() < 0.001, "mid centred on cell");
+        // Short window: height shrinks to fit above the
+        // strip instead of running off the top.
+        let short_bounds = (0.0, 0.0, 900.0, 420.0);
+        let short_strip = (0.0, 374.0, 900.0, 46.0);
+        let short_cells = card_strip_cells(short_strip, 8.0);
+        let r = card_float_rect(short_cells[0], short_strip.1, short_bounds, 8.0);
+        assert!(r.1 >= 0.0 && r.1 + r.3 <= short_strip.1 - 8.0 + 0.001);
+    }
+
+    #[test]
+    fn data_card_hover_dwell_switch_keep_close_blocked() {
+        let mut h = CardHover::default();
+        // Sweeping across: candidate only, no flash
+        // before the dwell elapses.
+        assert_eq!(h.update(Some(DataCard::Cvd), false, false, 10.0), None);
+        assert_eq!(h.update(Some(DataCard::Oi), false, false, 10.05), None);
+        assert!(h.pending_in(10.05).is_some());
+        // Dwell on one cell opens it.
+        assert_eq!(h.update(Some(DataCard::Oi), false, false, 10.15), Some(DataCard::Oi));
+        // Moving to another cell switches instantly.
+        assert_eq!(
+            h.update(Some(DataCard::Funding), false, false, 10.16),
+            Some(DataCard::Funding)
+        );
+        // Pointer up into the floating card: stays open
+        // indefinitely.
+        assert_eq!(h.update(None, true, false, 11.0), Some(DataCard::Funding));
+        assert_eq!(h.update(None, true, false, 12.0), Some(DataCard::Funding));
+        // Leaving strip + float: grace, then close.
+        assert_eq!(h.update(None, false, false, 12.10), Some(DataCard::Funding));
+        assert_eq!(h.update(None, false, false, 12.30), None);
+        // Re-enter during grace keeps it open (no flicker).
+        assert_eq!(h.update(Some(DataCard::Liq), false, false, 13.0), None);
+        assert_eq!(h.update(Some(DataCard::Liq), false, false, 13.10), Some(DataCard::Liq));
+        assert_eq!(h.update(None, false, false, 13.15), Some(DataCard::Liq));
+        assert_eq!(h.update(Some(DataCard::Liq), false, false, 13.20), Some(DataCard::Liq));
+        assert_eq!(h.update(None, false, false, 13.60), None);
+        // Blocked (menu/picker/context open): closes at
+        // once and never opens under the layer.
+        assert_eq!(h.update(Some(DataCard::Cvd), false, false, 14.0), None);
+        assert_eq!(h.update(Some(DataCard::Cvd), false, false, 14.10), Some(DataCard::Cvd));
+        assert_eq!(h.update(Some(DataCard::Cvd), false, true, 14.11), None);
+        assert_eq!(h.update(Some(DataCard::Cvd), false, true, 14.30), None);
+        // After unblock the dwell starts fresh.
+        assert_eq!(h.update(Some(DataCard::Cvd), false, false, 14.31), None);
+        assert_eq!(h.update(Some(DataCard::Cvd), false, false, 14.41), Some(DataCard::Cvd));
+        h.close();
+        assert_eq!(h.open, None);
+        assert_eq!(h.pending_in(14.41), None);
+    }
+
+    fn tp(ts: i64, px: f64, sz: f64, buy: bool) -> TradePrint {
+        TradePrint { ts, px, sz, buy, src: 3 }
+    }
+
+    #[test]
+    fn cvd_series_and_summary() {
+        let trades = vec![
+            tp(0, 100.0, 2.0, true),       // +200
+            tp(30_000, 100.0, 1.0, false), // -100
+            tp(61_000, 100.0, 3.0, true),  // +300
+            tp(62_000, 0.0, 5.0, true),    // invalid, skipped
+        ];
+        let s = cvd_summary(&trades);
+        assert_eq!(s.cum, 400.0);
+        assert_eq!(s.buy_notional, 500.0);
+        assert_eq!(s.sell_notional, 100.0);
+        assert_eq!(s.n, 3);
+        let series = cvd_series(&trades, 60_000);
+        assert_eq!(series, vec![(0, 0.0), (0, 100.0), (60_000, 400.0)]);
+        assert!(cvd_series(&[], 60_000).is_empty());
+        assert!(cvd_series(&trades, 0).is_empty());
+    }
+
+    #[test]
+    fn oi_and_funding_math() {
+        assert_eq!(oi_notional(10.0, 100.0), 1000.0);
+        assert_eq!(oi_notional(0.0, 100.0), 0.0);
+        assert_eq!(oi_change_pct(1000.0, 1100.0), Some(10.000000000000009));
+        assert_eq!(oi_change_pct(0.0, 1100.0), None);
+        let (h1, h8, apr) = funding_rates(0.0001);
+        assert!((h1 - 0.0001).abs() < 1e-12);
+        assert!((h8 - 0.0008).abs() < 1e-12);
+        assert!((apr - 0.876).abs() < 1e-9);
+        let (n1, _, napr) = funding_rates(-0.0002);
+        assert!(n1 < 0.0 && napr < 0.0);
+    }
+
+    #[test]
+    fn big_trades_top_and_threshold() {
+        let mut trades: Vec<TradePrint> = (0..10)
+            .map(|i| tp(i * 1000, 100.0, 1.0, i % 2 == 0))
+            .collect();
+        trades.push(tp(99_000, 100.0, 50.0, true)); // 5000
+        trades.push(tp(98_000, 100.0, 20.0, false)); // 2000
+        let (top, median, threshold) = big_trades(&trades, 3);
+        assert_eq!(top.len(), 3);
+        assert_eq!(top[0].px * top[0].sz, 5000.0);
+        assert_eq!(top[1].px * top[1].sz, 2000.0);
+        assert_eq!(median, 100.0);
+        assert_eq!(threshold, 800.0);
+        // Too few prints: no threshold judgement.
+        let (_, _, th) = big_trades(&trades[..3], 3);
+        assert!(th.is_infinite());
+        assert!(big_trades(&[], 3).0.is_empty());
+    }
+
+    fn mkt(coin: &str, price: f64, prev: f64, vol: f64, funding: f64) -> Market {
+        Market {
+            coin: coin.to_string(),
+            price,
+            prev_day_px: prev,
+            day_volume: vol,
+            funding,
+            open_interest: 0.0,
+            day_high: 0.0,
+            day_low: 0.0,
+        }
+    }
+
+    #[test]
+    fn screener_and_funding_extremes_rank() {
+        let markets = vec![
+            mkt("AAA", 110.0, 100.0, 3_000_000.0, 0.0001), // +10%
+            mkt("BBB", 99.0, 100.0, 50_000_000.0, -0.001), // -1%, huge vol, extreme funding
+            mkt("CCC", 101.0, 100.0, 2_000_000.0, 0.0002),
+            mkt("DDD", 0.0, 100.0, 9_000_000.0, 0.01), // invalid price, excluded
+        ];
+        let rows = screener_rank(&markets, 3);
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r.coin != "DDD"));
+        // Scores are ordered and bounded.
+        assert!(rows[0].score >= rows[1].score && rows[1].score >= rows[2].score);
+        assert!(rows.iter().all(|r| (0.0..=1.0).contains(&r.score)));
+        // AAA has the top |24h%| percentile (50% weight).
+        assert_eq!(rows[0].coin, "AAA");
+        assert!((rows[0].chg24_pct - 10.0).abs() < 1e-9);
+        assert!(screener_rank(&[], 5).is_empty());
+        let ex = funding_extremes(&markets, 2);
+        assert_eq!(ex[0], ("BBB".to_string(), -0.001));
+        assert_eq!(ex[1], ("CCC".to_string(), 0.0002));
+    }
+
+    #[test]
+    fn bn_force_order_parse_and_summary() {
+        // Combined-stream wrapper, SELL = long liquidated,
+        // average price wins over order price.
+        let p = parse_bn_force_order(
+            r#"{"stream":"btcusdt@forceOrder","data":{"e":"forceOrder","E":1700000000000,"o":{"s":"BTCUSDT","S":"SELL","o":"LIMIT","f":"IOC","q":"0.500","p":"97000","ap":"96950.5","X":"FILLED","l":"0.500","z":"0.500","T":1700000000123}}}"#,
+        )
+        .unwrap();
+        assert!(p.long_liquidated);
+        assert_eq!(p.px, 96950.5);
+        assert_eq!(p.sz, 0.5);
+        assert_eq!(p.ts, 1700000000123);
+        // BUY = short liquidated; ap absent falls back to p.
+        let p2 = parse_bn_force_order(
+            r#"{"e":"forceOrder","o":{"S":"BUY","q":"2","p":"100","T":5}}"#,
+        )
+        .unwrap();
+        assert!(!p2.long_liquidated);
+        assert_eq!(p2.notional(), 200.0);
+        // Ordinary trades / junk never parse as liquidations.
+        assert!(parse_bn_force_order(r#"{"e":"aggTrade","p":"1","q":"1"}"#).is_none());
+        assert!(parse_bn_force_order("not json").is_none());
+        assert_eq!(bn_force_order_path("BTC"), "/market/stream?streams=btcusdt@forceOrder");
+        assert_eq!(bn_force_order_path("xyz:NVDA"), "/market/stream?streams=nvdausdt@forceOrder");
+        let prints = vec![
+            LiqPrint { ts: 1_000, px: 100.0, sz: 2.0, long_liquidated: true },
+            LiqPrint { ts: 2_000, px: 100.0, sz: 1.0, long_liquidated: false },
+            LiqPrint { ts: 10, px: 100.0, sz: 9.0, long_liquidated: true },
+        ];
+        // 1.5s window at t=2000 keeps the first two only.
+        assert_eq!(liq_summary(&prints, 2_000, 1_500), (200.0, 100.0, 2));
+    }
+    #[test]
+    fn click_intent_single_selects_double_opens() {
+        assert_eq!(click_intent(false, false), 0);
+        assert_eq!(click_intent(true, false), 1);
+        // Second click of a double reports both; open wins.
+        assert_eq!(click_intent(true, true), 2);
+        assert_eq!(click_intent(false, true), 2);
+    }
 }

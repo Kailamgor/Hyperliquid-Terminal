@@ -6,7 +6,7 @@
 
 use crate::*;
 use hyperliquid_terminal::model::{
-    clamp_of_alpha_pct, merge_books_bucket, nice_bucket, of_source_combo_label,
+    clamp_of_alpha_pct, merge_books_bucket, nice_bucket, of_down_reason, of_source_combo_label,
     toggle_of_source, BookLevel,
     OfSource, TradePrint,
 };
@@ -33,6 +33,14 @@ impl App {
             }
         }
         self.of_heat.clear();
+        // Coin change also clears the card session
+        // state: OI samples and liquidation prints are
+        // per-coin, never carried across.
+        self.oi_hist.clear();
+        self.oi_coin.clear();
+        self.oi_last_sample = None;
+        self.liq_prints.clear();
+        self.liq_last_at = None;
     }
 
     /// Merged book for DOM/heatmap. Fresh books only
@@ -124,15 +132,30 @@ impl App {
         let (row, _) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), egui::Sense::hover());
         self.ui_data_controls(ui, row, pal, zh, two_line);
         ui.add_space(8.0);
+        self.sample_oi(&m);
 
-        // ---- Panels: footprint ~68% left, DOM right-top,
-        // heatmap right-bottom (2.10.27 layout, moved).
+        // ---- Panels: footprint ~68% left, heatmap
+        // right-top, DOM right-bottom (2.10.30 swap at
+        // Yip's request; each panel keeps its height).
+        // 2.10.32: the trio owns the full main height
+        // again -- the six cards left the layout and
+        // live in the bottom hover strip (46px), so
+        // nothing shrinks the trio any more. The old
+        // module row (preset / chips / density) is
+        // gone with the in-layout card grid.
         let avail = ui.available_size();
-        let area = Rect::from_min_size(
+        let full_area = Rect::from_min_size(
             ui.min_rect().min + Vec2::new(0.0, ui.cursor().top() - ui.min_rect().top()),
             Vec2::new(avail.x, avail.y.max(120.0)),
         );
         let gap = 8.0;
+        let strip_h = 46.0;
+        let trio_h = (full_area.height() - strip_h - gap).max(160.0);
+        let strip_area = Rect::from_min_size(
+            egui::pos2(full_area.left(), full_area.top() + trio_h + gap),
+            Vec2::new(full_area.width(), strip_h),
+        );
+        let area = Rect::from_min_size(full_area.min, Vec2::new(full_area.width(), trio_h));
         let right_w = (area.width() * 0.32).clamp(280.0, 420.0);
         let fp_rect = Rect::from_min_size(
             area.min,
@@ -141,8 +164,12 @@ impl App {
         let right_x = fp_rect.right() + gap;
         let right_rect_w = (area.right() - right_x).max(200.0);
         let dom_h = (area.height() * 0.54).max(180.0);
-        let dom_rect = Rect::from_min_size(egui::pos2(right_x, area.top()), Vec2::new(right_rect_w, dom_h));
-        let heat_rect = Rect::from_min_max(egui::pos2(right_x, dom_rect.bottom() + gap), area.right_bottom());
+        let heat_h = (area.height() - dom_h - gap).max(120.0);
+        let heat_rect = Rect::from_min_size(egui::pos2(right_x, area.top()), Vec2::new(right_rect_w, heat_h));
+        let dom_rect = Rect::from_min_size(
+            egui::pos2(right_x, heat_rect.bottom() + gap),
+            Vec2::new(right_rect_w, (area.bottom() - heat_rect.bottom() - gap).max(120.0)),
+        );
 
         let mask = self.of_mask();
         let combo = of_source_combo_label(mask);
@@ -177,10 +204,16 @@ impl App {
             ui, fp_rect, cs, vis_end, &merged_trades, &self.tf.clone(), pal, zh, alpha, &combo,
             self.settings.clock_tz_min,
         );
-        orderflow::draw_dom(ui, dom_rect, &merged_book, pal, zh, alpha, &combo, &depth_note, stale);
         orderflow::draw_heatmap(
             ui, heat_rect, &self.of_heat, &merged_trades, &merged_book, pal, zh, alpha, &combo,
             &depth_note,
+        );
+        orderflow::draw_dom(ui, dom_rect, &merged_book, pal, zh, alpha, &combo, &depth_note, stale);
+        // Bottom six-cell strip + floating hover card
+        // (2.10.32). Drawn after the trio so the float
+        // overlays it; the trio rects above never move.
+        self.ui_data_card_strip(
+            ui, strip_area, full_area, pal, zh, &m, &merged_trades, &combo,
         );
         // Pill sync with the other charts, like Single.
         let pointer_over = ui
@@ -244,8 +277,20 @@ impl App {
                 (pal.inset_bg, pal.hairline, pal.faint)
             };
             painter.rect(chip, egui::Rounding::same(8), fill, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+            // Stale is not live (2.10.30): status live but
+            // no data for >15s shows amber + age, never a
+            // green dot over old numbers.
+            let stale_secs = if st.enabled && st.status == 1 {
+                st.last_at
+                    .map(|t| t.elapsed().as_secs())
+                    .filter(|s| *s > 15)
+            } else {
+                None
+            };
             let dot_col = if !st.enabled {
                 pal.faint
+            } else if stale_secs.is_some() {
+                egui::Color32::from_rgb(240, 185, 11)
             } else {
                 match st.status {
                     1 => pal.up,
@@ -263,11 +308,16 @@ impl App {
             );
             let sub = if !st.enabled {
                 if zh { "關" } else { "off" }.to_string()
+            } else if let Some(s) = stale_secs {
+                if zh { format!("舊{s}s") } else { format!("stale {s}s") }
             } else {
                 match st.status {
                     1 => fmt_count(st.trade_count),
                     0 => if zh { "連緊…" } else { "conn." }.to_string(),
-                    _ => if zh { "斷線" } else { "down" }.to_string(),
+                    // Down face names the reason category
+                    // (geo-block / timeout / no market...);
+                    // full note in the tooltip.
+                    _ => of_down_reason(&st.note, zh),
                 }
             };
             painter.text(
@@ -293,7 +343,7 @@ impl App {
                 if zh { "狀態" } else { "status" },
                 match (st.enabled, st.status) {
                     (false, _) => if zh { "關" } else { "off" },
-                    (true, 1) => if zh { "已連" } else { "live" },
+                    (true, 1) => if zh { "已連線" } else { "live" },
                     (true, 0) => if zh { "連緊" } else { "connecting" },
                     _ => if zh { "斷線" } else { "down" },
                 },
@@ -306,7 +356,7 @@ impl App {
                     format!("\n{}", st.note)
                 },
             );
-            let _ = resp.clone().on_hover_text(tip);
+            let _ = resp.clone().hover_text(tip);
             if resp.clicked() {
                 toggle = Some(i);
             }
@@ -360,7 +410,7 @@ impl App {
         let track = Rect::from_min_size(egui::pos2(x, line1_y - 3.0), Vec2::new(track_w, 6.0));
         let hit = Rect::from_min_size(egui::pos2(x, line1_y - 15.0), Vec2::new(track_w, 30.0));
         let resp = ui.interact(hit, ui.id().with("of-alpha"), egui::Sense::click_and_drag())
-            .on_hover_text(if zh { "紅綠透明度 20–100%" } else { "Red/green opacity 20-100%" });
+            .hover_text(if zh { "紅綠透明度 20–100%" } else { "Red/green opacity 20-100%" });
         if (resp.dragged() || resp.clicked()) && track_w > 0.0 {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let frac = ((pos.x - track.left()) / track_w).clamp(0.0, 1.0);

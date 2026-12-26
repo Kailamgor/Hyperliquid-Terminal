@@ -414,7 +414,10 @@ impl App {
         // Hover card (2.10.12): mini candle + anomaly +
         // rank, anchored under the hovered cell, clamped
         // to screen; setting toggle in Settings.
-        if self.settings.ticker_hover_card {
+        // Suppressed while a picker/dropdown layer is
+        // open (2.10.30): the card would draw over the
+        // layer's title, same piercing as tooltips.
+        if self.settings.ticker_hover_card && !floating_layer_open(ui.ctx()) {
             if let Some(pos) = resp.hover_pos() {
                 let rel = pos.x - rect.left() + self.ticker_offset;
                 let idx = idx_at(rel);

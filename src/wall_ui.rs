@@ -156,6 +156,11 @@ impl App {
         let mut clicked: Option<usize> = None;
         let mut copy_coin: Option<String> = None;
         let mut pill_hover: Option<i64> = None;
+        // Corner bubbles (2.10.35) are drawn after the
+        // whole grid + selection cursor so they float over
+        // the frame line; cells only report visibility.
+        let mut corner_bubbles: Vec<(Rect, (Option<i32>, Option<usize>, bool))> =
+            Vec::new();
         for slot in 0..mode.cells() {
             let i = range.start + slot;
             let (r, c) = (slot / cols, slot % cols);
@@ -166,7 +171,23 @@ impl App {
                 ),
                 Vec2::new(cell_w, cell_h),
             );
-            if let Some(m) = self.markets.get(i).cloned() {
+            if let Some(mut m) = self.markets.get(i).cloned() {
+                // Badge preview seed (2.10.33): pin a long
+                // coin name + an xyz coin on cells 6/7 so
+                // shots verify bubble fit on the worst header
+                // (synthetic; candles keyed by the real coin
+                // are read below before this rename matters
+                // -- slice uses the renamed key, so copy the
+                // series across first).
+                if std::env::var("HLTERMINAL_WALL_BADGES").as_deref() == Ok("1")
+                    && (i == 5 || i == 6)
+                {
+                    let name = if i == 5 { "FARTCOINLONG" } else { "xyz:TSLA" };
+                    if let Some(cs) = self.candles.get(&m.coin).cloned() {
+                        self.candles.insert(name.to_string(), cs);
+                    }
+                    m.coin = name.to_string();
+                }
                 let empty: Vec<Candle> = Vec::new();
                 let cs = self.candles.get(&m.coin).unwrap_or(&empty);
                 // trim to configured points for display + window %
@@ -176,7 +197,63 @@ impl App {
                     cs
                 };
                 let starred = self.settings.watchlist.iter().any(|c| c == &m.coin);
-                let (cell_action, cell_hover_ts) = wall::draw_cell(
+                // Corner-bubble values + gate (2.10.35):
+                // rank delta / anomaly count as before;
+                // selected = cursor cell while its frame is
+                // visible; triggered = inside the 15-minute
+                // rank-change window. The preview hook pins
+                // synthetic states (labelled): cells 1-2
+                // triggered (bubbles up with no hover),
+                // cells 3-6 selected/hover states, cell 7
+                // expired trigger + unselected (clean), the
+                // rest clean -- one shot shows every state.
+                let synthetic = std::env::var("HLTERMINAL_WALL_BADGES")
+                    .as_deref() == Ok("1");
+                let badge_values: (Option<i32>, Option<usize>, bool) =
+                    if synthetic {
+                        match i {
+                            0 => (Some(5), Some(7), false),
+                            1 => (Some(-4), Some(3), false),
+                            2 => (Some(1), Some(0), false),
+                            3 => (Some(0), Some(12), true),
+                            4 => (None, None, true),
+                            5 => (Some(-2), Some(1), true),
+                            6 => (Some(2), Some(2), false),
+                            _ => (
+                                Some(((i * 7) % 9) as i32 - 4),
+                                Some(i % 6),
+                                i % 3 == 0,
+                            ),
+                        }
+                    } else {
+                        let delta = self.ticker_signals.get(&m.coin).map(|s| s.0);
+                        let empty_events = std::collections::VecDeque::new();
+                        let count = if delta.is_some()
+                            || self.anomaly_events.contains_key(&m.coin)
+                        {
+                            Some(anomaly_count(
+                                self.anomaly_events.get(&m.coin).unwrap_or(&empty_events),
+                                now_ms(),
+                            ))
+                        } else {
+                            None
+                        };
+                        (delta, count, anomaly_warming(self.anomaly_since_ms, now_ms()))
+                    };
+                let badge_selected = if synthetic {
+                    (2..=5).contains(&i)
+                } else {
+                    wall_badge_selected(i == self.wall_cursor, cursor_alpha)
+                };
+                let badge_triggered = if synthetic {
+                    i <= 1
+                } else {
+                    rank_trigger_active(
+                        self.rank_triggers.get(&m.coin).copied(),
+                        now_ms(),
+                    )
+                };
+                let (cell_action, cell_hover_ts, show_bubbles) = wall::draw_cell(
                     ui,
                     rect,
                     i + 1,
@@ -191,31 +268,55 @@ impl App {
                     pal,
                     texts,
                     self.pill_sync_ts,
-                    // Preview hook: HLTERMINAL_ANOMALY=1 forces
-                    // 1m anomaly frames on cells 2/3 for shots.
-                    if std::env::var("HLTERMINAL_ANOMALY").as_deref() == Ok("1")
+                    // Preview hooks: HLTERMINAL_ANOMALY=1 forces
+                    // 1m anomaly frames on cells 2/3 for shots;
+                    // HLTERMINAL_WALL_BADGES=1 pins synthetic
+                    // corner-bubble values/gates (see above).
+                    if std::env::var("HLTERMINAL_WALL_BADGES").as_deref() == Ok("1") {
+                        (0, match i { 0 => 0.42, 1 => -0.38, _ => 0.05 })
+                    } else if std::env::var("HLTERMINAL_ANOMALY").as_deref() == Ok("1")
                         && (i == 1 || i == 2) {
                         (0, if i == 1 { 0.42 } else { -0.38 })
                     } else {
                         self.ticker_signals.get(&m.coin).copied().unwrap_or((0, 0.0))
                     },
+                    badge_values,
                     mouse_alpha,
+                    badge_selected,
+                    badge_triggered,
                 );
                 if cell_hover_ts.is_some() {
                     pill_hover = cell_hover_ts;
                 }
+                if show_bubbles {
+                    corner_bubbles.push((rect, badge_values));
+                }
                 match cell_action {
+                    wall::CellAction::Select => {
+                        // Single click: select only --
+                        // focus + cursor + header refresh,
+                        // selection frame timed from now,
+                        // no page switch (2.10.31).
+                        self.focus_idx = i;
+                        self.wall_cursor = i;
+                        self.pinned_focus_coin = None;
+                        self.wall_mouse_input_at = Some(Instant::now());
+                        ui.ctx().request_repaint();
+                    }
                     wall::CellAction::Open => clicked = Some(i),
+                    wall::CellAction::OpenData => {
+                        self.focus_idx = i;
+                        self.wall_cursor = i;
+                        self.pinned_focus_coin = None;
+                        self.switch_view(View::Data);
+                        self.chart_view.offset = 0;
+                    }
                     wall::CellAction::CopyCoin => copy_coin = Some(m.coin.clone()),
                     wall::CellAction::ToggleWatch => {
                         let coin = m.coin.clone();
                         self.toggle_watch(&coin);
                     }
                     wall::CellAction::OpenHl => open_hl_page(&m.coin),
-                    wall::CellAction::Pin => {
-                        let coin = m.coin.clone();
-                        self.open_coin_candle(coin);
-                    }
                     wall::CellAction::None => {}
                 }
             } else {
@@ -355,6 +456,11 @@ impl App {
                     );
                 }
             }
+        }
+        // Floating corner bubbles last (2.10.35): over the
+        // cell frames, anomaly glow and selection cursor.
+        for (rect, badge) in &corner_bubbles {
+            wall::draw_corner_bubbles(ui, *rect, *badge, pal);
         }
         // Pill sync (2.10.8): the hovered cell's candle
         // time drives every other chart next frame; leaving

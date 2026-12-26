@@ -64,7 +64,7 @@ impl App {
                         .size(13.5),
                     ),
                 )
-                .on_hover_text(if zh {
+                .hover_text(if zh {
                     "撳開列表揀排序／滾輪轉排序"
                 } else {
                     "Click: pick sort / wheel: sort"
@@ -152,6 +152,7 @@ impl App {
             self.settings.volume_color,
             self.pill_sync_ts,
             self.settings.clock_tz_min,
+            false,
         );
         self.queue_list_visible(&items, vis_range);
         // Pill sync (2.10.8); picker overlay owns it while

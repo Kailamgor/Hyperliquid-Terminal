@@ -20,6 +20,7 @@ mod settings_page;
 mod sidebar;
 mod orderflow;
 mod data_ui;
+mod data_cards;
 mod single_ui;
 mod util;
 mod wall_ui;
@@ -43,6 +44,7 @@ use hyperliquid_terminal::model::{
     LetterKeyOutcome, PendingLetterOutcome,
     sidebar_focus_allows, tab_cycle_page, tab_step_page, wheel_steps, dock_wheel_coin_steps,
     firework_fade, fx_clear_repaint_needed, TabPage, classify_esc,
+    tooltip_suppressed, picker_hover_release, picker_top_y,
     EscGesture, SidebarItem, TabGesture,
     toggle_watchlist, window_change_pct, candle_priority, rate_cooldown_secs, fit_label, auto_scroll_wheel_on, Candle, GridMode, Market, Scope,
     candle_request_weight, candle_budget_refill_per_sec, incremental_fetch_points,
@@ -52,6 +54,10 @@ use hyperliquid_terminal::model::{
     CANDLE_BUDGET_HISTORY_RESERVE, CANDLE_BUDGET_DEFICIT_FLOOR,
     history_fresh_window_ms, prefetch_eta_secs,
     SortMode, TickerItem, TIMEFRAMES,
+    anomaly_count, anomaly_prune, anomaly_record, anomaly_serialize,
+    anomaly_warming, wall_badge_selected, ANOMALY_MOVE_PCT,
+    rank_trigger_active, rank_trigger_record, rank_trigger_serialize,
+    apply_ctx_tick, live_rank_order, move_1m_pct, ws_data_stale, ws_db_flush_due,
 };
 use hyperliquid_terminal::settings::{
     CLOCK_FONT_PT, clamp_points, cycle_points, points_key_step, wall_wheel_points, wheel_points, AccentColor, FontSize, Lang, Settings, ThemeMode,
@@ -152,6 +158,24 @@ pub(crate) struct App {
     /// only on the Data page with HYPE enabled (2.10.28);
     /// Single is candle-only again like 2.10.26.
     pub(crate) ws_sub: Option<(String, String, bool)>,
+    /// WS trunk (2.10.35): one always-on HL connection
+    /// (allMids + activeAssetCtx for the Wall Top-24)
+    /// feeding every render surface; control channel
+    /// carries the desired ctx coin set when the Wall
+    /// ranking changes. Render-first: ticks apply to the
+    /// in-memory markets/candles immediately, DB writes
+    /// batch behind (dirty last-candles flushed to the
+    /// writer thread every 5s, markets snapshot 60s).
+    pub(crate) ws_trunk_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) ws_trunk_ctl: Option<std::sync::mpsc::Sender<Vec<String>>>,
+    pub(crate) ws_trunk_coins: Vec<String>,
+    pub(crate) ws_trunk_live: bool,
+    pub(crate) ws_trunk_last_at: Option<Instant>,
+    pub(crate) ws_price_hist: HashMap<String, std::collections::VecDeque<(i64, f64)>>,
+    pub(crate) ws_dirty_candles: HashMap<String, Candle>,
+    pub(crate) ws_db_flush_at: Option<Instant>,
+    pub(crate) ws_rerank_at: Option<Instant>,
+    pub(crate) ws_markets_save_at: Option<Instant>,
     /// Orderflow (2.10.28 Data page): per-source state
     /// [BN, OKX, LIT, HYPE], merged heatmap columns,
     /// red/green opacity percent (DB), inline notice.
@@ -164,6 +188,30 @@ pub(crate) struct App {
     /// subscribed coin each; bump gen to stop a thread.
     pub(crate) of_ext_gen: [std::sync::Arc<std::sync::atomic::AtomicU64>; 3],
     pub(crate) of_ext_sub: [Option<String>; 3],
+    /// Data-page card modules (2.10.31 six cards;
+    /// 2.10.32 hover strip): strip order (DB-persisted,
+    /// all six cards always in the bottom strip, trio
+    /// keeps full height), hover open/switch/close
+    /// state, OI session samples, and the Binance
+    /// forceOrder liquidation feed (subscribed while
+    /// the Data page is open and the BN source is on,
+    /// so the hover card has data the moment it opens).
+    pub(crate) data_cards: hyperliquid_terminal::model::DataCardLayout,
+    pub(crate) data_hover: hyperliquid_terminal::model::CardHover,
+    /// Screenshot pin (HLTERMINAL_DATA_HOVER=liq|cvd|oi|
+    /// trades|screener|funding): forces that card's
+    /// float open for preview shots, like the other
+    /// env preview hooks. None in normal use.
+    pub(crate) data_hover_pin: Option<hyperliquid_terminal::model::DataCard>,
+    pub(crate) oi_coin: String,
+    pub(crate) oi_hist: std::collections::VecDeque<(i64, f64, f64)>,
+    pub(crate) oi_last_sample: Option<Instant>,
+    pub(crate) liq_prints: std::collections::VecDeque<hyperliquid_terminal::model::LiqPrint>,
+    pub(crate) liq_status: u8,
+    pub(crate) liq_note: String,
+    pub(crate) liq_last_at: Option<Instant>,
+    pub(crate) liq_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) liq_sub: Option<String>,
     pub(crate) focus_fetched_at: HashMap<String, Instant>,
     pub(crate) focus_attempt_at: HashMap<String, Instant>,
     pub(crate) daily_hl: HashMap<String, (f64, f64)>,
@@ -275,6 +323,28 @@ pub(crate) struct App {
     pub(crate) ticker_hist: std::collections::VecDeque<(i64, HashMap<String, (usize, f64)>)>,
     /// coin -> (rank delta vs ~1m ago, 1m price move %)
     pub(crate) ticker_signals: HashMap<String, (i32, f32)>,
+    /// Wall corner badge B (2.10.33): coin -> 1m-anomaly
+    /// event timestamps inside the trailing 90m (one per
+    /// minute bucket), persisted in the settings kv
+    /// ("wall_anomaly_90m") with throttled writes.
+    pub(crate) anomaly_events:
+        HashMap<String, std::collections::VecDeque<i64>>,
+    /// When anomaly observation coverage started (for the
+    /// "*" warming mark until 90m is observed); restored
+    /// across quick restarts, reset after a gap.
+    pub(crate) anomaly_since_ms: Option<i64>,
+    /// Last anomaly-log DB write (throttle: new events
+    /// save at most every 5s, prune/heartbeat every 60s;
+    /// never per frame or per meta refresh).
+    pub(crate) anomaly_saved_at: Option<Instant>,
+    pub(crate) anomaly_dirty: bool,
+    /// Rank-change bubble triggers (2.10.35): coin ->
+    /// when its 24h-volume rank position last changed;
+    /// bubbles stay up 15 minutes from that moment (a new
+    /// change restarts it), persisted in the settings kv
+    /// ("wall_rank_trigger_15m") with throttled writes.
+    pub(crate) rank_triggers: HashMap<String, i64>,
+    pub(crate) rank_trigger_saved_at: Option<Instant>,
     /// Background SQLite writer: candle upserts (incl. 5000-row
     /// history) never block the UI thread.
     pub(crate) db_writer: Sender<(String, String, Vec<Candle>)>,
@@ -420,9 +490,10 @@ pub(crate) struct App {
     /// 2.0-3.0s per check; result held until it elapses.
     pub(crate) check_started: Option<Instant>,
     pub(crate) check_min_secs: f32,
-    /// Checking orb motion (2.10.25): random smooth
-    /// agitation driving rotation speed (integrated
-    /// phase) + wave; reseeded on every check start.
+    /// Checking orb motion (2.10.30): slow-to-fast
+    /// agitation ramp over the check duration driving
+    /// rotation / wave / flowing beam (integrated
+    /// phases); reset on every check start.
     pub(crate) check_orb: OrbMotion,
     pub(crate) pending_update: Option<Result<Release, String>>,
     /// True once this Dock entry has been corrected onto
@@ -437,6 +508,14 @@ pub(crate) struct App {
     /// Click opens the list to pick from; hover wheel unchanged.
     pub(crate) header_menu: Option<u8>,
     pub(crate) header_menu_anchor: Option<Rect>,
+    /// Measured universal-header panel bottom (2.10.30):
+    /// the coin picker opens below it in the main area,
+    /// never covering Market/TF. 0 before first frame.
+    pub(crate) header_bottom_y: f32,
+    /// Picker hover-release arming (2.10.30): true once
+    /// the pointer has been inside the open picker;
+    /// moving out then releases/closes it.
+    pub(crate) picker_hover_armed: bool,
 }
 
 

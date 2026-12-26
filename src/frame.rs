@@ -18,6 +18,32 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Tooltip layer gate (2.10.30): publish whether a
+        // floating layer (picker / header menu /
+        // cheatsheet) is open BEFORE anything draws, so
+        // underlying tooltips never pierce it. Settings
+        // dropdowns register themselves; leaving Settings
+        // clears any stale registration.
+        set_tooltip_layer_open(
+            ctx,
+            self.picker_open.is_some()
+                || self.header_menu.is_some()
+                || self.cheatsheet,
+        );
+        // Data-card float (2.10.32): same gate -- while
+        // the hover card is open, underlying tooltips
+        // stay suppressed (its own use hover_text_top).
+        // Published from last frame's state here and
+        // refreshed inside ui_data the moment it opens
+        // or closes.
+        set_data_card_float_open(
+            ctx,
+            self.view == View::Data
+                && (self.data_hover.open.is_some() || self.data_hover_pin.is_some()),
+        );
+        if self.view != View::Settings {
+            clear_settings_dropdowns(ctx);
+        }
         // Text size (2.9.29): Auto toggle on = smooth scale
         // with window width (physical px, so changing ppp
         // does not feed back); off = custom percent slider.
@@ -1441,7 +1467,7 @@ impl eframe::App for App {
                             ctx.pixels_per_point(),
                             &pal,
                         );
-                        let resp = resp.on_hover_text(if self.settings.lang == Lang::Zh { "長按去 Dock" } else { "Hold to Dock" });
+                        let resp = resp.hover_text(if self.settings.lang == Lang::Zh { "長按去 Dock" } else { "Hold to Dock" });
                         // Mouse hold-to-toggle (2.9.23): press
                         // and hold the row 400ms; a click alone
                         // does nothing.
@@ -1609,13 +1635,16 @@ impl eframe::App for App {
                     } else { 0.0 };
                     anim::hold_surface(&vp, vrect, hold_frac, hot, &pal);
                     if matches!(self.update_state, UpdateState::Checking) {
-                        // Checking: button wave + orb (2.9.48;
-                        // random agitation synced to rotation
-                        // speed 2.10.25), then border firework
+                        // Checking: button wave + orb + flowing
+                        // beam (2.10.30 slow-to-fast ramp, one
+                        // agitation trunk), then border firework
                         // on completion. Advance the integrated
-                        // phases by this frame's dt.
-                        let dt = ui.ctx().input(|i| i.stable_dt);
-                        self.check_orb.advance(dt);
+                        // phases by this frame's dt (frozen only
+                        // under the CHECK_PROGRESS preview hook).
+                        if env_override("CHECK_PROGRESS").is_none() {
+                            let dt = ui.ctx().input(|i| i.stable_dt);
+                            self.check_orb.advance(dt);
+                        }
                         anim::checking_wave(&vp, vrect, &self.check_orb, &pal);
                         ui.ctx().request_repaint();
                     }
@@ -1644,9 +1673,9 @@ impl eframe::App for App {
                     // Full wording on hover (2.9.38); the failure
                     // detail rides along instead of replacing it.
                     let resp = if let UpdateState::Failed(e) = &self.update_state {
-                        resp.on_hover_text(format!("{tooltip}\n{e}"))
+                        resp.hover_text(format!("{tooltip}\n{e}"))
                     } else {
-                        resp.on_hover_text(tooltip)
+                        resp.hover_text(tooltip)
                     };
                     if matches!(act, Act::Check) && resp.is_pointer_button_down_on() {
                         let start = *self.version_hold_at.get_or_insert_with(Instant::now);
@@ -1775,7 +1804,11 @@ impl eframe::App for App {
                     }
                 );
                 let live_text = if live {
-                    if zh { "● 即時".to_string() } else { "● LIVE".to_string() }
+                    // WS suffix only while trunk data is
+                    // actually fresh (2.10.35 honesty).
+                    if self.ws_trunk_fresh() {
+                        if zh { "● 即時 WS".to_string() } else { "● LIVE WS".to_string() }
+                    } else if zh { "● 即時".to_string() } else { "● LIVE".to_string() }
                 } else {
                     let age = self.last_meta_ok.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                     let retry = self.next_retry_at
@@ -1850,7 +1883,7 @@ impl eframe::App for App {
                                     )
                                     .truncate(),
                                 )
-                                .on_hover_text(&self.status_msg);
+                                .hover_text(&self.status_msg);
                             },
                         );
                     }

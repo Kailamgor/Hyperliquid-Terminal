@@ -427,6 +427,130 @@ pub fn draw_nav_icon(painter: &egui::Painter, icon: NavIcon, center: Pos2, color
     }
 }
 
+/// Rank-move mark (2.10.36, Yip pin: "better icons"):
+/// a podium triangle over a baseline bar. The triangle
+/// says direction; the bar is the rank line the coin
+/// rose above (up: triangle over the bar) or dropped
+/// below (down: bar over the triangle), so the mark
+/// reads as a rank move instead of a generic delta.
+/// Self-drawn vector in the sidebar icon language
+/// (rounded joins via a same-colour stroke around the
+/// filled triangle, bar ends fully rounded), never the
+/// \u{25b2}/\u{25bc} glyph and never an emoji -- the
+/// Wall corner bubbles must render identically on every
+/// platform and match the nav icons. `center` is the
+/// icon slot centre; the mark is about 8.6 wide, 9.6
+/// tall, the same solid-glyph family as the flame.
+pub fn draw_rank_triangle(painter: &egui::Painter, center: Pos2, up: bool, color: Color32) {
+    let dir = if up { 1.0 } else { -1.0 };
+    let pts = vec![
+        Pos2::new(center.x, center.y - dir * 4.2),
+        Pos2::new(center.x + 3.8, center.y + dir * 1.5),
+        Pos2::new(center.x - 3.8, center.y + dir * 1.5),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        pts,
+        color,
+        Stroke::new(1.4_f32, color),
+    ));
+    // Podium baseline: same width as the triangle base,
+    // 1.1 clear of it, ends rounded at half height.
+    let (bar_top, bar_bot) = if up { (3.3, 4.7) } else { (-4.7, -3.3) };
+    let bar = Rect::from_min_max(
+        Pos2::new(center.x - 4.3, center.y + bar_top),
+        Pos2::new(center.x + 4.3, center.y + bar_bot),
+    );
+    painter.rect_filled(bar, 0.7, color);
+}
+
+/// 1m-anomaly flame (2.10.36, Yip pin: "better icons"
+/// for both bubble icons): a proper flame silhouette
+/// instead of the 2.10.35 teardrop -- main tongue with
+/// an S-curve tip curling right, a second smaller lick
+/// on the left with a notch between the two tips, and
+/// three flat layers (deep red-orange outer, orange
+/// mid, gold core) plus one detached spark dot, the
+/// same endpoint-dot/spark language as the logo ring
+/// and the hold/drag sparks. Self-drawn vector in the
+/// sidebar icon language, never the fire emoji (system
+/// emoji rendering breaks the style and differs per
+/// platform); shades are picked per theme so the icon
+/// reads on the raised bubble surface in dark and
+/// light. `center` is the icon slot centre; the flame
+/// is about 9 wide, 12.3 tall, spark inside the slot.
+pub fn draw_flame(painter: &egui::Painter, center: Pos2, dark: bool) {
+    let (outer, mid, core, spark) = if dark {
+        (
+            Color32::from_rgb(232, 84, 16),
+            Color32::from_rgb(248, 140, 24),
+            Color32::from_rgb(255, 208, 84),
+            Color32::from_rgb(255, 176, 64),
+        )
+    } else {
+        (
+            Color32::from_rgb(208, 72, 10),
+            Color32::from_rgb(236, 118, 16),
+            Color32::from_rgb(252, 192, 48),
+            Color32::from_rgb(232, 128, 20),
+        )
+    };
+    // Sample a cubic bezier chain (relative coords) into
+    // a filled path. egui fills paths as a fan from the
+    // first point, so every outline stays star-shaped
+    // from its tip; the side lick's fan spill lands
+    // inside the main body, same colour, so the union
+    // is exact.
+    fn sample(center: Pos2, seg: &[((f32, f32), (f32, f32), (f32, f32), (f32, f32))],
+              scale: f32, dx: f32, dy: f32) -> Vec<Pos2> {
+        let mut pts = Vec::new();
+        for (p0, p1, p2, p3) in seg {
+            for i in 0..12 {
+                let t = i as f32 / 12.0;
+                let u = 1.0 - t;
+                let x = u * u * u * p0.0
+                    + 3.0 * u * u * t * p1.0
+                    + 3.0 * u * t * t * p2.0
+                    + t * t * t * p3.0;
+                let y = u * u * u * p0.1
+                    + 3.0 * u * u * t * p1.1
+                    + 3.0 * u * t * t * p2.1
+                    + t * t * t * p3.1;
+                pts.push(Pos2::new(
+                    center.x + dx + x * scale,
+                    center.y + dy + y * scale,
+                ));
+            }
+        }
+        pts
+    }
+    // Main tongue: tip curls right, right belly, round
+    // base, left shoulder sweeping back to the tip.
+    let body = [
+        ((1.1, -6.2), (2.0, -3.8), (4.5, -1.6), (4.4, 1.6)),
+        ((4.4, 1.6), (4.3, 4.5), (2.5, 6.1), (0.0, 6.1)),
+        ((0.0, 6.1), (-2.7, 6.1), (-4.4, 4.3), (-4.2, 1.0)),
+        ((-4.2, 1.0), (-4.0, -1.8), (-1.2, -3.6), (1.1, -6.2)),
+    ];
+    // Side lick: smaller tip left of the main tip, the
+    // notch between them is what makes it read as fire
+    // rather than a droplet.
+    let lick = [
+        ((-3.1, -4.3), (-3.9, -2.0), (-4.7, -0.2), (-4.4, 2.0)),
+        ((-4.4, 2.0), (-4.1, 4.3), (-2.7, 5.7), (-1.0, 5.9)),
+        ((-1.0, 5.9), (-2.3, 3.4), (-2.7, 0.2), (-3.1, -4.3)),
+    ];
+    for (pts, fill) in [
+        (sample(center, &lick, 1.0, 0.0, 0.0), outer),
+        (sample(center, &body, 1.0, 0.0, 0.0), outer),
+        (sample(center, &body, 0.64, 0.2, 2.1), mid),
+        (sample(center, &body, 0.37, 0.3, 3.8), core),
+    ] {
+        painter.add(egui::Shape::convex_polygon(pts, fill, Stroke::NONE));
+    }
+    // Detached spark, up-right of the tip.
+    painter.circle_filled(Pos2::new(center.x + 4.35, center.y - 5.15), 0.7, spark);
+}
+
 /// THE back button (2.10.13): every back/return control in
 /// every window uses this one surface -- the Single "back to
 /// Wall" square button language: cell fill, raised on hover,

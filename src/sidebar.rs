@@ -73,7 +73,7 @@ pub(crate) fn theme_icon_button(
     let fg = if selected { pal.accent } else { pal.muted };
     theme::draw_theme_icon(&painter, mode, rect.center(), 18.0, fg, bg);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(label)
+        .hover_text(label)
         .clicked()
 }
 

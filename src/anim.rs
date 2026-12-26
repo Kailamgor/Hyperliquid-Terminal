@@ -22,7 +22,7 @@
 
 use crate::theme::Palette;
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, Vec2};
-use hyperliquid_terminal::model::{ease_out_cubic, firework_fade, OrbMotion};
+use hyperliquid_terminal::model::{beam_tail_len, ease_out_cubic, firework_fade, OrbMotion};
 
 fn rgba(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a.clamp(0.0, 255.0) as u8)
@@ -158,19 +158,19 @@ pub fn hold_surface(painter: &egui::Painter, rect: Rect, frac: f32, accent_borde
     );
 }
 
-/// Checking wave (2.9.48; slowed 2.10.23; random
-/// agitation 2.10.25, Yip: random agitation, rotation
-/// speed synchronised with the agitation). One trunk:
-/// `motion.agitation` (smooth seeded noise, model::
-/// OrbMotion) drives everything here -- orb rotation
-/// speed (integrated phase, 0.18..=0.72 rad/s, overall
-/// slow), wave amplitude / spatial frequency / travel
-/// speed, orb brightness and border breathing -- so the
-/// pill reads as one synchronised state. No calm->
-/// agitated ramp: agitation wanders randomly for the
-/// whole random 3-5s check. Libraries.dev placement:
-/// the wait is known >=3s, so the orb may show from the
-/// start; it never covers the label text.
+/// Checking wave (2.9.48; slowed 2.10.23; 2.10.30 back
+/// to slow-to-fast at Yip's request, replacing the
+/// 2.10.25 random agitation). One trunk:
+/// `motion.agitation` (monotonic smoothstep ramp over
+/// the check, model::OrbMotion) drives everything here
+/// -- orb rotation speed (integrated phase,
+/// 0.18..=0.72 rad/s), wave amplitude / spatial
+/// frequency / travel speed, orb brightness and the
+/// flowing border beam -- so the pill reads as one
+/// synchronised state gathering pace. Libraries.dev
+/// placement: the wait is known >=3s, so the orb may
+/// show from the start; beam rides the frame edge and
+/// never covers the label text.
 pub fn checking_wave(painter: &egui::Painter, rect: Rect, motion: &OrbMotion, pal: &Palette) {
     let p = painter.with_clip_rect(rect.shrink(1.0));
     let a = pal.accent;
@@ -207,15 +207,58 @@ pub fn checking_wave(painter: &egui::Painter, rect: Rect, motion: &OrbMotion, pa
     // integrated from speed(agitation) in OrbMotion.
     thinking_orb(painter, Pos2::new(rect.right() - 16.0, rect.center().y),
         8.0, motion, a);
-    // Border breathing on the same integrated wave phase,
-    // deeper when agitated, shallow when calm.
-    let breathe = 0.5 + 0.5 * motion.wave_phase.sin();
+    // Flowing border beam (2.10.30, Yip: the light ring
+    // laps several times, slow -> fast, with variation):
+    // head position is the integrated beam_laps (speed
+    // 0.30 -> 1.25 laps/s on the same ramp), tail
+    // stretches and brightens as it accelerates. It
+    // replaces the old border-breathing stroke -- one
+    // beam on the frame edge, label text untouched.
+    checking_beam(painter, rect, motion, a);
+}
+
+/// Checking flowing beam: border_beam_color geometry
+/// (arc-length rounded perimeter, radius 8, bloom
+/// layers) with ramp-driven head/tail/brightness.
+fn checking_beam(painter: &egui::Painter, rect: Rect, motion: &OrbMotion, color: Color32) {
+    let ag = motion.agitation.clamp(0.0, 1.0);
+    let frame = rect.shrink(0.75);
+    let radius = 8.0 - 0.75;
+    // Faint base frame, brightening with the ramp.
     painter.rect_stroke(
-        rect,
-        8.0,
-        Stroke::new(1.2_f32, rgba(a, 45.0 + (35.0 + 65.0 * ag) * breathe)),
+        frame,
+        radius,
+        Stroke::new(1.0_f32, rgba(color, 30.0 + 45.0 * ag)),
         StrokeKind::Inside,
     );
+    let head = motion.beam_laps.rem_euclid(1.0);
+    let tail_len = beam_tail_len(ag);
+    let bright = 0.55 + 0.45 * ag;
+    let steps = 44;
+    let mut prev: Option<Pos2> = None;
+    for i in 0..=steps {
+        let f = 1.0 - i as f32 / steps as f32; // 1 at head
+        let u = head - tail_len * (i as f32 / steps as f32);
+        let pos = rounded_perimeter_point(frame, radius, u);
+        if let Some(pr) = prev {
+            let g = f * f * (3.0 - 2.0 * f);
+            painter.line_segment([pr, pos],
+                Stroke::new(1.5 + 3.6 * g, rgba(color, 26.0 * g * bright)));
+            painter.line_segment([pr, pos],
+                Stroke::new(0.8 + 1.9 * g, rgba(color, 150.0 * g * bright)));
+            painter.line_segment([pr, pos],
+                Stroke::new(0.5 + 0.9 * g,
+                    rgba(blend(color, Color32::WHITE, 0.55), 215.0 * g * g * bright)));
+        }
+        prev = Some(pos);
+    }
+    // Head glow grows as it gathers pace.
+    let hp = rounded_perimeter_point(frame, radius, head);
+    let hs = 0.75 + 0.45 * ag;
+    painter.circle_filled(hp, 5.2 * hs, rgba(color, 42.0 * bright));
+    painter.circle_filled(hp, 3.0 * hs, rgba(color, 120.0 * bright));
+    painter.circle_filled(hp, 1.7 * hs,
+        rgba(blend(color, Color32::WHITE, 0.7), 245.0 * bright));
 }
 
 /// Deterministic pseudo-random in 0..1 from a seed (ConfettiKit
@@ -550,11 +593,10 @@ pub fn border_beam_color(painter: &egui::Painter, rect: Rect, time: f64, color: 
 /// meridian sweeping it, beside the Checking label. Only
 /// for waits >=2s (Checking runs a random 3-5s process,
 /// 2.10.23); dot size/alpha follow sphere depth.
-/// Rotation (2.10.25): phase integrated in OrbMotion
-/// from speed(agitation) -- random smooth agitation,
-/// more agitated spins faster, calmer slower, slow band
-/// 0.18..=0.72 rad/s overall; brightness follows the
-/// same agitation value.
+/// Rotation (2.10.30): phase integrated in OrbMotion
+/// from speed(agitation) -- slow-to-fast ramp over the
+/// check, slow band 0.18..=0.72 rad/s overall;
+/// brightness follows the same agitation value.
 pub fn thinking_orb(painter: &egui::Painter, center: Pos2, radius: f32, motion: &OrbMotion, color: Color32) {
     let ag = motion.agitation.clamp(0.0, 1.0);
     let rot = motion.phase;

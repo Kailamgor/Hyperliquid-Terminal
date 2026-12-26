@@ -5,9 +5,21 @@ use crate::*;
 
 impl App {
     pub(crate) fn is_live(&self) -> bool {
-        self.last_meta_ok
+        // Live = REST meta fresh OR WS trunk data inside
+        // 15s (2.10.35); both silent = STALE, honestly.
+        let meta_fresh = self.last_meta_ok
             .map(|t| t.elapsed() < Duration::from_secs(self.settings.refresh_secs * 2 + 30))
-            .unwrap_or(false)
+            .unwrap_or(false);
+        meta_fresh || self.ws_trunk_fresh()
+    }
+
+    pub(crate) fn ws_trunk_fresh(&self) -> bool {
+        self.ws_trunk_live
+            && !ws_data_stale(
+                self.ws_trunk_last_at
+                    .map(|t| now_ms() - t.elapsed().as_millis() as i64),
+                now_ms(),
+            )
     }
 
     pub(crate) fn request_meta(&mut self) {

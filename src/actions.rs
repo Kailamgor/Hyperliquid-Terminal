@@ -126,9 +126,21 @@ impl App {
             }
             Some(RowAction::Sort(mode)) => self.set_sort_mode(mode),
             Some(RowAction::OpenHl(coin)) => open_hl_page(&coin),
-            Some(RowAction::Pin(coin)) => {
-                self.picker_open = None;
-                self.open_coin_candle(coin);
+            Some(RowAction::Select(coin, _, idx)) => {
+                // Single click (2.10.31): select only.
+                // List selection follows the row; in the
+                // picker the highlight follows and the
+                // picker stays open for Enter / double
+                // click. Header refreshes to the coin.
+                if self.picker_open.is_some() {
+                    self.picker_sel = idx;
+                } else {
+                    self.list_sel = idx;
+                }
+                self.select_focus_coin(&coin);
+            }
+            Some(RowAction::OpenData(coin, _)) => {
+                self.open_coin_data(pick_scope, coin);
             }
             None => {}
         }
@@ -146,6 +158,11 @@ impl App {
         };
         if self.picker_open.is_some() {
             self.panel_opened_at = Instant::now();
+            // Panels are mutually exclusive (2.10.30):
+            // opening the picker closes the header menu,
+            // and hover-release starts unarmed.
+            self.header_menu = None;
+            self.picker_hover_armed = false;
         }
         self.picker_query.clear();
         self.picker_sel = 0;
@@ -166,6 +183,8 @@ impl App {
         } else {
             self.picker_open = Some(Scope::Hl);
             self.picker_watch = true;
+            self.header_menu = None;
+            self.picker_hover_armed = false;
             self.panel_opened_at = Instant::now();
             self.top48_wanted = true;
         }
@@ -197,6 +216,61 @@ impl App {
             self.on_scope_or_tf_changed();
         }
         self.open_coin_candle(coin);
+    }
+
+    /// Select a coin as focus without switching page
+    /// (2.10.31 single click; also card row jumps).
+    /// Coins beyond the Top-24 wall pool are pinned
+    /// after it so meta refreshes keep the focus --
+    /// the pinned-focus mechanism still serves the
+    /// full-ranking step / picker / ticker entries,
+    /// only the Pin menu item was deleted.
+    pub(crate) fn select_focus_coin(&mut self, coin: &str) {
+        if let Some(i) = self
+            .markets
+            .iter()
+            .take(WALL_COUNT)
+            .position(|m| m.coin == coin)
+        {
+            self.pinned_focus_coin = None;
+            self.markets.truncate(WALL_COUNT);
+            self.focus_idx = i;
+            self.wall_cursor = i;
+        } else {
+            self.pinned_focus_coin = Some(coin.to_string());
+            self.apply_pinned_focus();
+            if !self.candles.contains_key(coin) {
+                let pts = self.settings.points;
+                self.queue_candles(coin, pts, false);
+            }
+        }
+        self.chart_view.offset = 0;
+        self.last_switch = Instant::now();
+    }
+
+    /// Context menu item 3 (2.10.31): open the Data
+    /// page focused on this coin. Scope follows the
+    /// picked market like pick_coin; coin/TF state is
+    /// the shared Single trunk either way.
+    pub(crate) fn open_coin_data(&mut self, scope: Scope, coin: String) {
+        self.picker_open = None;
+        self.picker_query.clear();
+        let scope = if scope == Scope::Hl {
+            scope
+        } else if let Some(item) = self.all_markets.iter().find(|t| t.market.coin == coin) {
+            if item.source == scope { scope } else { item.source }
+        } else {
+            scope
+        };
+        self.top48_scope = scope;
+        self.list_watch_tab = false;
+        if self.scope != scope {
+            self.scope = scope;
+            self.pinned_focus_coin = Some(coin.clone());
+            self.on_scope_or_tf_changed();
+        }
+        self.select_focus_coin(&coin);
+        self.switch_view(View::Data);
     }
 
     /// Full volume ranking for the current 1/2/3 filter (2.9.22):
@@ -481,10 +555,10 @@ impl App {
             .map(|d| d.subsec_nanos())
             .unwrap_or(0);
         self.check_min_secs = 3.0 + (nanos % 2000) as f32 / 1000.0;
-        // Fresh random agitation path per check (2.10.25):
-        // seed from the same clock read, decorrelated from
-        // the duration draw.
-        self.check_orb = OrbMotion::new(nanos ^ 0x9E37_79B9);
+        // Slow-to-fast ramp over this check's duration
+        // (2.10.30): calm at the start, full pace by the
+        // time the result lands. No random agitation.
+        self.check_orb = OrbMotion::new(self.check_min_secs);
         self.pending_update = None;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -544,7 +618,7 @@ impl App {
             // back to zero on completion; the firework
             // overlay + its clearing repaint (frame.rs)
             // guarantee a clean presented frame after.
-            self.check_orb = OrbMotion::new(0x2_10_28);
+            self.check_orb = OrbMotion::new(4.0);
             self.version_hold_at = None;
             self.version_hold_fired = false;
         }
@@ -567,7 +641,89 @@ impl App {
     /// while on Data with that source enabled -- leaving
     /// Data disconnects them. Coin/source changes bump
     /// the generation, clear old data, resubscribe.
+    /// WS trunk (2.10.35): spawn once, keep the ctx
+    /// subscription set synced to the Wall Top-24 coins.
+    /// Skipped only for offline screenshot previews
+    /// (HLTERMINAL_SHOT_OFFLINE=1) so shots stay frozen.
+    pub(crate) fn ensure_ws_trunk(&mut self) {
+        if env_override("SHOT_OFFLINE").as_deref() == Some("1") {
+            return;
+        }
+        if self.ws_trunk_ctl.is_none() {
+            let (ctl_tx, ctl_rx) = std::sync::mpsc::channel::<Vec<String>>();
+            let g = self.ws_trunk_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            ws::spawn_trunk(self.tx.clone(), self.ws_trunk_gen.clone(), g, ctl_rx);
+            self.ws_trunk_ctl = Some(ctl_tx);
+        }
+        let want: Vec<String> = self
+            .markets
+            .iter()
+            .take(WALL_COUNT)
+            .map(|m| m.coin.clone())
+            .collect();
+        if want != self.ws_trunk_coins {
+            self.ws_trunk_coins = want.clone();
+            if let Some(ctl) = &self.ws_trunk_ctl {
+                let _ = ctl.send(want);
+            }
+        }
+    }
+
+    /// Render-first DB batch (2.10.35): WS-updated last
+    /// candles flush to the writer thread at most every
+    /// 5s; the markets snapshot at most every 60s. The
+    /// render path never waits on SQLite.
+    pub(crate) fn flush_ws_db(&mut self) {
+        let now = now_ms();
+        let last = self
+            .ws_db_flush_at
+            .map(|t| now - t.elapsed().as_millis() as i64)
+            .unwrap_or(0);
+        if ws_db_flush_due(last, now, !self.ws_dirty_candles.is_empty(), 5_000) {
+            self.ws_db_flush_at = Some(Instant::now());
+            let tf = self.tf.clone();
+            for (coin, candle) in self.ws_dirty_candles.drain() {
+                let _ = self.db_writer.send((coin, tf.clone(), vec![candle]));
+            }
+        }
+        let save_due = self
+            .ws_markets_save_at
+            .map(|t| t.elapsed() >= Duration::from_secs(60))
+            .unwrap_or(true);
+        if save_due && self.ws_trunk_live && !self.markets.is_empty() {
+            self.ws_markets_save_at = Some(Instant::now());
+            self.db.save_last_markets(self.scope, &self.markets);
+        }
+    }
+
+    /// Update the live last candle's close/high/low from
+    /// a WS price (window % moves in real time), only
+    /// when the last bar IS the current TF bar -- never
+    /// rewrite a closed bar. Marks the candle dirty for
+    /// the batched DB flush.
+    pub(crate) fn ws_touch_last_candle(&mut self, coin: &str, price: f64) {
+        if price <= 0.0 {
+            return;
+        }
+        let tf_ms = tf_millis(&self.tf);
+        let now = now_ms();
+        let bar_start = now - now.rem_euclid(tf_ms);
+        for map in [&mut self.candles, &mut self.focus_candles] {
+            if let Some(last) = map.get_mut(coin).and_then(|cs| cs.last_mut()) {
+                if last.ts == bar_start {
+                    last.close = price;
+                    last.high = last.high.max(price);
+                    last.low = if last.low > 0.0 { last.low.min(price) } else { price };
+                    let candle = last.clone();
+                    self.ws_dirty_candles.insert(coin.to_string(), candle);
+                }
+            }
+        }
+    }
+
     pub(crate) fn ensure_data_ws(&mut self, ctx: &egui::Context) {
+        self.ensure_ws_trunk();
+        self.flush_ws_db();
         // Preview seed (HLTERMINAL_OF_SEED=1): keep the
         // synthetic chips/panels frozen for screenshots;
         // live threads would overwrite seed status with
@@ -647,6 +803,34 @@ impl App {
                 self.of_ext_sub[i] = want;
             }
         }
+        // Liquidation feed (2.10.31; 2.10.32 strip):
+        // the Liq card is always in the bottom strip
+        // now, so subscribe while the Data page is open
+        // and the BN source is on -- the hover float
+        // must have prints the moment it opens, not
+        // start connecting then. Anything else (leave
+        // Data / BN off / Dock) disconnects.
+        {
+            let want_liq = if self.view == View::Data
+                && !self.mini
+                && self.of_sources[0].enabled
+            {
+                coin.clone()
+            } else {
+                None
+            };
+            if want_liq != self.liq_sub {
+                let g = self.liq_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                self.liq_prints.clear();
+                self.liq_note.clear();
+                self.liq_last_at = None;
+                self.liq_status = if want_liq.is_some() { 0 } else { 3 };
+                if let Some(c) = &want_liq {
+                    ws::spawn_liq(c.clone(), self.tx.clone(), self.liq_gen.clone(), g);
+                }
+                self.liq_sub = want_liq;
+            }
+        }
         if self.view == View::Data && !self.mini {
             // Heatmap samples at 100ms.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -701,10 +885,112 @@ impl App {
                                         })
                                     }).collect();
                                 }
+                                // Rank-change bubble trigger
+                                // (2.10.35): a coin whose rank
+                                // position changed vs the
+                                // previous snapshot keeps its
+                                // corner bubbles up for 15
+                                // minutes (re-change restarts
+                                // it); unchanged rank (-- ) and
+                                // first sighting (no baseline,
+                                // —) never trigger. Persisted
+                                // throttled like the anomaly
+                                // log; heartbeat prunes expired.
+                                {
+                                    let prev = self.ticker_hist.back()
+                                        .map(|(_, m)| m.clone());
+                                    let mut triggered = false;
+                                    if let Some(prev) = &prev {
+                                        for (coin, (rank, _)) in &snap {
+                                            if rank_trigger_record(
+                                                &mut self.rank_triggers,
+                                                coin,
+                                                prev.get(coin).map(|(r, _)| *r),
+                                                *rank,
+                                                now,
+                                            ) {
+                                                triggered = true;
+                                            }
+                                        }
+                                    }
+                                    let before = self.rank_triggers.len();
+                                    self.rank_triggers.retain(|_, at| {
+                                        rank_trigger_active(Some(*at), now)
+                                    });
+                                    let pruned = self.rank_triggers.len() != before;
+                                    let since_save = self
+                                        .rank_trigger_saved_at
+                                        .map(|t| t.elapsed())
+                                        .unwrap_or(Duration::from_secs(3600));
+                                    if (triggered && since_save >= Duration::from_secs(5))
+                                        || ((triggered || pruned)
+                                            && since_save >= Duration::from_secs(60))
+                                    {
+                                        let text = rank_trigger_serialize(
+                                            &self.rank_triggers, now);
+                                        self.db.set_setting(
+                                            "wall_rank_trigger_15m", &text);
+                                        self.rank_trigger_saved_at =
+                                            Some(Instant::now());
+                                    }
+                                }
                                 self.ticker_hist.push_back((now, snap));
                                 while self.ticker_hist.front()
                                     .map(|(ts, _)| now - ts > 90_000).unwrap_or(false) {
                                     self.ticker_hist.pop_front();
+                                }
+                                // Wall corner badge B (2.10.33):
+                                // count 1m anomalies (|move| >=
+                                // 0.30%, same signal/threshold as
+                                // the glow frame) into the 90m
+                                // log -- one count per minute
+                                // bucket, expired events pruned,
+                                // persisted to the settings kv
+                                // with throttled writes (new
+                                // event: at most every 5s;
+                                // heartbeat/prune: every 60s;
+                                // never per frame/refresh).
+                                if self.anomaly_since_ms.is_none() {
+                                    self.anomaly_since_ms = Some(now);
+                                }
+                                let mut new_event = false;
+                                for (coin, (_, mv)) in &self.ticker_signals {
+                                    if mv.abs() >= ANOMALY_MOVE_PCT {
+                                        let ev = self
+                                            .anomaly_events
+                                            .entry(coin.clone())
+                                            .or_default();
+                                        if anomaly_record(ev, now) {
+                                            new_event = true;
+                                        }
+                                    }
+                                }
+                                let mut pruned = false;
+                                self.anomaly_events.retain(|_, ev| {
+                                    if anomaly_prune(ev, now) {
+                                        pruned = true;
+                                    }
+                                    !ev.is_empty()
+                                });
+                                if new_event || pruned {
+                                    self.anomaly_dirty = true;
+                                }
+                                let since_save = self
+                                    .anomaly_saved_at
+                                    .map(|t| t.elapsed())
+                                    .unwrap_or(Duration::from_secs(3600));
+                                if (new_event && since_save >= Duration::from_secs(5))
+                                    || since_save >= Duration::from_secs(60)
+                                {
+                                    let text = anomaly_serialize(
+                                        &self.anomaly_events,
+                                        self.anomaly_since_ms,
+                                        now,
+                                        now,
+                                    );
+                                    self.db.set_setting("wall_anomaly_90m", &text);
+                                    self.anomaly_saved_at = Some(Instant::now());
+                                    self.anomaly_dirty = false;
                                 }
                                 self.ticker = ticker;
                             }
@@ -865,6 +1151,174 @@ impl App {
                         }
                     }
                 }
+                Msg::WsTrunkStatus { live, note } => {
+                    self.ws_trunk_live = live;
+                    if live {
+                        self.ws_trunk_last_at = Some(Instant::now());
+                    } else if !note.is_empty() {
+                        // Honest down state in the status
+                        // line; STALE takes over after 15s
+                        // of silence (is_live).
+                        self.status_msg = format!("WS {note}");
+                    }
+                }
+                Msg::WsMids(mids) => {
+                    // Render-first: apply immediately.
+                    // Wall Top-24 coins skip mids -- their
+                    // activeAssetCtx mark is authoritative.
+                    self.ws_trunk_live = true;
+                    self.ws_trunk_last_at = Some(Instant::now());
+                    let map: HashMap<&str, f64> =
+                        mids.iter().map(|(c, px)| (c.as_str(), *px)).collect();
+                    for m in self.markets.iter_mut() {
+                        if !self.ws_trunk_coins.contains(&m.coin) {
+                            if let Some(px) = map.get(m.coin.as_str()) {
+                                m.price = *px;
+                            }
+                        }
+                    }
+                    for item in self.all_markets.iter_mut()
+                        .chain(self.ticker.iter_mut())
+                        .chain(self.top48_lists.iter_mut().flatten())
+                    {
+                        if let Some(px) = map.get(item.market.coin.as_str()) {
+                            item.market.price = *px;
+                        }
+                    }
+                    let touched: Vec<(String, f64)> = mids
+                        .into_iter()
+                        .filter(|(c, _)| self.candles.contains_key(c))
+                        .collect();
+                    for (coin, px) in touched {
+                        self.ws_touch_last_candle(&coin, px);
+                    }
+                }
+                Msg::WsCtx(ticks) => {
+                    // Render-first ctx batch (<=10/s from
+                    // the coalescing WS thread): markets,
+                    // last-candle close (window %), 1m
+                    // anomaly detection and live ranking
+                    // all update now; DB follows batched.
+                    self.ws_trunk_live = true;
+                    self.ws_trunk_last_at = Some(Instant::now());
+                    let now = now_ms();
+                    if self.anomaly_since_ms.is_none() {
+                        self.anomaly_since_ms = Some(now);
+                    }
+                    let mut new_event = false;
+                    for tick in &ticks {
+                        for m in self.markets.iter_mut() {
+                            if m.coin == tick.coin {
+                                apply_ctx_tick(m, tick);
+                            }
+                        }
+                        for item in self.all_markets.iter_mut()
+                            .chain(self.ticker.iter_mut())
+                            .chain(self.top48_lists.iter_mut().flatten())
+                        {
+                            if item.market.coin == tick.coin {
+                                apply_ctx_tick(&mut item.market, tick);
+                            }
+                        }
+                        self.ws_touch_last_candle(&tick.coin, tick.mark);
+                        // 1m anomaly from the live price
+                        // ring (same 0.30% threshold and
+                        // minute-bucket dedup as REST).
+                        let hist = self.ws_price_hist.entry(tick.coin.clone()).or_default();
+                        if hist.back().map(|(ts, _)| now - ts >= 1_000).unwrap_or(true) {
+                            hist.push_back((now, tick.mark));
+                        }
+                        while hist.front().map(|(ts, _)| now - ts > 90_000).unwrap_or(false) {
+                            hist.pop_front();
+                        }
+                        if let Some(mv) = move_1m_pct(hist, now, tick.mark) {
+                            let sig = self.ticker_signals
+                                .entry(tick.coin.clone()).or_insert((0, 0.0));
+                            sig.1 = mv;
+                            if mv.abs() >= ANOMALY_MOVE_PCT {
+                                let ev = self.anomaly_events
+                                    .entry(tick.coin.clone()).or_default();
+                                if anomaly_record(ev, now) {
+                                    new_event = true;
+                                }
+                            }
+                        }
+                    }
+                    if new_event {
+                        self.anomaly_dirty = true;
+                        let since_save = self.anomaly_saved_at
+                            .map(|t| t.elapsed())
+                            .unwrap_or(Duration::from_secs(3600));
+                        if since_save >= Duration::from_secs(5) {
+                            let text = anomaly_serialize(
+                                &self.anomaly_events, self.anomaly_since_ms, now, now);
+                            self.db.set_setting("wall_anomaly_90m", &text);
+                            self.anomaly_saved_at = Some(Instant::now());
+                            self.anomaly_dirty = false;
+                        }
+                    }
+                    // Live ranking: re-sort the Wall
+                    // segment by WS day volume at most
+                    // every 5s (cells do not jitter per
+                    // tick); focus/cursor follow their
+                    // coin; position changes (re)start
+                    // the 15-minute bubble trigger.
+                    let rerank_due = self.ws_rerank_at
+                        .map(|t| t.elapsed() >= Duration::from_secs(5))
+                        .unwrap_or(true);
+                    if rerank_due && !self.wall_watch && self.markets.len() > 1 {
+                        self.ws_rerank_at = Some(Instant::now());
+                        let n = self.markets.len().min(WALL_COUNT);
+                        let order = live_rank_order(&self.markets[..n]);
+                        if order.iter().enumerate().any(|(i, &o)| i != o) {
+                            let prev_pos: HashMap<String, usize> = self.markets[..n]
+                                .iter().enumerate()
+                                .map(|(i, m)| (m.coin.clone(), i + 1))
+                                .collect();
+                            let focus_coin = self.markets
+                                .get(self.focus_idx).map(|m| m.coin.clone());
+                            let cursor_coin = self.markets
+                                .get(self.wall_cursor).map(|m| m.coin.clone());
+                            let seg: Vec<Market> = order.iter()
+                                .map(|&o| self.markets[o].clone()).collect();
+                            self.markets[..n].clone_from_slice(&seg);
+                            if let Some(c) = focus_coin {
+                                if let Some(i) = self.markets.iter().position(|m| m.coin == c) {
+                                    self.focus_idx = i;
+                                }
+                            }
+                            if let Some(c) = cursor_coin {
+                                if let Some(i) = self.markets.iter().position(|m| m.coin == c) {
+                                    self.wall_cursor = i;
+                                }
+                            }
+                            let mut triggered = false;
+                            for (i, m) in self.markets[..n].iter().enumerate() {
+                                if rank_trigger_record(
+                                    &mut self.rank_triggers,
+                                    &m.coin,
+                                    prev_pos.get(&m.coin).copied(),
+                                    i + 1,
+                                    now,
+                                ) {
+                                    triggered = true;
+                                }
+                            }
+                            if triggered {
+                                let since_save = self.rank_trigger_saved_at
+                                    .map(|t| t.elapsed())
+                                    .unwrap_or(Duration::from_secs(3600));
+                                if since_save >= Duration::from_secs(5) {
+                                    let text = rank_trigger_serialize(
+                                        &self.rank_triggers, now);
+                                    self.db.set_setting("wall_rank_trigger_15m", &text);
+                                    self.rank_trigger_saved_at = Some(Instant::now());
+                                }
+                            }
+                        }
+                    }
+                    self.flush_ws_db();
+                }
                 Msg::WsCandle { coin, tf, candle } => {
                     if tf == self.tf {
                         for map in [&mut self.focus_candles, &mut self.candles] {
@@ -950,6 +1404,26 @@ impl App {
                         // fresh source exists -- never live.
                     }
                 }
+                Msg::WsLiq { coin, print } => {
+                    if coin == self.of_coin && self.liq_sub.as_deref() == Some(coin.as_str()) {
+                        self.liq_prints.push_back(print);
+                        while self.liq_prints.len() > 500 {
+                            self.liq_prints.pop_front();
+                        }
+                        self.liq_status = 1;
+                        self.liq_note.clear();
+                        self.liq_last_at = Some(Instant::now());
+                    }
+                }
+                Msg::LiqStatus { coin, status, note } => {
+                    if self.liq_sub.as_deref() == Some(coin.as_str()) {
+                        self.liq_status = status;
+                        self.liq_note = note;
+                        if status == 1 {
+                            self.liq_last_at = Some(Instant::now());
+                        }
+                    }
+                }
                 Msg::UpdateCheck(result) => {
                     let too_fast = self.check_started
                         .map(|s| s.elapsed().as_secs_f32() < self.check_min_secs)
@@ -992,6 +1466,8 @@ impl App {
         self.pending_letter = None;
         self.picker_open = Some(Scope::Hl);
         self.picker_watch = false;
+        self.header_menu = None;
+        self.picker_hover_armed = false;
         self.picker_query = query;
         self.picker_sel = 0;
         self.picker_scroll_to_sel = true;

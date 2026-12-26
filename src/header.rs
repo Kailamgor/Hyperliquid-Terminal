@@ -198,6 +198,10 @@ impl App {
         if self.header_menu == Some(kind) {
             self.header_menu = None;
         } else {
+            // Panels mutually exclusive (2.10.30): opening
+            // a header dropdown releases the coin picker.
+            self.picker_open = None;
+            self.picker_hover_armed = false;
             self.header_menu = Some(kind);
             self.header_menu_anchor = Some(anchor);
             self.panel_opened_at = Instant::now();
@@ -429,7 +433,7 @@ impl App {
                         egui::Button::new(RichText::new(label).strong().size(13.0))
                             .min_size(Vec2::new(box_w, 38.0)),
                     )
-                    .on_hover_text(if self.settings.lang == Lang::Zh {
+                    .hover_text(if self.settings.lang == Lang::Zh {
                         "撳開選幣列表／滾輪全排名循環轉幣"
                     } else {
                         "Click: coin list / wheel: loop full ranking"
@@ -538,6 +542,9 @@ impl App {
                 let steps = self.zone_side_wheel(ui, box3.response.rect, 3, pal);
                 self.apply_zone_steps(3, steps);
             });
+            // Header panel bottom (incl. its 10px bottom
+            // margin): picker opens below this (2.10.30).
+            self.header_bottom_y = ui.cursor().top() + 10.0;
             return;
         }
         // ---- Row 1: coin + price + 24h stats ----
@@ -559,7 +566,7 @@ impl App {
                     egui::Button::new(RichText::new(coin_label).strong().size(15.0))
                         .min_size(Vec2::new(170.0, 32.0)),
                 )
-                .on_hover_text(if self.settings.lang == Lang::Zh {
+                .hover_text(if self.settings.lang == Lang::Zh {
                     "撳開選幣列表／滾輪全排名循環轉幣"
                 } else {
                     "Click: coin list / wheel: loop full ranking"
@@ -585,7 +592,7 @@ impl App {
                         )
                         .min_size(Vec2::new(34.0, 32.0)),
                     )
-                    .on_hover_text(if starred {
+                    .hover_text(if starred {
                         texts.remove_watch
                     } else {
                         texts.add_watch
@@ -772,7 +779,7 @@ impl App {
                     egui::Button::new(RichText::new(mlabel).strong().size(13.5))
                         .min_size(Vec2::new(128.0, 28.0)),
                 )
-                .on_hover_text(if zh {
+                .hover_text(if zh {
                     "撳開列表揀市場／滾輪轉市場（1/2/3/4）"
                 } else {
                     "Click: pick market / wheel: market (1/2/3/4)"
@@ -793,7 +800,7 @@ impl App {
                     )
                     .min_size(Vec2::new(92.0, 28.0)),
                 )
-                .on_hover_text(if zh {
+                .hover_text(if zh {
                     "撳開列表揀 TF／滾輪轉 TF（T）"
                 } else {
                     "Click: pick timeframe / wheel: timeframe (T)"
@@ -819,7 +826,7 @@ impl App {
                         )
                         .min_size(Vec2::new(104.0, 28.0)),
                     )
-                    .on_hover_text(if zh {
+                    .hover_text(if zh {
                         "撳開列表揀蠟燭數／滾輪 ±1 支"
                     } else {
                         "Click: pick candles / wheel: +-1 candle"
@@ -847,7 +854,7 @@ impl App {
                         )
                         .min_size(Vec2::new(104.0, 28.0)),
                     )
-                    .on_hover_text(if zh {
+                    .hover_text(if zh {
                         "撳開列表揀折點／滾輪上−10下+10"
                     } else {
                         "Click: pick points / wheel up-10 down+10"
@@ -861,7 +868,9 @@ impl App {
                 }
             }
         });
+        // Header panel bottom (incl. its 10px bottom
+        // margin): picker opens below this (2.10.30).
+        self.header_bottom_y = ui.cursor().top() + 10.0;
     }
 
 }
-

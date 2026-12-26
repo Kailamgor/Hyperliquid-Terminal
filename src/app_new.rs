@@ -156,12 +156,57 @@ impl App {
                 of_mask = m;
             }
         }
+        // Data-page card strip (2.10.32): only the cell
+        // order persists (data_card_order); all six
+        // cards are always in the bottom strip and the
+        // trio keeps full height. The 2.10.31 keys
+        // data_cards / data_card_density are not read
+        // any more -- stale mask/density values can
+        // neither hide a cell nor break the strip. Bad
+        // order values fall back to the default order.
+        // Env DATA_CARD_ORDER overrides for screenshots;
+        // DATA_HOVER=liq|cvd|oi|trades|screener|funding
+        // pins that card's float open for preview shots.
+        let mut data_cards = hyperliquid_terminal::model::DataCardLayout::from_db(
+            db.get_setting("data_card_order").as_deref(),
+        );
+        if let Some(v) = env_override("DATA_CARD_ORDER") {
+            data_cards.order =
+                hyperliquid_terminal::model::DataCardLayout::parse_order(Some(&v));
+        }
+        let data_hover_pin = env_override("DATA_HOVER")
+            .and_then(|v| hyperliquid_terminal::model::DataCard::from_key(&v));
         let of_alpha_pct = env_override("OF_ALPHA")
             .and_then(|v| v.parse::<i64>().ok())
             .or_else(|| db.get_setting("of_alpha_pct").and_then(|v| v.parse::<i64>().ok()))
             .map(hyperliquid_terminal::model::clamp_of_alpha_pct)
             .unwrap_or(85);
         let start_maximized = settings.start_maximized;
+        // Wall corner badge B (2.10.33): restore the 90m
+        // 1m-anomaly log from the settings kv. In-window
+        // events survive the restart; coverage keeps its
+        // original start only across a quick restart (a
+        // longer gap restarts the "*" warming mark --
+        // detection was off while closed).
+        let (anomaly_events, anomaly_since_ms) = {
+            let now = now_ms();
+            let (events, since, last) = db
+                .get_setting("wall_anomaly_90m")
+                .map(|text| hyperliquid_terminal::model::anomaly_parse(&text, now))
+                .unwrap_or_default();
+            let since =
+                hyperliquid_terminal::model::anomaly_restore_coverage(since, last, now);
+            (events, since)
+        };
+        // Rank-change bubble triggers (2.10.35): restore
+        // unexpired 15-minute triggers from the settings
+        // kv; expired ones were dropped at parse.
+        let rank_triggers = db
+            .get_setting("wall_rank_trigger_15m")
+            .map(|text| {
+                hyperliquid_terminal::model::rank_trigger_parse(&text, now_ms())
+            })
+            .unwrap_or_default();
         let mut app = App {
             db,
             settings,
@@ -186,6 +231,16 @@ impl App {
             focus_candles: HashMap::new(),
             ws_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             ws_sub: None,
+            ws_trunk_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            ws_trunk_ctl: None,
+            ws_trunk_coins: Vec::new(),
+            ws_trunk_live: false,
+            ws_trunk_last_at: None,
+            ws_price_hist: HashMap::new(),
+            ws_dirty_candles: HashMap::new(),
+            ws_db_flush_at: None,
+            ws_rerank_at: None,
+            ws_markets_save_at: None,
             of_coin: String::new(),
             of_sources: [
                 OfSourceState::new(of_mask[0]),
@@ -202,6 +257,18 @@ impl App {
                 std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             ],
             of_ext_sub: [None, None, None],
+            data_cards,
+            data_hover: hyperliquid_terminal::model::CardHover::default(),
+            data_hover_pin,
+            oi_coin: String::new(),
+            oi_hist: std::collections::VecDeque::new(),
+            oi_last_sample: None,
+            liq_prints: std::collections::VecDeque::new(),
+            liq_status: 3,
+            liq_note: String::new(),
+            liq_last_at: None,
+            liq_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            liq_sub: None,
             focus_fetched_at: HashMap::new(),
             focus_attempt_at: HashMap::new(),
             daily_hl: HashMap::new(),
@@ -264,6 +331,12 @@ impl App {
             ticker_hovered: false,
             ticker_hist: std::collections::VecDeque::new(),
             ticker_signals: HashMap::new(),
+            anomaly_events,
+            anomaly_since_ms,
+            anomaly_saved_at: None,
+            anomaly_dirty: false,
+            rank_triggers,
+            rank_trigger_saved_at: None,
             db_writer,
             pending_focus_coin: None,
             grid_capacity_mode: GridMode::Wall24,
@@ -349,7 +422,21 @@ impl App {
             firework: None,
             check_started: None,
             check_min_secs: 2.5,
-            check_orb: OrbMotion::new(0x2_10_25),
+            check_orb: {
+                // Preview hook (2.10.30): HLTERMINAL_CHECK_PROGRESS
+                // 0..1 seeds the slow-to-fast ramp so early/late
+                // checking frames can be screenshot-verified.
+                let mut orb = OrbMotion::new(4.0);
+                if let Some(p) = env_override("CHECK_PROGRESS")
+                    .and_then(|v| v.parse::<f32>().ok())
+                {
+                    let target = p.clamp(0.0, 1.0) * 4.0;
+                    while orb.elapsed < target {
+                        orb.advance((target - orb.elapsed).min(0.1));
+                    }
+                }
+                orb
+            },
             pending_update: None,
             dock_landed: false,
             dock_pin_tries: 0,
@@ -392,6 +479,8 @@ impl App {
                 _ => None,
             },
             header_menu_anchor: None,
+            header_bottom_y: 0.0,
+            picker_hover_armed: false,
         };
         // Offline preview seed (2.9.45, env-gated): with no
         // network the ticker/list/dock pools never arrive, so
@@ -549,6 +638,33 @@ impl App {
                     px = close;
                 }
                 app.focus_candles.insert(m.coin.clone(), cs);
+            }
+            // Card preview seed (2.10.31): synthetic
+            // liquidation prints + OI session samples so
+            // the six-card screenshot shows every card
+            // populated. Cards label this 合成預覽 /
+            // synthetic preview while OF_SEED is on; the
+            // live path only ever shows real forceOrder
+            // prints and real HL meta samples.
+            app.liq_status = 1;
+            app.liq_last_at = Some(Instant::now());
+            for j in 0..9i64 {
+                app.liq_prints.push_back(hyperliquid_terminal::model::LiqPrint {
+                    ts: now - 240_000 + j * 27_000,
+                    px: mid + (rnd() - 0.5) * bucket * 10.0,
+                    sz: 0.4 + rnd() * rnd() * 14.0,
+                    long_liquidated: rnd() > 0.42,
+                });
+            }
+            {
+                let base_oi = if m.open_interest > 0.0 { m.open_interest } else { 12_000.0 };
+                app.oi_coin = m.coin.clone();
+                for j in 0..60i64 {
+                    let drift = 1.0 + (j as f64 / 60.0) * 0.018 + (rnd() - 0.5) * 0.004;
+                    let oi = base_oi * drift;
+                    app.oi_hist.push_back((now - (59 - j) * 5_000, oi * mid, oi));
+                }
+                app.oi_last_sample = Some(Instant::now());
             }
         }
         app

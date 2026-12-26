@@ -707,7 +707,7 @@ impl App {
                     );
                     let resp = ui
                         .interact(br, egui::Id::new(("title-btn", i)), egui::Sense::click())
-                        .on_hover_text(tips[i as usize]);
+                        .hover_text(tips[i as usize]);
                     if resp.hovered() {
                         painter.rect_filled(br, 0.0, if i == 2 { pal.down } else { pal.hover_bg });
                     }
