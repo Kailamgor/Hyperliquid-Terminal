@@ -944,6 +944,58 @@ pub fn list_columns(width: f32) -> ListColumns {
     }
 }
 
+/// List rank-move column (2.10.38, Yip: "頭48 排名變動顯示
+/// 在list上面"): the Top-48 24h-volume rank change vs ~1m
+/// ago, shown beside the rank on the List page. Same source
+/// as the ticker tape / hover card signal (ticker_signals,
+/// meta snapshots ~55-90s apart, zero extra fetch); the
+/// rank printed on List rows is the same combined ranking,
+/// so the delta always matches the # beside it. Only the
+/// current Top 48 carries a value: a coin that just climbed
+/// in has no ~1m-ago Top-48 baseline (NoBaseline, "—"), a
+/// coin that dropped out (rank > 48) shows nothing rather
+/// than a stale move, and an unchanged rank is Flat ("--",
+/// Yip's 2.10.34 convention). |delta| >= 3 is emphasised
+/// (full up/down colour); smaller moves stay muted, the
+/// same noise filter the ticker capsule uses.
+pub const RANK_MOVE_TOP: usize = 48;
+pub const RANK_MOVE_EMPHASIS: i32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RankMove {
+    /// Rank 0 (unranked placeholder) or below the Top 48:
+    /// render nothing.
+    OutsideTop48,
+    /// Inside the Top 48 but no ~1m-ago baseline yet
+    /// (startup, or just climbed in): render "—".
+    NoBaseline,
+    /// Baseline exists and the rank did not move: "--".
+    Flat,
+    /// Climbed (+) or dropped (-) this many places.
+    Moved(i32),
+}
+
+/// Rank delta vs the baseline snapshot: positive = climbed
+/// (old rank number bigger than the new one).
+pub fn rank_delta(old_rank: usize, new_rank: usize) -> i32 {
+    old_rank as i32 - new_rank as i32
+}
+
+pub fn rank_move(rank: usize, delta: Option<i32>) -> RankMove {
+    if rank == 0 || rank > RANK_MOVE_TOP {
+        return RankMove::OutsideTop48;
+    }
+    match delta {
+        None => RankMove::NoBaseline,
+        Some(0) => RankMove::Flat,
+        Some(d) => RankMove::Moved(d),
+    }
+}
+
+pub fn rank_move_emphasised(delta: i32) -> bool {
+    delta.abs() >= RANK_MOVE_EMPHASIS
+}
+
 /// Top-48 picker search: case-insensitive substring on the full
 /// coin id (so "ant" and "xyz:" both match xyz:ANT). Empty = all.
 pub fn ticker_matches(item: &TickerItem, query: &str) -> bool {
@@ -2730,417 +2782,15 @@ pub fn click_intent(clicked: bool, double_clicked: bool) -> u8 {
     }
 }
 
-/// Wall corner badges (2.10.33, Yip: "wall 24h 排名變動
-/// 右上角 小圓角顯示 1m 異動 90m次數 累計 小圓角顯示";
-/// display narrowed in 2.10.34, Yip: "懸浮 選定 才出現
-/// 0 不出現 排名 不轉動 -- 表示"; restyled 2.10.35, Yip:
-/// "泡泡懸浮在框線右上角 1m 異動跟隨出現 懸浮出現
-/// 🔥x2 排行 懸浮出現 右上角排序 左到右 排名
-/// 🔼xx 🔽xx 圖標做好 跟風格"). Two floating bubbles
-/// in ONE row straddling the cell's top frame at the
-/// top-right corner -- rank bubble left, flame bubble
-/// right -- shown
-/// ONLY while that cell is hovered or selected (keyboard
-/// cursor / single-click focus, while its selection frame
-/// is still visible -- see wall_badge_selected); every
-/// other cell stays clean and reclaims the header space.
-///   A. 24h-volume rank move vs ~1m ago (the existing
-///      ticker signal, zero extra fetch): drawn triangle
-///      + n (theme::draw_rank_triangle, never an emoji or
-///      font glyph), "--"
-///      when the rank did not move (delta 0), "—" when
-///      there is no ~1m baseline yet (unknown is never
-///      dressed up as no-move); green/red emphasis only
-///      at |delta| >= 3, muted below that (noise filter,
-///      same threshold the ticker tape has used since
-///      2.10.12).
-///   B. Drawn flame (theme::draw_flame) + count of 1m
-///      price anomalies (|move| >= 0.30%,
-///      the existing threshold) in the trailing 90
-///      minutes: at most one count per minute bucket no
-///      matter how often meta refreshes, events older
-///      than 90m expire, persisted in the settings kv so
-///      a restart keeps the in-window count. A true zero
-///      hides the whole bubble (no "×0"); counts above zero
-///      show, carrying a "*" while the observed history
-///      is shorter than 90m (still accumulating -- never
-///      pretend a full 90m history exists). No detection
-///      coverage yet shows "—", distinct from the hidden
-///      true zero.
+/// 1m-anomaly threshold (2.10.37, Yip: ranking + heat
+/// statistics cancelled): |1m move| at or above this
+/// percent shows the 1m% text and the glowing warning
+/// frame on Wall cells and ticker capsules. It is a
+/// warning signal only -- the corner bubbles, the 90m
+/// anomaly count and the 15-minute rank-change trigger
+/// are deleted, with their DB keys no longer read or
+/// written (stale values in an old DB are ignored).
 pub const ANOMALY_MOVE_PCT: f32 = 0.30;
-pub const ANOMALY_WINDOW_MS: i64 = 90 * 60_000;
-
-/// Colour grade for a corner badge value; the wall maps
-/// these onto palette colours (up/down semantic, accent
-/// signal, plain text, muted).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PillTier {
-    Up,
-    Down,
-    Accent,
-    Text,
-    Muted,
-}
-
-/// Badge visibility (2.10.34 hover/selected gate, widened
-/// 2.10.35, Yip: "排名泡泡 變動時持續顯示15分鐘+懸浮
-/// 顯示 異動出現跟隨一齊出現 或 懸浮出現"): the bubble
-/// row appears while the cell is hovered, selected, OR
-/// inside its 15-minute rank-change trigger window. The
-/// flame bubble has no trigger of its own -- it follows
-/// the row (rank trigger or hover/selected) and still
-/// hides at a true zero count. Hover is the
-/// pointer resting on the cell itself (like the hover
-/// surface lift and crosshair pill, it lasts as long as
-/// the pointer stays); selection is gated separately by
-/// wall_badge_selected so a faded selection frame never
-/// leaves a lone badged cell on a clean Wall.
-pub fn wall_badge_visible(hovered: bool, selected: bool, triggered: bool) -> bool {
-    hovered || selected || triggered
-}
-
-/// Rank-change trigger window (2.10.35): from the moment
-/// a coin's 24h-volume rank position changes, its bubble
-/// row stays up for 15 minutes without hover; another
-/// change inside the window restarts the 15 minutes; with
-/// no new change it folds away and only hover/selected
-/// brings it back. Persisted in the settings kv
-/// ("wall_rank_trigger_15m") so an unexpired trigger
-/// survives a restart and an expired one does not.
-pub const RANK_TRIGGER_MS: i64 = 15 * 60_000;
-
-/// Record one rank observation: a position change against
-/// the previous snapshot (re)starts the trigger at
-/// `now_ms` and returns true. No previous snapshot (first
-/// sighting / no baseline, the "—" state) never triggers,
-/// and an unchanged rank (the "--" state) never triggers
-/// or extends an existing window.
-pub fn rank_trigger_record(
-    map: &mut std::collections::HashMap<String, i64>,
-    coin: &str,
-    prev_rank: Option<usize>,
-    rank: usize,
-    now_ms: i64,
-) -> bool {
-    match prev_rank {
-        Some(prev) if prev != rank => {
-            map.insert(coin.to_string(), now_ms);
-            true
-        }
-        _ => false,
-    }
-}
-
-/// True while `triggered_at` is inside the 15-minute
-/// window. Future stamps (clock skew beyond a small
-/// allowance handled at parse) do not count as active.
-pub fn rank_trigger_active(triggered_at: Option<i64>, now_ms: i64) -> bool {
-    match triggered_at {
-        Some(at) => now_ms >= at && now_ms - at < RANK_TRIGGER_MS,
-        None => false,
-    }
-}
-
-/// Serialise rank triggers for the settings kv: a "v1"
-/// header, then "coin<TAB>triggered_ms" per coin, expired
-/// entries omitted, coins sorted for stable output.
-pub fn rank_trigger_serialize(
-    map: &std::collections::HashMap<String, i64>,
-    now_ms: i64,
-) -> String {
-    let mut out = String::from("v1\n");
-    let mut coins: Vec<&String> = map.keys().collect();
-    coins.sort();
-    for coin in coins {
-        if rank_trigger_active(Some(map[coin]), now_ms) {
-            out.push_str(&format!("{coin}\t{}\n", map[coin]));
-        }
-    }
-    out
-}
-
-/// Parse the settings-kv rank triggers, tolerating any
-/// corruption: bad lines/numbers skipped, expired and
-/// far-future stamps dropped (2m clock-skew allowance,
-/// clamped to now so the window never runs long).
-pub fn rank_trigger_parse(
-    text: &str,
-    now_ms: i64,
-) -> std::collections::HashMap<String, i64> {
-    let mut map = std::collections::HashMap::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line == "v1" {
-            continue;
-        }
-        let Some((coin, stamp)) = line.split_once('\t') else {
-            continue;
-        };
-        let coin = coin.trim();
-        if coin.is_empty() {
-            continue;
-        }
-        if let Ok(ts) = stamp.trim().parse::<i64>() {
-            let ts = ts.min(now_ms);
-            if rank_trigger_active(Some(ts), now_ms)
-                && stamp.trim().parse::<i64>().map(|raw| raw - now_ms <= 120_000).unwrap_or(false)
-            {
-                map.insert(coin.to_string(), ts);
-            }
-        }
-    }
-    map
-}
-
-/// Whether the keyboard-cursor / single-click-selected
-/// cell counts as "selected" for badge display: only
-/// while its selection frame is visible (2.10.24 input
-/// recency: hold, then 0.3s fade, then gone). Once the
-/// frame has faded the badges go with it -- the Wall
-/// returns to clean, exactly as the frame does.
-pub fn wall_badge_selected(is_cursor: bool, selection_alpha: f32) -> bool {
-    is_cursor && selection_alpha > 0.01
-}
-
-/// Rank bubble content (2.10.35): (triangle direction --
-/// Some(true) up / Some(false) down / None for flat or
-/// unknown, which draw no triangle --, number text, tier).
-/// No move (delta 0) reads "--" (2.10.34); no baseline yet
-/// (None) reads "—" so unknown never poses as no-move.
-/// The triangle is drawn vector (theme::draw_rank_triangle),
-/// never the ▲/▼ glyph or an emoji.
-pub fn rank_bubble(delta: Option<i32>) -> (Option<bool>, String, PillTier) {
-    match delta {
-        Some(d) if d > 0 => (
-            Some(true),
-            format!("{d}"),
-            if d >= 3 { PillTier::Up } else { PillTier::Muted },
-        ),
-        Some(d) if d < 0 => (
-            Some(false),
-            format!("{}", -d),
-            if d <= -3 { PillTier::Down } else { PillTier::Muted },
-        ),
-        Some(_) => (None, "--".to_string(), PillTier::Muted),
-        None => (None, "\u{2014}".to_string(), PillTier::Muted),
-    }
-}
-
-/// Flame bubble content (2.10.35): (count text, tier), or
-/// None when the bubble must not be drawn at all. A true
-/// zero count hides the whole bubble (2.10.34: no "×0",
-/// warming or not) and the rank bubble then sits alone,
-/// right-aligned with no reserved gap. No detection
-/// coverage yet (count None) shows "—" beside the flame,
-/// distinct from the hidden true zero; warming appends
-/// "*" while observed history is under 90 minutes. The
-/// flame is drawn vector (theme::draw_flame), never the
-/// fire emoji.
-pub fn flame_bubble(
-    count: Option<usize>,
-    warming: bool,
-) -> Option<(String, PillTier)> {
-    let (value, tier) = match count {
-        Some(0) => return None,
-        None => ("\u{2014}".to_string(), PillTier::Muted),
-        Some(n) => (
-            format!("\u{00d7}{n}{}", if warming { "*" } else { "" }),
-            match n {
-                1..=4 => PillTier::Text,
-                _ => PillTier::Accent,
-            },
-        ),
-    };
-    Some((value, tier))
-}
-
-/// Corner-bubble geometry (2.10.35): one row straddling
-/// the cell's top frame at the top-right corner, rank
-/// bubble left of the flame bubble. Height 16 with the
-/// centre ON the top border line, so exactly half (8)
-/// floats above the cell -- the Wall grid gap is 8, so
-/// the bubble fills the gap and touches but never covers
-/// the cell above or its data; radius 8 is both the app
-/// frame radius and half the bubble height (full pill).
-/// The group's right edge overhangs the cell's right
-/// frame by 4 (half the 8 gap), so it never reaches the
-/// neighbouring cell; the bottom half ends 8 below the
-/// top frame, clear of the header-row glyphs (~11 down).
-/// `widths` are the measured bubble widths left-to-right;
-/// returns (x, y, w, h) per bubble in the same order. A
-/// single width (flame hidden at zero count) right-aligns
-/// alone -- no empty slot is reserved for the flame.
-pub const CORNER_BUBBLE_H: f32 = 16.0;
-pub const CORNER_BUBBLE_GAP: f32 = 6.0;
-pub const CORNER_BUBBLE_RIGHT_OVERHANG: f32 = 4.0;
-pub fn corner_bubble_rects(
-    cell_x: f32,
-    cell_y: f32,
-    cell_w: f32,
-    widths: &[f32],
-) -> Vec<(f32, f32, f32, f32)> {
-    let total: f32 = widths.iter().sum::<f32>()
-        + CORNER_BUBBLE_GAP * widths.len().saturating_sub(1) as f32;
-    let mut x = cell_x + cell_w + CORNER_BUBBLE_RIGHT_OVERHANG - total;
-    widths
-        .iter()
-        .map(|&w| {
-            let r = (x, cell_y - CORNER_BUBBLE_H / 2.0, w, CORNER_BUBBLE_H);
-            x += w + CORNER_BUBBLE_GAP;
-            r
-        })
-        .collect()
-}
-
-/// Drop events at or beyond the 90m horizon. Returns
-/// true when anything was removed.
-pub fn anomaly_prune(events: &mut std::collections::VecDeque<i64>, now_ms: i64) -> bool {
-    let before = events.len();
-    events.retain(|ts| now_ms - ts < ANOMALY_WINDOW_MS);
-    events.len() != before
-}
-
-/// Record one anomaly observation at `now_ms`: prunes
-/// expired events, then counts at most once per minute
-/// bucket (meta may refresh several times inside one
-/// minute; the same minute never double-counts).
-/// Returns true when a new event was added.
-pub fn anomaly_record(events: &mut std::collections::VecDeque<i64>, now_ms: i64) -> bool {
-    anomaly_prune(events, now_ms);
-    let bucket = now_ms.div_euclid(60_000);
-    if events.iter().any(|ts| ts.div_euclid(60_000) == bucket) {
-        return false;
-    }
-    events.push_back(now_ms);
-    true
-}
-
-/// Events inside the trailing 90m window (non-mutating).
-pub fn anomaly_count(events: &std::collections::VecDeque<i64>, now_ms: i64) -> usize {
-    events
-        .iter()
-        .filter(|ts| now_ms - **ts < ANOMALY_WINDOW_MS)
-        .count()
-}
-
-/// True while observed coverage is shorter than the
-/// 90m window (fresh start, or a restart after a gap):
-/// the count is still accumulating and wears "*".
-pub fn anomaly_warming(since_ms: Option<i64>, now_ms: i64) -> bool {
-    match since_ms {
-        Some(s) => now_ms - s < ANOMALY_WINDOW_MS,
-        None => true,
-    }
-}
-
-/// Coverage start after a restart: a quick restart
-/// (last heartbeat within 2 minutes) keeps the original
-/// coverage start; a longer gap means detection was off
-/// while closed, so coverage restarts now (events in
-/// the window are still kept and counted, but the "*"
-/// warming mark returns until 90m is observed again).
-pub fn anomaly_restore_coverage(
-    since_ms: Option<i64>,
-    last_seen_ms: Option<i64>,
-    now_ms: i64,
-) -> Option<i64> {
-    let since = since_ms?;
-    match last_seen_ms {
-        Some(last) if now_ms - last <= 120_000 => Some(since),
-        _ => Some(now_ms),
-    }
-}
-
-/// Serialise the anomaly log for the settings kv:
-/// a "v1 since=<ms> last=<ms>" header line, then one
-/// "coin<TAB>ts,ts,..." line per coin (coin names may
-/// contain ':' but never tab/comma). Expired events and
-/// empty coins are omitted; coins sorted for stable
-/// output.
-pub fn anomaly_serialize(
-    map: &std::collections::HashMap<String, std::collections::VecDeque<i64>>,
-    since_ms: Option<i64>,
-    last_seen_ms: i64,
-    now_ms: i64,
-) -> String {
-    let mut out = format!(
-        "v1 since={} last={}\n",
-        since_ms.unwrap_or(0),
-        last_seen_ms
-    );
-    let mut coins: Vec<&String> = map.keys().collect();
-    coins.sort();
-    for coin in coins {
-        let live: Vec<String> = map[coin]
-            .iter()
-            .filter(|ts| now_ms - **ts < ANOMALY_WINDOW_MS)
-            .map(|ts| ts.to_string())
-            .collect();
-        if !live.is_empty() {
-            out.push_str(&format!("{coin}\t{}\n", live.join(",")));
-        }
-    }
-    out
-}
-
-/// Parse the settings-kv anomaly log, tolerating any
-/// corruption: bad lines/numbers are skipped, duplicate
-/// minute buckets collapse, expired and far-future
-/// events drop, events sort ascending. Returns
-/// (events by coin, coverage since, last heartbeat).
-pub fn anomaly_parse(
-    text: &str,
-    now_ms: i64,
-) -> (
-    std::collections::HashMap<String, std::collections::VecDeque<i64>>,
-    Option<i64>,
-    Option<i64>,
-) {
-    let mut map: std::collections::HashMap<String, std::collections::VecDeque<i64>> =
-        std::collections::HashMap::new();
-    let mut since = None;
-    let mut last = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("v1 ") {
-            for part in rest.split_whitespace() {
-                if let Some(v) = part.strip_prefix("since=") {
-                    since = v.parse::<i64>().ok().filter(|s| *s > 0);
-                } else if let Some(v) = part.strip_prefix("last=") {
-                    last = v.parse::<i64>().ok().filter(|s| *s > 0);
-                }
-            }
-            continue;
-        }
-        let Some((coin, stamps)) = line.split_once('\t') else {
-            continue;
-        };
-        let coin = coin.trim();
-        if coin.is_empty() {
-            continue;
-        }
-        let mut buckets: Vec<i64> = Vec::new();
-        for part in stamps.split(',') {
-            if let Ok(ts) = part.trim().parse::<i64>() {
-                // In-window only; allow 2m of clock skew.
-                if now_ms - ts < ANOMALY_WINDOW_MS && ts - now_ms <= 120_000 {
-                    let bucket = ts.div_euclid(60_000);
-                    if !buckets.iter().any(|b| b.div_euclid(60_000) == bucket) {
-                        buckets.push(ts);
-                    }
-                }
-            }
-        }
-        if !buckets.is_empty() {
-            buckets.sort_unstable();
-            map.insert(coin.to_string(), buckets.into());
-        }
-    }
-    (map, since, last)
-}
 
 /// WS trunk ticks (2.10.35, Yip: "web socket 即時更新
 /// 渲染面數據 後續存db"): ONE Hyperliquid connection
@@ -3306,154 +2956,10 @@ pub fn ws_db_flush_due(last_flush_ms: i64, now_ms: i64, dirty: bool, interval_ms
 mod tests {
     use super::*;
 
-    #[test]
-    fn wall_badges_rank_bubble() {
-        // 2.10.35: drawn triangle direction + bare number,
-        // green/red emphasis at |d| >= 3, small moves muted.
-        assert_eq!(rank_bubble(Some(3)), (Some(true), "3".into(), PillTier::Up));
-        assert_eq!(rank_bubble(Some(-5)), (Some(false), "5".into(), PillTier::Down));
-        assert_eq!(rank_bubble(Some(2)).2, PillTier::Muted);
-        assert_eq!(rank_bubble(Some(-1)), (Some(false), "1".into(), PillTier::Muted));
-        // No move reads -- with NO triangle (2.10.34, two
-        // hyphens, never a 0 with an arrow); no baseline
-        // yet still reads \u{2014} so unknown never poses
-        // as no-move.
-        assert_eq!(rank_bubble(Some(0)), (None, "--".into(), PillTier::Muted));
-        assert_eq!(rank_bubble(None), (None, "\u{2014}".into(), PillTier::Muted));
-    }
 
-    #[test]
-    fn wall_badges_flame_bubble() {
-        // No coverage yet is \u{2014} beside the flame,
-        // distinct from a true zero.
-        assert_eq!(flame_bubble(None, true).unwrap().0, "\u{2014}");
-        // A true zero hides the whole bubble (2.10.34: no
-        // \u{00d7}0), warming or not.
-        assert_eq!(flame_bubble(Some(0), false), None);
-        assert_eq!(flame_bubble(Some(0), true), None);
-        // Warming history wears *; tiers rise with count.
-        assert_eq!(flame_bubble(Some(2), true).unwrap().0, "\u{00d7}2*");
-        assert_eq!(flame_bubble(Some(2), false).unwrap().0, "\u{00d7}2");
-        assert_eq!(flame_bubble(Some(1), false).unwrap().1, PillTier::Text);
-        assert_eq!(flame_bubble(Some(9), false).unwrap().1, PillTier::Accent);
-    }
 
-    #[test]
-    fn wall_badges_bubble_row_geometry() {
-        // 2.10.35: one row straddling the top frame at the
-        // top-right corner, rank left of flame. Cell at
-        // (100, 200) w=215 (wide) and w=185 (narrow 980px
-        // window, 4 cols); measured bubble widths ~34/38.
-        for cell_w in [215.0f32, 185.0] {
-            let rects = corner_bubble_rects(100.0, 200.0, cell_w, &[34.0, 38.0]);
-            assert_eq!(rects.len(), 2);
-            let (rank, flame) = (rects[0], rects[1]);
-            // Left-to-right order: rank first, flame second,
-            // fixed gap between, no overlap.
-            assert!(rank.0 + rank.2 < flame.0);
-            assert_eq!(flame.0 - (rank.0 + rank.2), CORNER_BUBBLE_GAP);
-            // Group right edge overhangs the right frame by
-            // 4 -- inside the 8px grid gap, never reaching
-            // the neighbouring cell (which starts 8 right).
-            assert_eq!(flame.0 + flame.2, 100.0 + cell_w + 4.0);
-            assert!(flame.0 + flame.2 < 100.0 + cell_w + 8.0);
-            // Centre ON the top frame: half above (8 = the
-            // grid gap, touching but never covering the cell
-            // above), half below (ends 8 under the frame,
-            // clear of header glyphs ~11 down).
-            for r in rects {
-                assert_eq!(r.1, 200.0 - CORNER_BUBBLE_H / 2.0);
-                assert_eq!(r.3, CORNER_BUBBLE_H);
-                assert_eq!(200.0 - r.1, 8.0);
-                assert_eq!(r.1 + r.3 - 200.0, 8.0);
-                // Fully inside the cell horizontally apart
-                // from the 4px right overhang.
-                assert!(r.0 >= 100.0);
-            }
-        }
-        // Zero count: flame hidden, rank bubble alone
-        // right-aligns at the same corner -- no empty slot.
-        let solo = corner_bubble_rects(100.0, 200.0, 215.0, &[34.0]);
-        assert_eq!(solo.len(), 1);
-        assert_eq!(solo[0].0 + solo[0].2, 100.0 + 215.0 + 4.0);
-        // No bubbles at all is an empty row, not a panic.
-        assert!(corner_bubble_rects(0.0, 0.0, 100.0, &[]).is_empty());
-    }
 
-    #[test]
-    fn wall_badges_hover_selected_or_triggered() {
-        // 2.10.35 gate: hovered OR selected OR inside the
-        // 15-minute rank-change trigger; none -> clean Wall.
-        assert!(wall_badge_visible(true, false, false));
-        assert!(wall_badge_visible(false, true, false));
-        assert!(wall_badge_visible(false, false, true));
-        assert!(!wall_badge_visible(false, false, false));
-        // Selected counts only while the selection frame
-        // is visible (2.10.24 fade): cursor cell with a
-        // faded frame shows no bubbles unless hovered or
-        // triggered; a non-cursor cell never counts.
-        assert!(wall_badge_selected(true, 1.0));
-        assert!(wall_badge_selected(true, 0.5));
-        assert!(!wall_badge_selected(true, 0.0));
-        assert!(!wall_badge_selected(true, 0.01));
-        assert!(!wall_badge_selected(false, 1.0));
-        assert!(!wall_badge_visible(false, wall_badge_selected(true, 0.0), false));
-        // Hover still shows after trigger expiry; trigger
-        // still shows after the selection frame fades.
-        assert!(wall_badge_visible(true, wall_badge_selected(true, 0.0), false));
-        assert!(wall_badge_visible(false, wall_badge_selected(true, 0.0), true));
-    }
 
-    #[test]
-    fn wall_badges_rank_trigger_15m() {
-        let t0 = 1_700_000_000_000i64;
-        let mut map = std::collections::HashMap::new();
-        // No baseline (first sighting, the \u{2014} state)
-        // never triggers; unchanged rank (the -- state)
-        // never triggers.
-        assert!(!rank_trigger_record(&mut map, "BTC", None, 1, t0));
-        assert!(!rank_trigger_record(&mut map, "BTC", Some(1), 1, t0));
-        assert!(map.is_empty());
-        // A rank change triggers: active for 15 minutes
-        // without hover, folds at exactly 15:00.
-        assert!(rank_trigger_record(&mut map, "ETH", Some(3), 2, t0));
-        assert!(rank_trigger_active(map.get("ETH").copied(), t0));
-        assert!(rank_trigger_active(
-            map.get("ETH").copied(), t0 + RANK_TRIGGER_MS - 1));
-        assert!(!rank_trigger_active(
-            map.get("ETH").copied(), t0 + RANK_TRIGGER_MS));
-        // Unchanged rank inside the window does NOT extend
-        // it; a fresh change restarts the 15 minutes.
-        assert!(!rank_trigger_record(
-            &mut map, "ETH", Some(2), 2, t0 + 10 * 60_000));
-        assert_eq!(map["ETH"], t0);
-        assert!(rank_trigger_record(
-            &mut map, "ETH", Some(2), 4, t0 + 10 * 60_000));
-        assert!(rank_trigger_active(
-            map.get("ETH").copied(), t0 + 10 * 60_000 + RANK_TRIGGER_MS - 1));
-        assert!(!rank_trigger_active(
-            map.get("ETH").copied(), t0 + 10 * 60_000 + RANK_TRIGGER_MS));
-        // Flame follows the row but a true zero still
-        // hides it; >0 shows beside the rank bubble.
-        assert_eq!(flame_bubble(Some(0), false), None);
-        assert!(flame_bubble(Some(2), false).is_some());
-        // Persistence: unexpired trigger survives a restart
-        // roundtrip, expired and garbage do not.
-        let text = rank_trigger_serialize(&map, t0 + 11 * 60_000);
-        let back = rank_trigger_parse(&text, t0 + 11 * 60_000);
-        assert_eq!(back["ETH"], t0 + 10 * 60_000);
-        let expired = rank_trigger_parse(&text, t0 + 26 * 60_000);
-        assert!(expired.is_empty());
-        let junk = format!(
-            "v1\nETH\t{}\nSOL\toops\n\t123\nDOGE no-tab\nXRP\t{}\n",
-            t0,
-            t0 + 3_600_000,
-        );
-        let back = rank_trigger_parse(&junk, t0 + 60_000);
-        assert_eq!(back.len(), 1);
-        assert_eq!(back["ETH"], t0);
-        assert!(rank_trigger_parse("", t0).is_empty());
-    }
 
     #[test]
     fn ws_trunk_parse_coalesce_and_apply() {
@@ -3526,82 +3032,8 @@ mod tests {
         assert!(!ws_db_flush_due(0, 60_000, false, 5_000));
     }
 
-    #[test]
-    fn wall_badges_minute_bucket_dedup_and_expiry() {
-        use std::collections::VecDeque;
-        let t0 = 1_700_000_040_000i64; // on a minute boundary
-        let mut ev: VecDeque<i64> = VecDeque::new();
-        assert!(anomaly_record(&mut ev, t0 + 5_000));
-        // Same minute, later refresh: never double-counts.
-        assert!(!anomaly_record(&mut ev, t0 + 45_000));
-        assert_eq!(anomaly_count(&ev, t0 + 45_000), 1);
-        // Next minute counts again.
-        assert!(anomaly_record(&mut ev, t0 + 65_000));
-        assert_eq!(anomaly_count(&ev, t0 + 65_000), 2);
-        // Exactly 90m after the first event it has expired.
-        let t1 = t0 + 5_000 + ANOMALY_WINDOW_MS;
-        assert_eq!(anomaly_count(&ev, t1), 1);
-        assert!(anomaly_prune(&mut ev, t1));
-        assert_eq!(ev.len(), 1);
-        // Recording after expiry prunes as it goes.
-        assert!(anomaly_record(&mut ev, t1 + 120_000));
-        assert_eq!(anomaly_count(&ev, t1 + 120_000), 1);
-    }
 
-    #[test]
-    fn wall_badges_warming_and_restore_coverage() {
-        let now = 1_700_000_000_000i64;
-        assert!(anomaly_warming(None, now));
-        assert!(anomaly_warming(Some(now - 10 * 60_000), now));
-        assert!(!anomaly_warming(Some(now - ANOMALY_WINDOW_MS), now));
-        // Quick restart keeps coverage; a gap restarts it.
-        let since = Some(now - 3_600_000);
-        assert_eq!(
-            anomaly_restore_coverage(since, Some(now - 30_000), now),
-            since
-        );
-        assert_eq!(
-            anomaly_restore_coverage(since, Some(now - 1_800_000), now),
-            Some(now)
-        );
-        assert_eq!(anomaly_restore_coverage(None, Some(now), now), None);
-        assert_eq!(anomaly_restore_coverage(since, None, now), Some(now));
-    }
 
-    #[test]
-    fn wall_badges_serialize_parse_roundtrip_and_garbage() {
-        use std::collections::{HashMap, VecDeque};
-        let now = 1_700_000_040_000i64;
-        let mut map: HashMap<String, VecDeque<i64>> = HashMap::new();
-        map.insert("BTC".into(), VecDeque::from([now - 120_000, now - 60_000]));
-        map.insert("xyz:TSLA".into(), VecDeque::from([now - 180_000]));
-        // Expired-only coin is omitted from the stored form.
-        map.insert("OLD".into(), VecDeque::from([now - ANOMALY_WINDOW_MS - 1]));
-        let text = anomaly_serialize(&map, Some(now - 3_600_000), now, now);
-        let (back, since, last) = anomaly_parse(&text, now);
-        assert_eq!(since, Some(now - 3_600_000));
-        assert_eq!(last, Some(now));
-        assert_eq!(back["BTC"].len(), 2);
-        assert_eq!(back["xyz:TSLA"].len(), 1);
-        assert!(!back.contains_key("OLD"));
-        // Garbage tolerance: bad lines, bad numbers, duplicate
-        // minute buckets, expired and far-future stamps.
-        let junk = format!(
-            "nonsense\nv1 since=abc last={now}\nETH\t{},{},oops,{},{}\n\t123\nSOL no-tab\n",
-            now - 30_000,
-            now - 10_000, // same minute bucket as previous
-            now - ANOMALY_WINDOW_MS - 60_000,
-            now + 3_600_000,
-        );
-        let (back, since, last) = anomaly_parse(&junk, now);
-        assert_eq!(since, None);
-        assert_eq!(last, Some(now));
-        assert_eq!(back["ETH"].len(), 1);
-        assert_eq!(back.len(), 1);
-        // Empty stored value parses to empty state.
-        let (back, since, last) = anomaly_parse("", now);
-        assert!(back.is_empty() && since.is_none() && last.is_none());
-    }
 
 #[test]
     fn mini_pool_top48() {
@@ -4223,6 +3655,38 @@ mod tests {
     }
 
     #[test]
+    fn rank_move_top48_states() {
+        // Delta sign: climbed = positive, dropped = negative.
+        assert_eq!(rank_delta(12, 7), 5);
+        assert_eq!(rank_delta(7, 12), -5);
+        assert_eq!(rank_delta(9, 9), 0);
+        // Inside the Top 48: moved / flat / no baseline.
+        assert_eq!(rank_move(7, Some(rank_delta(12, 7))), RankMove::Moved(5));
+        assert_eq!(rank_move(12, Some(rank_delta(7, 12))), RankMove::Moved(-5));
+        assert_eq!(rank_move(9, Some(0)), RankMove::Flat);
+        assert_eq!(rank_move(9, None), RankMove::NoBaseline);
+        // Boundary in: #48 with no ~1m-ago Top-48 baseline
+        // (just climbed in) shows the no-baseline dash, and
+        // #48 with a baseline shows its move.
+        assert_eq!(rank_move(48, None), RankMove::NoBaseline);
+        assert_eq!(rank_move(48, Some(2)), RankMove::Moved(2));
+        assert_eq!(rank_move(1, Some(0)), RankMove::Flat);
+        // Boundary out: below the Top 48 nothing renders,
+        // even if a stale delta is still in the signal map
+        // (dropped out since the baseline); unranked too.
+        assert_eq!(rank_move(49, Some(-5)), RankMove::OutsideTop48);
+        assert_eq!(rank_move(49, None), RankMove::OutsideTop48);
+        assert_eq!(rank_move(393, Some(40)), RankMove::OutsideTop48);
+        assert_eq!(rank_move(0, Some(3)), RankMove::OutsideTop48);
+        // Emphasis tier: |delta| >= 3 full colour, else muted.
+        assert!(rank_move_emphasised(3));
+        assert!(rank_move_emphasised(-7));
+        assert!(!rank_move_emphasised(2));
+        assert!(!rank_move_emphasised(-1));
+        assert!(!rank_move_emphasised(0));
+    }
+
+    #[test]
     fn scope_hotkey_digits() {
         // 1 = HL, 2 = Crypto, 3 = xyz (buttons show the same digits).
         assert_eq!(Scope::from_hotkey_digit(1), Some(Scope::Hl));
@@ -4754,39 +4218,6 @@ pub fn move_wall_cursor(cursor: usize, pool: usize, cols: usize, dx: i32, dy: i3
     }
 }
 
-/// Wall hover hit-test (2.9.16): pointer position -> ranked pool
-/// index of the cell under it, so hovering a cell can refresh
-/// the top header to that coin. Gaps between cells and slots
-/// past the pool end return None (header keeps the last coin).
-#[allow(clippy::too_many_arguments)]
-pub fn wall_cell_at(
-    px: f32, py: f32, origin_x: f32, origin_y: f32,
-    cell_w: f32, cell_h: f32, gap: f32,
-    cols: usize, rows: usize, range_start: usize, pool: usize,
-) -> Option<usize> {
-    if cell_w <= 0.0 || cell_h <= 0.0 || cols == 0 || rows == 0 {
-        return None;
-    }
-    let rel_x = px - origin_x;
-    let rel_y = py - origin_y;
-    if rel_x < 0.0 || rel_y < 0.0 {
-        return None;
-    }
-    let col = (rel_x / (cell_w + gap)) as usize;
-    let row = (rel_y / (cell_h + gap)) as usize;
-    if col >= cols || row >= rows {
-        return None;
-    }
-    // Inside the gap after a cell is not on the cell.
-    if rel_x - col as f32 * (cell_w + gap) > cell_w
-        || rel_y - row as f32 * (cell_h + gap) > cell_h
-    {
-        return None;
-    }
-    let idx = range_start + row * cols + col;
-    if idx < pool { Some(idx) } else { None }
-}
-
 /// Function-first letter keys (2.9.2). A lone function letter runs
 /// its command; a second letter inside the short window turns the
 /// pair into a full-market search instead. Non-function letters
@@ -5025,28 +4456,6 @@ mod focus_loop_tests {
         assert!(mid > 0.4 && mid < 0.6, "mid fade {mid}");
         assert_eq!(wall_selection_alpha(Some(2.5)), 0.0);
         assert_eq!(wall_selection_alpha(Some(60.0)), 0.0);
-    }
-    #[test]
-    fn wall_hover_cell_hit_test() {
-        // 6x4 wall, cells 200x150, gap 8, origin (10, 20).
-        let at = |x: f32, y: f32| wall_cell_at(x, y, 10.0, 20.0, 200.0, 150.0, 8.0, 6, 4, 0, 24);
-        assert_eq!(at(10.0, 20.0), Some(0));
-        assert_eq!(at(209.0, 169.0), Some(0));
-        assert_eq!(at(218.0, 20.0), Some(1)); // second column
-        assert_eq!(at(10.0, 178.0), Some(6)); // second row
-        assert_eq!(at(214.0, 20.0), None); // column gap
-        assert_eq!(at(10.0, 174.0), None); // row gap
-        assert_eq!(at(9.0, 20.0), None); // left of wall
-        assert_eq!(at(10.0, 700.0), None); // below wall
-        // Paged grid: range offset applies, pool end excluded.
-        assert_eq!(
-            wall_cell_at(10.0, 20.0, 10.0, 20.0, 200.0, 150.0, 8.0, 2, 2, 8, 24),
-            Some(8)
-        );
-        assert_eq!(
-            wall_cell_at(218.0, 178.0, 10.0, 20.0, 200.0, 150.0, 8.0, 2, 2, 22, 24),
-            None
-        );
     }
 
     #[test]

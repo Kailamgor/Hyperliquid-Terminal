@@ -867,6 +867,15 @@ impl App {
                     }
                     match result {
                         Ok((markets, ticker, lists, all)) => {
+                            // Rank-move preview seed (2.10.38,
+                            // env-gated SYNTHETIC): keep the
+                            // seeded all_markets / signals for
+                            // screenshots; live meta would
+                            // replace the SYN rows within ~2s.
+                            // Never set outside preview shots.
+                            let rank_move_seed =
+                                env_override("RANK_MOVE").as_deref() == Some("1")
+                                    && env_override("SHOT_OFFLINE").as_deref() == Some("1");
                             if !ticker.is_empty() {
                                 // Ticker signals vs ~1m ago
                                 // (2.10.12): volume-rank move +
@@ -876,62 +885,29 @@ impl App {
                                 let snap: HashMap<String, (usize, f64)> = ticker.iter()
                                     .map(|t| (t.market.coin.clone(), (t.rank, t.market.price)))
                                     .collect();
-                                if let Some((_, old)) = self.ticker_hist.iter()
-                                    .find(|(ts, _)| now - ts >= 55_000) {
-                                    self.ticker_signals = snap.iter().filter_map(|(coin, (rank, price))| {
-                                        old.get(coin).map(|(orank, oprice)| {
-                                            (coin.clone(), (*orank as i32 - *rank as i32,
-                                                if *oprice > 0.0 { ((price / oprice - 1.0) * 100.0) as f32 } else { 0.0 }))
-                                        })
-                                    }).collect();
-                                }
-                                // Rank-change bubble trigger
-                                // (2.10.35): a coin whose rank
-                                // position changed vs the
-                                // previous snapshot keeps its
-                                // corner bubbles up for 15
-                                // minutes (re-change restarts
-                                // it); unchanged rank (-- ) and
-                                // first sighting (no baseline,
-                                // —) never trigger. Persisted
-                                // throttled like the anomaly
-                                // log; heartbeat prunes expired.
-                                {
-                                    let prev = self.ticker_hist.back()
-                                        .map(|(_, m)| m.clone());
-                                    let mut triggered = false;
-                                    if let Some(prev) = &prev {
-                                        for (coin, (rank, _)) in &snap {
-                                            if rank_trigger_record(
-                                                &mut self.rank_triggers,
-                                                coin,
-                                                prev.get(coin).map(|(r, _)| *r),
-                                                *rank,
-                                                now,
-                                            ) {
-                                                triggered = true;
-                                            }
-                                        }
-                                    }
-                                    let before = self.rank_triggers.len();
-                                    self.rank_triggers.retain(|_, at| {
-                                        rank_trigger_active(Some(*at), now)
-                                    });
-                                    let pruned = self.rank_triggers.len() != before;
-                                    let since_save = self
-                                        .rank_trigger_saved_at
-                                        .map(|t| t.elapsed())
-                                        .unwrap_or(Duration::from_secs(3600));
-                                    if (triggered && since_save >= Duration::from_secs(5))
-                                        || ((triggered || pruned)
-                                            && since_save >= Duration::from_secs(60))
+                                if !rank_move_seed {
+                                    if let Some((_, old)) = self.ticker_hist.iter()
+                                        .find(|(ts, _)| now - ts >= 55_000)
                                     {
-                                        let text = rank_trigger_serialize(
-                                            &self.rank_triggers, now);
-                                        self.db.set_setting(
-                                            "wall_rank_trigger_15m", &text);
-                                        self.rank_trigger_saved_at =
-                                            Some(Instant::now());
+                                        self.ticker_signals = snap
+                                            .iter()
+                                            .filter_map(|(coin, (rank, price))| {
+                                                old.get(coin).map(|(orank, oprice)| {
+                                                    (
+                                                        coin.clone(),
+                                                        (
+                                                            rank_delta(*orank, *rank),
+                                                            if *oprice > 0.0 {
+                                                                ((price / oprice - 1.0) * 100.0)
+                                                                    as f32
+                                                            } else {
+                                                                0.0
+                                                            },
+                                                        ),
+                                                    )
+                                                })
+                                            })
+                                            .collect();
                                     }
                                 }
                                 self.ticker_hist.push_back((now, snap));
@@ -939,65 +915,12 @@ impl App {
                                     .map(|(ts, _)| now - ts > 90_000).unwrap_or(false) {
                                     self.ticker_hist.pop_front();
                                 }
-                                // Wall corner badge B (2.10.33):
-                                // count 1m anomalies (|move| >=
-                                // 0.30%, same signal/threshold as
-                                // the glow frame) into the 90m
-                                // log -- one count per minute
-                                // bucket, expired events pruned,
-                                // persisted to the settings kv
-                                // with throttled writes (new
-                                // event: at most every 5s;
-                                // heartbeat/prune: every 60s;
-                                // never per frame/refresh).
-                                if self.anomaly_since_ms.is_none() {
-                                    self.anomaly_since_ms = Some(now);
-                                }
-                                let mut new_event = false;
-                                for (coin, (_, mv)) in &self.ticker_signals {
-                                    if mv.abs() >= ANOMALY_MOVE_PCT {
-                                        let ev = self
-                                            .anomaly_events
-                                            .entry(coin.clone())
-                                            .or_default();
-                                        if anomaly_record(ev, now) {
-                                            new_event = true;
-                                        }
-                                    }
-                                }
-                                let mut pruned = false;
-                                self.anomaly_events.retain(|_, ev| {
-                                    if anomaly_prune(ev, now) {
-                                        pruned = true;
-                                    }
-                                    !ev.is_empty()
-                                });
-                                if new_event || pruned {
-                                    self.anomaly_dirty = true;
-                                }
-                                let since_save = self
-                                    .anomaly_saved_at
-                                    .map(|t| t.elapsed())
-                                    .unwrap_or(Duration::from_secs(3600));
-                                if (new_event && since_save >= Duration::from_secs(5))
-                                    || since_save >= Duration::from_secs(60)
-                                {
-                                    let text = anomaly_serialize(
-                                        &self.anomaly_events,
-                                        self.anomaly_since_ms,
-                                        now,
-                                        now,
-                                    );
-                                    self.db.set_setting("wall_anomaly_90m", &text);
-                                    self.anomaly_saved_at = Some(Instant::now());
-                                    self.anomaly_dirty = false;
-                                }
                                 self.ticker = ticker;
                             }
                             if lists.iter().any(|l| !l.is_empty()) {
                                 self.top48_lists = lists;
                             }
-                            if !all.is_empty() {
+                            if !all.is_empty() && !rank_move_seed {
                                 self.all_markets = all;
                             }
                             self.db.save_last_markets(scope, &markets);
@@ -1202,10 +1125,6 @@ impl App {
                     self.ws_trunk_live = true;
                     self.ws_trunk_last_at = Some(Instant::now());
                     let now = now_ms();
-                    if self.anomaly_since_ms.is_none() {
-                        self.anomaly_since_ms = Some(now);
-                    }
-                    let mut new_event = false;
                     for tick in &ticks {
                         for m in self.markets.iter_mut() {
                             if m.coin == tick.coin {
@@ -1232,37 +1151,17 @@ impl App {
                             hist.pop_front();
                         }
                         if let Some(mv) = move_1m_pct(hist, now, tick.mark) {
+                            // 1m% text + anomaly glow frame
+                            // only (2.10.37): no 90m counting.
                             let sig = self.ticker_signals
                                 .entry(tick.coin.clone()).or_insert((0, 0.0));
                             sig.1 = mv;
-                            if mv.abs() >= ANOMALY_MOVE_PCT {
-                                let ev = self.anomaly_events
-                                    .entry(tick.coin.clone()).or_default();
-                                if anomaly_record(ev, now) {
-                                    new_event = true;
-                                }
-                            }
-                        }
-                    }
-                    if new_event {
-                        self.anomaly_dirty = true;
-                        let since_save = self.anomaly_saved_at
-                            .map(|t| t.elapsed())
-                            .unwrap_or(Duration::from_secs(3600));
-                        if since_save >= Duration::from_secs(5) {
-                            let text = anomaly_serialize(
-                                &self.anomaly_events, self.anomaly_since_ms, now, now);
-                            self.db.set_setting("wall_anomaly_90m", &text);
-                            self.anomaly_saved_at = Some(Instant::now());
-                            self.anomaly_dirty = false;
                         }
                     }
                     // Live ranking: re-sort the Wall
                     // segment by WS day volume at most
                     // every 5s (cells do not jitter per
-                    // tick); focus/cursor follow their
-                    // coin; position changes (re)start
-                    // the 15-minute bubble trigger.
+                    // tick); focus/cursor follow their coin.
                     let rerank_due = self.ws_rerank_at
                         .map(|t| t.elapsed() >= Duration::from_secs(5))
                         .unwrap_or(true);
@@ -1271,10 +1170,6 @@ impl App {
                         let n = self.markets.len().min(WALL_COUNT);
                         let order = live_rank_order(&self.markets[..n]);
                         if order.iter().enumerate().any(|(i, &o)| i != o) {
-                            let prev_pos: HashMap<String, usize> = self.markets[..n]
-                                .iter().enumerate()
-                                .map(|(i, m)| (m.coin.clone(), i + 1))
-                                .collect();
                             let focus_coin = self.markets
                                 .get(self.focus_idx).map(|m| m.coin.clone());
                             let cursor_coin = self.markets
@@ -1290,29 +1185,6 @@ impl App {
                             if let Some(c) = cursor_coin {
                                 if let Some(i) = self.markets.iter().position(|m| m.coin == c) {
                                     self.wall_cursor = i;
-                                }
-                            }
-                            let mut triggered = false;
-                            for (i, m) in self.markets[..n].iter().enumerate() {
-                                if rank_trigger_record(
-                                    &mut self.rank_triggers,
-                                    &m.coin,
-                                    prev_pos.get(&m.coin).copied(),
-                                    i + 1,
-                                    now,
-                                ) {
-                                    triggered = true;
-                                }
-                            }
-                            if triggered {
-                                let since_save = self.rank_trigger_saved_at
-                                    .map(|t| t.elapsed())
-                                    .unwrap_or(Duration::from_secs(3600));
-                                if since_save >= Duration::from_secs(5) {
-                                    let text = rank_trigger_serialize(
-                                        &self.rank_triggers, now);
-                                    self.db.set_setting("wall_rank_trigger_15m", &text);
-                                    self.rank_trigger_saved_at = Some(Instant::now());
                                 }
                             }
                         }

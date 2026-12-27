@@ -18,8 +18,9 @@ pub(crate) enum RowAction {
 }
 
 /// Shared list rows (picker dropdown + List mode): star / rank /
-/// coin / mini sparkline + window % / price / 24h % / 24h volume /
-/// source. Column headers click to sort (arrow shows direction).
+/// rank move (List only, 2.10.38) / coin / mini sparkline +
+/// window % / price / 24h % / 24h volume / source. Column
+/// headers click to sort (arrow shows direction).
 /// Rows are pre-filtered/sorted by the caller (search + sort live
 /// in App::list_rows); sparkline uses the wall candle batch when
 /// loaded. Watchlist tab in Custom order gets ↑/↓ reorder buttons.
@@ -44,6 +45,11 @@ pub(crate) fn picker_rows(
     // True inside the picker overlay: the star tooltip
     // belongs to the top layer and still shows (2.10.30).
     in_picker: bool,
+    // List page only (2.10.38): coin -> (rank delta vs ~1m
+    // ago, 1m move %) -- the ticker_signals trunk itself, so
+    // the List column, ticker tape and hover card can never
+    // disagree. None in the picker overlay: no column there.
+    rank_moves: Option<&HashMap<String, (i32, f32)>>,
 ) -> (Option<RowAction>, Option<i64>, std::ops::Range<usize>) {
     // Fixed-pixel columns (2.8.1): the old fraction-of-width
     // columns squeezed the window-% label into the price at
@@ -54,6 +60,7 @@ pub(crate) fn picker_rows(
     #[derive(Clone, Copy, PartialEq)]
     enum Col {
         Rank,
+        RankMove,
         Coin,
         Spark,
         Window,
@@ -85,9 +92,22 @@ pub(crate) fn picker_rows(
         }
         let reserve = if reorder { 52.0 } else { 6.0 };
         let right_w: f32 = right.iter().map(|(_, w)| w).sum();
-        let coin_w = (width - 72.0 - right_w - reserve).max(70.0);
-        let mut cols = vec![(Col::Rank, 28.0, 44.0), (Col::Coin, 72.0, coin_w)];
-        let mut x = 72.0 + coin_w;
+        // Rank-move column (2.10.38): fixed 52px beside the
+        // rank (header "1m順位" measures ~41px at 12pt, value
+        // triangle + 2 digits ~26px -- both fit untruncated).
+        // It drops out under 560px row width (extreme font
+        // scale at min window) before the coin name is ever
+        // squeezed; secondary right columns drop first via
+        // list_columns above.
+        let move_w = if rank_moves.is_some() && width >= 560.0 { 52.0 } else { 0.0 };
+        let coin_x = 72.0 + move_w;
+        let coin_w = (width - coin_x - right_w - reserve).max(70.0);
+        let mut cols = vec![(Col::Rank, 28.0, 44.0)];
+        if move_w > 0.0 {
+            cols.push((Col::RankMove, 72.0, move_w));
+        }
+        cols.push((Col::Coin, coin_x, coin_w));
+        let mut x = coin_x + coin_w;
         for (col, w) in right {
             cols.push((col, x, w));
             x += w;
@@ -97,6 +117,9 @@ pub(crate) fn picker_rows(
     let header_of = |col: Col| -> (&str, Option<SortMode>, bool) {
         match col {
             Col::Rank => (texts.rank, Some(SortMode::Volume), false),
+            // No sort of its own: the move is a signal beside
+            // the rank, sorting stays on the rank/volume column.
+            Col::RankMove => (texts.rank_move, None, false),
             Col::Coin => (texts.coin, Some(SortMode::Name), false),
             Col::Spark => ("", None, false),
             Col::Window => (texts.window, None, true),
@@ -303,6 +326,90 @@ pub(crate) fn picker_rows(
                     13.0,
                     false,
                 );
+                // Rank move vs ~1m ago (2.10.38, List only):
+                // Top 48 only -- outside renders nothing, no
+                // baseline "—", flat "--", moved = hand-drawn
+                // podium triangle + places (no emoji/glyph).
+                // |delta| >= 3 full up/down colour, smaller
+                // moves blend toward muted (ticker noise rule).
+                if let Some(cr) = col_rect(rect, Col::RankMove) {
+                    let delta = rank_moves
+                        .and_then(|signals| signals.get(&m.coin))
+                        .map(|s| s.0);
+                    let p = ui.painter_at(cr);
+                    match rank_move(item.rank, delta) {
+                        RankMove::OutsideTop48 => {}
+                        RankMove::NoBaseline => {
+                            p.text(
+                                Pos2::new(cr.left() + 2.0, cy),
+                                egui::Align2::LEFT_CENTER,
+                                "\u{2014}",
+                                egui::FontId::proportional(12.5),
+                                pal.faint,
+                            );
+                        }
+                        RankMove::Flat => {
+                            p.text(
+                                Pos2::new(cr.left() + 2.0, cy),
+                                egui::Align2::LEFT_CENTER,
+                                "--",
+                                egui::FontId::proportional(12.5),
+                                pal.muted,
+                            );
+                        }
+                        RankMove::Moved(d) => {
+                            let base = if d > 0 { pal.up } else { pal.down };
+                            let col = if rank_move_emphasised(d) {
+                                base
+                            } else {
+                                anim::blend(base, pal.muted, 0.55)
+                            };
+                            // Podium triangle + rank baseline
+                            // (2.10.36 icon language): up =
+                            // triangle above the line, down =
+                            // line above the triangle.
+                            let cx = cr.left() + 8.0;
+                            let (tri, line_y) = if d > 0 {
+                                (
+                                    vec![
+                                        Pos2::new(cx, cy - 5.5),
+                                        Pos2::new(cx + 4.5, cy + 2.0),
+                                        Pos2::new(cx - 4.5, cy + 2.0),
+                                    ],
+                                    cy + 5.0,
+                                )
+                            } else {
+                                (
+                                    vec![
+                                        Pos2::new(cx, cy + 5.5),
+                                        Pos2::new(cx + 4.5, cy - 2.0),
+                                        Pos2::new(cx - 4.5, cy - 2.0),
+                                    ],
+                                    cy - 5.0,
+                                )
+                            };
+                            p.add(egui::Shape::convex_polygon(
+                                tri,
+                                col,
+                                egui::Stroke::new(1.6_f32, col),
+                            ));
+                            p.line_segment(
+                                [
+                                    Pos2::new(cx - 4.5, line_y),
+                                    Pos2::new(cx + 4.5, line_y),
+                                ],
+                                egui::Stroke::new(1.6_f32, col),
+                            );
+                            p.text(
+                                Pos2::new(cr.left() + 17.0, cy),
+                                egui::Align2::LEFT_CENTER,
+                                format!("{}", d.abs()),
+                                egui::FontId::proportional(12.5),
+                                col,
+                            );
+                        }
+                    }
+                }
                 cell(Col::Coin, m.coin.clone(), pal.text, 14.0, false);
                 cell(Col::Window, win_label, win_col, 11.0, true);
                 cell(Col::Price, fmt_price(m.price), pal.text, 13.0, true);
@@ -531,6 +638,10 @@ impl App {
                     self.pill_sync_ts,
                     self.settings.clock_tz_min,
                     true,
+                    // Picker overlay: no rank-move column
+                    // (2.10.38 is List page only; the picker
+                    // stays narrow and unchanged).
+                    None,
                 );
                 action = row_action;
                 self.queue_list_visible(&items, vis_range);

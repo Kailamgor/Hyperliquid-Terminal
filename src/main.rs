@@ -39,7 +39,8 @@ use hyperliquid_terminal::db::{default_db_path, Db};
 use hyperliquid_terminal::model::{
     clamp_window, cycle_tf, hold_frac, HOLD_TOGGLE_SECS, ease_out_cubic, cycle_tf_wrap, dock_anchor_phys, dock_anchor_pos_exact, dock_window_indices, pick_dock_monitor, mini_next_idx, MINI_POOL, DOCK_W, DOCK_H, lerp_rect, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
     MIN_WINDOW_H, MIN_WINDOW_W,
-    classify_first_letter, classify_tab, move_sidebar_item, move_wall_cursor, move_watchlist, wall_cell_at, wall_selection_alpha, OrbMotion,
+    classify_first_letter, classify_tab, move_sidebar_item, move_wall_cursor, move_watchlist, wall_selection_alpha, OrbMotion,
+    rank_delta, rank_move, rank_move_emphasised, RankMove,
     resolve_pending_letter, search_markets, secs_to_next_funding, sort_items, tf_millis,
     LetterKeyOutcome, PendingLetterOutcome,
     sidebar_focus_allows, tab_cycle_page, tab_step_page, wheel_steps, dock_wheel_coin_steps,
@@ -54,9 +55,6 @@ use hyperliquid_terminal::model::{
     CANDLE_BUDGET_HISTORY_RESERVE, CANDLE_BUDGET_DEFICIT_FLOOR,
     history_fresh_window_ms, prefetch_eta_secs,
     SortMode, TickerItem, TIMEFRAMES,
-    anomaly_count, anomaly_prune, anomaly_record, anomaly_serialize,
-    anomaly_warming, wall_badge_selected, ANOMALY_MOVE_PCT,
-    rank_trigger_active, rank_trigger_record, rank_trigger_serialize,
     apply_ctx_tick, live_rank_order, move_1m_pct, ws_data_stale, ws_db_flush_due,
 };
 use hyperliquid_terminal::settings::{
@@ -321,30 +319,15 @@ pub(crate) struct App {
     /// Ticker signals (2.10.12): snapshots (ts_ms, coin ->
     /// (volume rank, price)) for ~1m rank-move / price-move.
     pub(crate) ticker_hist: std::collections::VecDeque<(i64, HashMap<String, (usize, f64)>)>,
-    /// coin -> (rank delta vs ~1m ago, 1m price move %)
+    /// coin -> (rank delta vs ~1m ago, 1m price move %).
+    /// Rank delta feeds the ticker tape / hover card and,
+    /// since 2.10.38, the List page rank-move column beside
+    /// each Top-48 rank (same combined ranking the List
+    /// prints, one trunk, no extra fetch); the move feeds
+    /// the Wall 1m% text + anomaly glow frame and the
+    /// ticker anomaly frame (2.10.37: the Wall corner
+    /// bubbles that also read this are gone).
     pub(crate) ticker_signals: HashMap<String, (i32, f32)>,
-    /// Wall corner badge B (2.10.33): coin -> 1m-anomaly
-    /// event timestamps inside the trailing 90m (one per
-    /// minute bucket), persisted in the settings kv
-    /// ("wall_anomaly_90m") with throttled writes.
-    pub(crate) anomaly_events:
-        HashMap<String, std::collections::VecDeque<i64>>,
-    /// When anomaly observation coverage started (for the
-    /// "*" warming mark until 90m is observed); restored
-    /// across quick restarts, reset after a gap.
-    pub(crate) anomaly_since_ms: Option<i64>,
-    /// Last anomaly-log DB write (throttle: new events
-    /// save at most every 5s, prune/heartbeat every 60s;
-    /// never per frame or per meta refresh).
-    pub(crate) anomaly_saved_at: Option<Instant>,
-    pub(crate) anomaly_dirty: bool,
-    /// Rank-change bubble triggers (2.10.35): coin ->
-    /// when its 24h-volume rank position last changed;
-    /// bubbles stay up 15 minutes from that moment (a new
-    /// change restarts it), persisted in the settings kv
-    /// ("wall_rank_trigger_15m") with throttled writes.
-    pub(crate) rank_triggers: HashMap<String, i64>,
-    pub(crate) rank_trigger_saved_at: Option<Instant>,
     /// Background SQLite writer: candle upserts (incl. 5000-row
     /// history) never block the UI thread.
     pub(crate) db_writer: Sender<(String, String, Vec<Candle>)>,

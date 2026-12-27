@@ -126,10 +126,11 @@ pub fn menu_item(
 }
 
 
-/// Draw one wall cell inside `rect`. Single click
-/// selects, double click opens the K-line (2.10.31);
-/// right-click menu: Open on Hyperliquid / watchlist /
-/// Open Data / copy coin name.
+/// Draw one wall cell inside `rect`. Hover is preview
+/// only (2.10.37): surface lift + crosshair pill, never
+/// selection. Single click selects, double click opens
+/// the K-line (2.10.31); right-click menu: Open on
+/// Hyperliquid / watchlist / Open Data / copy coin name.
 pub fn draw_cell(
     ui: &mut Ui,
     rect: Rect,
@@ -145,33 +146,10 @@ pub fn draw_cell(
     pal: &Palette,
     texts: &T,
     sync_ts: Option<i64>,
-    signal: (i32, f32), // (1m rank delta, 1m price move %)
-    // Corner bubbles (2.10.33, floating row 2.10.35):
-    // (24h-volume rank delta vs ~1m ago, 1m-anomaly count
-    // in 90m, history warming). Rank None = no baseline
-    // yet (—; a true no-move is --), count None = no
-    // coverage yet (—; a true zero hides the flame bubble
-    // entirely, 2.10.34). The bubbles themselves are drawn
-    // by draw_corner_bubbles AFTER the whole grid (see
-    // wall_ui) so they float over the frame, the selection
-    // cursor and the anomaly glow; this cell only reports
-    // whether they show (third return value).
-    badge: (Option<i32>, Option<usize>, bool),
-    // Selection-frame alpha (2.10.24): 0 when mouse and
-    // keyboard have been still -- hover frame hidden,
-    // surface lift and crosshair pill unchanged.
-    selection_alpha: f32,
-    // Badge selection (2.10.34): true only for the
-    // keyboard-cursor / single-click-selected cell while
-    // its selection frame is visible. Badges show on the
-    // hovered cell or this cell, nowhere else.
-    badge_selected: bool,
-    // Rank-change trigger (2.10.35): true inside the
-    // 15-minute window after this coin's rank position
-    // changed -- bubbles stay up without hover, flame
-    // follows. Expired/false folds back to hover/selected.
-    badge_triggered: bool,
-) -> (CellAction, Option<i64>, bool) {
+    move_1m: f32, // 1m price move % (ticker signal;
+    // the rank delta stays with the ticker tape /
+    // hover card, the Wall shows move only)
+) -> (CellAction, Option<i64>) {
     let resp = ui.allocate_rect(rect, Sense::click());
     let painter = ui.painter_at(rect);
     // 2.9.45: hover lifts the surface one step (cell ->
@@ -180,15 +158,22 @@ pub fn draw_cell(
     // Hover lift eases (2.10.19): surface, frame colour and
     // frame width all travel together over 140ms; the frame
     // stays exactly on the cell rect throughout.
-    let ht = anim::hover_t(ui.ctx(), resp.id.with("cell-hover"), resp.hovered());
-    // Frame follows input recency (2.10.24); the raised
-    // surface lift stays as plain hover feedback.
-    let ft = ht * selection_alpha.clamp(0.0, 1.0);
+    // Hover preview pin for shots (HLTERMINAL_CROSSHAIR=1
+    // pins the hover state on the #3 cell: surface lift +
+    // crosshair pill, labelled synthetic in reports).
+    let preview_pin = rank == 3
+        && std::env::var("HLTERMINAL_CROSSHAIR").as_deref() == Ok("1");
+    let ht = anim::hover_t(
+        ui.ctx(), resp.id.with("cell-hover"), resp.hovered() || preview_pin);
+    // Hover is preview only (2.10.37): the surface lifts
+    // one step, but no accent frame follows the hovered
+    // cell -- the selection frame stays on the selected
+    // cell (drawn by wall_ui, input-timed per 2.10.24).
     painter.rect(
         rect,
         8.0,
         anim::blend(pal.cell_bg, pal.raised_bg, ht),
-        Stroke::new(1.0 + 0.5 * ft, anim::blend(pal.hairline, pal.accent, ft)),
+        Stroke::new(1.0_f32, pal.hairline),
         egui::StrokeKind::Inside,
     );
     let inner = rect.shrink(8.0);
@@ -206,24 +191,6 @@ pub fn draw_cell(
     let ch24 = market.change_24h_pct();
     let ch24_col = if ch24 >= 0.0 { pal.up } else { pal.down };
 
-    // Corner bubbles (2.10.35, Yip: floating bubbles
-    // straddling the top frame at the top-right corner,
-    // rank left, flame right, hover/selected only): they
-    // float OVER the frame line, half above the cell, so
-    // the header and price rows keep their full width --
-    // no reserved pill slot, window % / 24h % / volume
-    // never move when the bubbles appear. The bubble
-    // bottom ends 8 below the top frame, clear of the
-    // header glyphs. Drawing happens after the grid in
-    // draw_corner_bubbles; here we only decide visibility
-    // (gate: hovered, selected, or inside the 15-minute
-    // rank-change trigger; a faded selection frame alone
-    // no longer keeps them up).
-    let show_badges = hyperliquid_terminal::model::wall_badge_visible(
-        resp.hovered(),
-        badge_selected,
-        badge_triggered,
-    );
     let ctx = ui.ctx().clone();
     let measure = move |text: &str, size: f32| -> f32 {
         ctx.fonts(|f| {
@@ -234,8 +201,7 @@ pub fn draw_cell(
     };
     let gap = 6.0 * sc.clamp(0.7, 1.4);
 
-    // Header row: #rank COIN [xyz]   60×15m +0.88% (full width;
-    // the corner bubbles float over the frame above it)
+    // Header row: #rank COIN [xyz]   60×15m +0.88% (full width)
     let rank_text = format!("#{rank}");
     let coin_text = market.short_name().to_string();
     // Window label: points×TF — the whole chart window, NOT one TF period.
@@ -307,14 +273,13 @@ pub fn draw_cell(
     );
 
     // Price row: $153.0  24h +10.12%  1m +0.42% (full
-    // width; the flame bubble floats on the top frame,
-    // not here). The 1m % text and the anomaly glow frame
-    // are unchanged.
+    // width). The 1m % text and the anomaly glow frame
+    // are the warning signal that stays (2.10.37).
     let price_text = fmt_price(market.price);
     let ch24_text = format!("24h {}", fmt_pct(ch24));
-    let anomaly = signal.1.abs() >= hyperliquid_terminal::model::ANOMALY_MOVE_PCT;
+    let anomaly = move_1m.abs() >= hyperliquid_terminal::model::ANOMALY_MOVE_PCT;
     let m1_text = if anomaly && inner.width() >= 190.0 {
-        Some(format!("1m {:+.2}%", signal.1))
+        Some(format!("1m {:+.2}%", move_1m))
     } else {
         None
     };
@@ -368,7 +333,7 @@ pub fn draw_cell(
             egui::Align2::LEFT_CENTER,
             m1,
             egui::FontId::proportional(11.0 * sc * f2),
-            if signal.1 >= 0.0 { pal.up } else { pal.down },
+            if move_1m >= 0.0 { pal.up } else { pal.down },
         );
         x += measure(m1, 11.0 * sc * f2) + gap;
     }
@@ -404,7 +369,7 @@ pub fn draw_cell(
         // Dev screenshot hook: HLTERMINAL_CROSSHAIR=1 forces
         // the crosshair on the #3 cell for preview shots.
         let fx_pos = resp.hover_pos().or_else(|| {
-            if rank == 3 && std::env::var("HLTERMINAL_CROSSHAIR").as_deref() == Ok("1") {
+            if preview_pin {
                 Some(Pos2::new(
                     chart_rect.left() + chart_rect.width() * 0.62,
                     chart_rect.top() + chart_rect.height() * 0.42,
@@ -501,8 +466,8 @@ pub fn draw_cell(
     // frame, NOT flowing light): whole frame flashes in
     // the move colour -- neon glow in dark, inverse matte
     // frame in light. No travelling beam head.
-    if signal.1.abs() >= hyperliquid_terminal::model::ANOMALY_MOVE_PCT {
-        let col = if signal.1 >= 0.0 { pal.up } else { pal.down };
+    if move_1m.abs() >= hyperliquid_terminal::model::ANOMALY_MOVE_PCT {
+        let col = if move_1m >= 0.0 { pal.up } else { pal.down };
         crate::anim::anomaly_frame(
             &painter, rect, ui.ctx().input(|i| i.time), col, pal.dark);
         ui.ctx().request_repaint();
@@ -561,122 +526,5 @@ pub fn draw_cell(
     } else {
         resp.context_menu(menu);
     }
-    (action, hover_ts, show_badges)
-}
-
-/// Floating corner bubbles (2.10.35, Yip: "泡泡懸浮在
-/// 框線右上角 ... 右上角排序 左到右 排名 🔼xx 🔽xx"):
-/// one row straddling the cell's top frame at the
-/// top-right corner -- rank bubble left (drawn triangle +
-/// move, or -- / —), flame bubble right (drawn flame +
-/// ×N) -- drawn AFTER the whole grid so the bubbles float
-/// over the cell frame, the selection cursor and the 1m
-/// anomaly glow, with a soft drop shadow for the lifted
-/// look. Radius 8 (the app frame radius, and half the
-/// 16px bubble height, so a full pill). Geometry comes
-/// from model::corner_bubble_rects: half the bubble (8)
-/// floats above the cell, exactly filling the 8px grid
-/// gap without covering the cell above; the group
-/// overhangs the right frame by 4, inside the gap, never
-/// reaching the neighbour. A zero anomaly count hides
-/// the flame bubble and the rank bubble right-aligns
-/// alone. Icons are hand-drawn vectors (theme), never
-/// emoji or font glyphs. Widths are measured with real
-/// font metrics; narrow cells use a compact font/pad.
-pub fn draw_corner_bubbles(
-    ui: &Ui,
-    rect: Rect,
-    badge: (Option<i32>, Option<usize>, bool),
-    pal: &Palette,
-) {
-    let (dir, rank_text, rank_tier) =
-        hyperliquid_terminal::model::rank_bubble(badge.0);
-    let flame = hyperliquid_terminal::model::flame_bubble(badge.1, badge.2);
-    let compact = rect.width() < 170.0;
-    let font = if compact { 9.5 } else { 10.5 };
-    let pad = if compact { 5.5 } else { 7.0 };
-    let icon_slot = 10.0;
-    let icon_gap = 3.0;
-    let measure = |text: &str| -> f32 {
-        ui.ctx().fonts(|f| {
-            f.layout_no_wrap(text.to_string(), egui::FontId::proportional(font), pal.text)
-                .size()
-                .x
-        })
-    };
-    let tier_col = |tier: hyperliquid_terminal::model::PillTier| match tier {
-        hyperliquid_terminal::model::PillTier::Up => pal.up,
-        hyperliquid_terminal::model::PillTier::Down => pal.down,
-        hyperliquid_terminal::model::PillTier::Accent => pal.accent,
-        hyperliquid_terminal::model::PillTier::Text => pal.text,
-        hyperliquid_terminal::model::PillTier::Muted => pal.muted,
-    };
-    // (has icon, text, tier) left-to-right: rank, flame.
-    let mut items: Vec<(bool, String, hyperliquid_terminal::model::PillTier)> =
-        vec![(dir.is_some(), rank_text, rank_tier)];
-    if let Some((text, tier)) = &flame {
-        items.push((true, text.clone(), *tier));
-    }
-    let widths: Vec<f32> = items
-        .iter()
-        .map(|(icon, text, _)| {
-            pad * 2.0
-                + if *icon { icon_slot + icon_gap } else { 0.0 }
-                + measure(text)
-        })
-        .collect();
-    let rects = hyperliquid_terminal::model::corner_bubble_rects(
-        rect.left(),
-        rect.top(),
-        rect.width(),
-        &widths,
-    );
-    // Painter clipped to the bubble row's neighbourhood
-    // (the row straddles the frame, so the cell clip would
-    // cut the floating half off).
-    let clip = Rect::from_min_max(
-        Pos2::new(rect.left(), rect.top() - 12.0),
-        Pos2::new(rect.right() + 8.0, rect.top() + 12.0),
-    );
-    let painter = ui.painter_at(clip);
-    for (i, (x, y, w, h)) in rects.iter().enumerate() {
-        let bubble = Rect::from_min_size(Pos2::new(*x, *y), Vec2::new(*w, *h));
-        // Soft shadow, offset down only: the bubble lifts
-        // off the frame without darkening the cell above.
-        for (dy, alpha) in [(2.5f32, 46u8), (1.2, 70)] {
-            painter.rect_filled(
-                bubble.translate(Vec2::new(0.0, dy)),
-                8.0,
-                Color32::from_rgba_unmultiplied(0, 0, 0, if pal.dark { alpha } else { alpha / 2 }),
-            );
-        }
-        painter.rect(
-            bubble,
-            8.0,
-            pal.raised_bg,
-            Stroke::new(1.0_f32, pal.border),
-            egui::StrokeKind::Inside,
-        );
-        let (icon, text, tier) = &items[i];
-        let mut cx = bubble.left() + pad;
-        if *icon {
-            let center = Pos2::new(cx + icon_slot / 2.0, bubble.center().y);
-            if i == 0 {
-                if let Some(up) = dir {
-                    crate::theme::draw_rank_triangle(
-                        &painter, center, up, tier_col(*tier));
-                }
-            } else {
-                crate::theme::draw_flame(&painter, center, pal.dark);
-            }
-            cx += icon_slot + icon_gap;
-        }
-        painter.text(
-            Pos2::new(cx, bubble.center().y),
-            egui::Align2::LEFT_CENTER,
-            text,
-            egui::FontId::proportional(font),
-            tier_col(*tier),
-        );
-    }
+    (action, hover_ts)
 }

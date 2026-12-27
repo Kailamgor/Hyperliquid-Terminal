@@ -153,6 +153,17 @@ impl App {
             self.pill_sync_ts,
             self.settings.clock_tz_min,
             false,
+            // Rank-move column (2.10.38): the ticker_signals
+            // trunk, only once all_markets is in -- the row
+            // rank and the delta are then the same combined
+            // ranking. Before that the per-market fallback
+            // lists carry per-scope ranks, so no column
+            // rather than a mismatched delta.
+            if self.all_markets.is_empty() {
+                None
+            } else {
+                Some(&self.ticker_signals)
+            },
         );
         self.queue_list_visible(&items, vis_range);
         // Pill sync (2.10.8); picker overlay owns it while

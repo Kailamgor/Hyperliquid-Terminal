@@ -182,31 +182,6 @@ impl App {
             .map(hyperliquid_terminal::model::clamp_of_alpha_pct)
             .unwrap_or(85);
         let start_maximized = settings.start_maximized;
-        // Wall corner badge B (2.10.33): restore the 90m
-        // 1m-anomaly log from the settings kv. In-window
-        // events survive the restart; coverage keeps its
-        // original start only across a quick restart (a
-        // longer gap restarts the "*" warming mark --
-        // detection was off while closed).
-        let (anomaly_events, anomaly_since_ms) = {
-            let now = now_ms();
-            let (events, since, last) = db
-                .get_setting("wall_anomaly_90m")
-                .map(|text| hyperliquid_terminal::model::anomaly_parse(&text, now))
-                .unwrap_or_default();
-            let since =
-                hyperliquid_terminal::model::anomaly_restore_coverage(since, last, now);
-            (events, since)
-        };
-        // Rank-change bubble triggers (2.10.35): restore
-        // unexpired 15-minute triggers from the settings
-        // kv; expired ones were dropped at parse.
-        let rank_triggers = db
-            .get_setting("wall_rank_trigger_15m")
-            .map(|text| {
-                hyperliquid_terminal::model::rank_trigger_parse(&text, now_ms())
-            })
-            .unwrap_or_default();
         let mut app = App {
             db,
             settings,
@@ -331,12 +306,6 @@ impl App {
             ticker_hovered: false,
             ticker_hist: std::collections::VecDeque::new(),
             ticker_signals: HashMap::new(),
-            anomaly_events,
-            anomaly_since_ms,
-            anomaly_saved_at: None,
-            anomaly_dirty: false,
-            rank_triggers,
-            rank_trigger_saved_at: None,
             db_writer,
             pending_focus_coin: None,
             grid_capacity_mode: GridMode::Wall24,
@@ -500,6 +469,48 @@ impl App {
             app.all_markets = items.clone();
             for list in app.top48_lists.iter_mut() {
                 *list = items.clone();
+            }
+            // Rank-move preview seed (2.10.38, env-gated,
+            // SYNTHETIC -- labelled as such in the skill /
+            // report, never live data): HLTERMINAL_RANK_MOVE=1
+            // pins ticker_signals deltas covering emphasised
+            // up/down, muted small moves, flat "--" and
+            // no-baseline "—", and extends all_markets with
+            // synthetic SYN25..SYN60 rows (descending volume
+            // so the default sort keeps rank order) so the
+            // Top-48 boundary is visible: #49/#50 carry stale
+            // deltas on purpose and must render blank.
+            if env_override("RANK_MOVE").as_deref() == Some("1") {
+                let pattern: [Option<i32>; 8] = [
+                    Some(5), Some(2), Some(0), Some(-1),
+                    Some(-7), None, Some(3), Some(-3),
+                ];
+                let mut all = items.clone();
+                let base_vol = items.last().map(|t| t.market.day_volume).unwrap_or(1.0);
+                for rank in (items.len() + 1)..=60 {
+                    let mut m = items[(rank - 1) % items.len()].market.clone();
+                    m.coin = format!("SYN{}", rank);
+                    m.day_volume = base_vol * 0.98f64.powi((rank - items.len()) as i32);
+                    all.push(TickerItem {
+                        market: m,
+                        source: Scope::Crypto,
+                        rank,
+                    });
+                }
+                for (i, item) in all.iter().enumerate() {
+                    let delta = if item.rank == 49 {
+                        Some(-5) // dropped out: must stay blank
+                    } else if item.rank == 50 {
+                        Some(4) // outside Top 48: must stay blank
+                    } else {
+                        pattern[i % pattern.len()]
+                    };
+                    if let Some(d) = delta {
+                        app.ticker_signals
+                            .insert(item.market.coin.clone(), (d, 0.0));
+                    }
+                }
+                app.all_markets = all;
             }
         }
         // Orderflow preview seed (2.10.27, env-gated;

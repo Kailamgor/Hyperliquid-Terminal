@@ -77,36 +77,23 @@ impl App {
         let cell_w = (avail.x - gap * (cols as f32 - 1.0)) / cols as f32;
         let cell_h = (grid_h - gap * (rows as f32 - 1.0)) / rows as f32;
         let origin = avail_rect.min;
-        // Hover refreshes the header (2.9.16): the cell under
-        // the mouse becomes the header coin (name / price /
-        // 24h% / high-low / volume / window% / funding / OI all
-        // read focus_idx in ui_header) and the keyboard cursor
-        // follows it. Moving off the wall keeps the last coin.
-        // The header panel already drew this frame, so request
-        // an immediate repaint — next frame shows the new coin.
-        if self.picker_open.is_none() {
-            if let Some(p) = ui.ctx().input(|i| i.pointer.hover_pos()) {
-                if let Some(i) = wall_cell_at(
-                    p.x, p.y, origin.x, origin.y, cell_w, cell_h, gap,
-                    cols, rows, range.start, pool,
-                ) {
-                    if i != self.focus_idx || self.pinned_focus_coin.is_some() {
-                        self.focus_idx = i;
-                        self.wall_cursor = i;
-                        self.pinned_focus_coin = None;
-                        ui.ctx().request_repaint();
-                    } else if self.wall_cursor != i {
-                        self.wall_cursor = i;
-                    }
-                }
-            }
-        }
+        // Hover is preview only (2.10.37, Yip: "mouse
+        // hover Wall pure preview, click selects, double
+        // click enters Single"): hovering a cell lifts its
+        // surface and shows the crosshair pill (pill sync
+        // unchanged), but never touches focus_idx,
+        // wall_cursor, the pinned coin or the header coin.
+        // Selection happens only on single click (below)
+        // or keyboard arrows/Enter (frame.rs).
         // Selection frame follows input (2.10.24, Yip:
         // mouse/keyboard no input -> no selection frame).
         // Mouse movement / press / wheel over the Wall and
         // any key press (recorded in frame.rs) show it;
         // 2.2s still then a 0.3s fade and it is gone, so a
-        // resting mouse leaves a clean Wall. Preview hook
+        // resting mouse leaves a clean Wall. The frame
+        // stays on the selected cell -- mouse movement
+        // shows it there, it never follows the hovered
+        // cell (2.10.37). Preview hook
         // HLTERMINAL_SELECTION=1 pins it on for shots.
         if pointer_over_wall {
             let mouse_input = ui.ctx().input(|i| {
@@ -156,11 +143,6 @@ impl App {
         let mut clicked: Option<usize> = None;
         let mut copy_coin: Option<String> = None;
         let mut pill_hover: Option<i64> = None;
-        // Corner bubbles (2.10.35) are drawn after the
-        // whole grid + selection cursor so they float over
-        // the frame line; cells only report visibility.
-        let mut corner_bubbles: Vec<(Rect, (Option<i32>, Option<usize>, bool))> =
-            Vec::new();
         for slot in 0..mode.cells() {
             let i = range.start + slot;
             let (r, c) = (slot / cols, slot % cols);
@@ -171,23 +153,7 @@ impl App {
                 ),
                 Vec2::new(cell_w, cell_h),
             );
-            if let Some(mut m) = self.markets.get(i).cloned() {
-                // Badge preview seed (2.10.33): pin a long
-                // coin name + an xyz coin on cells 6/7 so
-                // shots verify bubble fit on the worst header
-                // (synthetic; candles keyed by the real coin
-                // are read below before this rename matters
-                // -- slice uses the renamed key, so copy the
-                // series across first).
-                if std::env::var("HLTERMINAL_WALL_BADGES").as_deref() == Ok("1")
-                    && (i == 5 || i == 6)
-                {
-                    let name = if i == 5 { "FARTCOINLONG" } else { "xyz:TSLA" };
-                    if let Some(cs) = self.candles.get(&m.coin).cloned() {
-                        self.candles.insert(name.to_string(), cs);
-                    }
-                    m.coin = name.to_string();
-                }
+            if let Some(m) = self.markets.get(i).cloned() {
                 let empty: Vec<Candle> = Vec::new();
                 let cs = self.candles.get(&m.coin).unwrap_or(&empty);
                 // trim to configured points for display + window %
@@ -197,63 +163,7 @@ impl App {
                     cs
                 };
                 let starred = self.settings.watchlist.iter().any(|c| c == &m.coin);
-                // Corner-bubble values + gate (2.10.35):
-                // rank delta / anomaly count as before;
-                // selected = cursor cell while its frame is
-                // visible; triggered = inside the 15-minute
-                // rank-change window. The preview hook pins
-                // synthetic states (labelled): cells 1-2
-                // triggered (bubbles up with no hover),
-                // cells 3-6 selected/hover states, cell 7
-                // expired trigger + unselected (clean), the
-                // rest clean -- one shot shows every state.
-                let synthetic = std::env::var("HLTERMINAL_WALL_BADGES")
-                    .as_deref() == Ok("1");
-                let badge_values: (Option<i32>, Option<usize>, bool) =
-                    if synthetic {
-                        match i {
-                            0 => (Some(5), Some(7), false),
-                            1 => (Some(-4), Some(3), false),
-                            2 => (Some(1), Some(0), false),
-                            3 => (Some(0), Some(12), true),
-                            4 => (None, None, true),
-                            5 => (Some(-2), Some(1), true),
-                            6 => (Some(2), Some(2), false),
-                            _ => (
-                                Some(((i * 7) % 9) as i32 - 4),
-                                Some(i % 6),
-                                i % 3 == 0,
-                            ),
-                        }
-                    } else {
-                        let delta = self.ticker_signals.get(&m.coin).map(|s| s.0);
-                        let empty_events = std::collections::VecDeque::new();
-                        let count = if delta.is_some()
-                            || self.anomaly_events.contains_key(&m.coin)
-                        {
-                            Some(anomaly_count(
-                                self.anomaly_events.get(&m.coin).unwrap_or(&empty_events),
-                                now_ms(),
-                            ))
-                        } else {
-                            None
-                        };
-                        (delta, count, anomaly_warming(self.anomaly_since_ms, now_ms()))
-                    };
-                let badge_selected = if synthetic {
-                    (2..=5).contains(&i)
-                } else {
-                    wall_badge_selected(i == self.wall_cursor, cursor_alpha)
-                };
-                let badge_triggered = if synthetic {
-                    i <= 1
-                } else {
-                    rank_trigger_active(
-                        self.rank_triggers.get(&m.coin).copied(),
-                        now_ms(),
-                    )
-                };
-                let (cell_action, cell_hover_ts, show_bubbles) = wall::draw_cell(
+                let (cell_action, cell_hover_ts) = wall::draw_cell(
                     ui,
                     rect,
                     i + 1,
@@ -268,28 +178,17 @@ impl App {
                     pal,
                     texts,
                     self.pill_sync_ts,
-                    // Preview hooks: HLTERMINAL_ANOMALY=1 forces
-                    // 1m anomaly frames on cells 2/3 for shots;
-                    // HLTERMINAL_WALL_BADGES=1 pins synthetic
-                    // corner-bubble values/gates (see above).
-                    if std::env::var("HLTERMINAL_WALL_BADGES").as_deref() == Ok("1") {
-                        (0, match i { 0 => 0.42, 1 => -0.38, _ => 0.05 })
-                    } else if std::env::var("HLTERMINAL_ANOMALY").as_deref() == Ok("1")
+                    // Preview hook: HLTERMINAL_ANOMALY=1 forces
+                    // the 1m anomaly frame on cells 2/3 for shots.
+                    if std::env::var("HLTERMINAL_ANOMALY").as_deref() == Ok("1")
                         && (i == 1 || i == 2) {
-                        (0, if i == 1 { 0.42 } else { -0.38 })
+                        if i == 1 { 0.42 } else { -0.38 }
                     } else {
-                        self.ticker_signals.get(&m.coin).copied().unwrap_or((0, 0.0))
+                        self.ticker_signals.get(&m.coin).map(|s| s.1).unwrap_or(0.0)
                     },
-                    badge_values,
-                    mouse_alpha,
-                    badge_selected,
-                    badge_triggered,
                 );
                 if cell_hover_ts.is_some() {
                     pill_hover = cell_hover_ts;
-                }
-                if show_bubbles {
-                    corner_bubbles.push((rect, badge_values));
                 }
                 match cell_action {
                     wall::CellAction::Select => {
@@ -456,11 +355,6 @@ impl App {
                     );
                 }
             }
-        }
-        // Floating corner bubbles last (2.10.35): over the
-        // cell frames, anomaly glow and selection cursor.
-        for (rect, badge) in &corner_bubbles {
-            wall::draw_corner_bubbles(ui, *rect, *badge, pal);
         }
         // Pill sync (2.10.8): the hovered cell's candle
         // time drives every other chart next frame; leaving
