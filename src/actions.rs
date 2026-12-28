@@ -599,17 +599,29 @@ impl App {
     }
 
     pub(crate) fn start_update_download(&mut self, rel: Release) {
-        let (asset, is_exe, dest) = if let Some(exe) = rel.exe.clone() {
+        // Digest gate (2.10.42): self-replace ONLY an exe asset
+        // carrying a well-formed sha256 digest (verified during
+        // download). No digest -> no self-replace: download the
+        // zip (preferred) or the bare exe beside the running exe
+        // and open that folder for manual install.
+        let self_replace = rel.exe.clone().filter(|e| update::self_replaceable(e));
+        let (asset, is_exe, dest) = if let Some(exe) = self_replace {
             match update::staged_exe_path() {
                 Ok(p) => (exe, true, p),
                 Err(e) => { self.update_state = UpdateState::Failed(e); return; }
             }
-        } else if let Some(zip) = rel.zip.clone() {
+        } else if let Some(manual) = rel.zip.clone().or_else(|| rel.exe.clone()) {
             let dir = update::current_exe().ok()
                 .and_then(|p| p.parent().map(|d| d.to_path_buf()))
                 .unwrap_or_else(std::env::temp_dir);
-            let dest = dir.join(&zip.name);
-            (zip, false, dest)
+            // Asset name is remote input: keep only the file name.
+            let file_name = std::path::Path::new(&manual.name)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "HyperliquidTerminal-update.zip".to_string());
+            let dest = dir.join(file_name);
+            (manual, false, dest)
         } else {
             self.update_state = UpdateState::Failed(
                 "release has no exe/zip asset".into());
@@ -1430,6 +1442,9 @@ impl App {
                         }
                     }
                 }
+                Msg::Smart { address, result } => {
+                    self.apply_smart_result(address, result);
+                }
                 Msg::UpdateCheck(result) => {
                     let too_fast = self.check_started
                         .map(|s| s.elapsed().as_secs_f32() < self.check_min_secs)
@@ -1449,7 +1464,12 @@ impl App {
                 Msg::UpdateDownloaded(is_exe, version, result) => {
                     self.update_state = match result {
                         Ok(path) if is_exe => UpdateState::ReadyToRestart(version, path),
-                        Ok(path) => UpdateState::ZipDownloaded(path),
+                        Ok(path) => {
+                            // Manual install (2.10.42): open the
+                            // folder so the user installs by hand.
+                            update::open_folder(&path);
+                            UpdateState::ZipDownloaded(path)
+                        }
                         Err(e) => UpdateState::Failed(e),
                     };
                 }

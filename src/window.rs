@@ -29,7 +29,7 @@ impl App {
                 let offline = env_override("SHOT_OFFLINE").as_deref() == Some("1");
                 let ready = if offline {
                     self.frames > 90
-                        && (!self.markets.is_empty() || self.view == View::Settings)
+                        && (!self.markets.is_empty() || matches!(self.view, View::Settings | View::Smart))
                 } else if self.mini {
                     live && !self.markets.is_empty() && self.frames > 90
                 } else {

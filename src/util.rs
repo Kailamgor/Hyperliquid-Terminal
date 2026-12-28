@@ -222,6 +222,17 @@ pub(crate) enum Msg {
     /// 1 live (connected, awaiting prints), 2 down.
     WsLiq { coin: String, print: hyperliquid_terminal::model::LiqPrint },
     LiqStatus { coin: String, status: u8, note: String },
+    /// Smart Money poll result (2.10.42).
+    Smart {
+        address: String,
+        result: Result<
+            (
+                Vec<hyperliquid_terminal::model::SmartFill>,
+                hyperliquid_terminal::model::SmartAccount,
+            ),
+            String,
+        >,
+    },
     UpdateProgress(u64, u64),
     /// (is_exe, version, result path)
     UpdateDownloaded(bool, String, Result<std::path::PathBuf, String>),

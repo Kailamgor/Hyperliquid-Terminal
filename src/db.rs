@@ -8,15 +8,30 @@
 //!   settings(key PRIMARY KEY, value)
 //!       user settings + one overwritten `last_markets_<scope>` JSON row
 //!       per scope (latest ranking only, never accumulated history)
-//!   candles(coin, interval, ts, open, high, low, close, volume)
-//!       PRIMARY KEY (coin, interval, ts) — cache for instant display,
-//!       STALE fallback, and points/zoom changes without refetching.
+//!   candles(venue, coin, interval, ts, open, high, low, close, volume)
+//!       PRIMARY KEY (venue, coin, interval, ts) — cache for instant
+//!       display, STALE fallback, and points/zoom changes without
+//!       refetching. Venue added in 2.10.42 (Data page already mixes
+//!       BN/OKX/Lighter/HYPE): pre-2.10.42 rows migrate to venue
+//!       'hl', so a same-named coin on another venue can never
+//!       overwrite Hyperliquid candles. Existing callers keep the
+//!       venue-less methods, which are exactly venue 'hl'.
 //! The old `market_snapshots` ranking-history table is dropped on open.
 
 use crate::model::{tf_millis, Candle, Market, Scope};
 use std::collections::HashMap;
 use rusqlite::{params, Connection};
 use std::path::PathBuf;
+
+/// Venue key for Hyperliquid candles; all pre-2.10.42 rows and
+/// every venue-less caller use this.
+pub const HL_VENUE: &str = "hl";
+
+/// Normalise a venue key: trimmed, lowercase, empty -> 'hl'.
+pub fn norm_venue(venue: &str) -> String {
+    let v = venue.trim().to_ascii_lowercase();
+    if v.is_empty() { HL_VENUE.to_string() } else { v }
+}
 
 pub struct Db {
     conn: Connection,
@@ -88,17 +103,12 @@ pub fn default_db_path() -> PathBuf {
 
 impl Db {
     pub fn open(path: PathBuf) -> Result<Db, String> {
-        let conn = Connection::open(&path).map_err(|e| e.to_string())?;
+        let mut conn = Connection::open(&path).map_err(|e| e.to_string())?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA cache_size=-8000;
              PRAGMA temp_store=MEMORY;
-             CREATE TABLE IF NOT EXISTS candles(
-                 coin TEXT NOT NULL, interval TEXT NOT NULL, ts INTEGER NOT NULL,
-                 open REAL, high REAL, low REAL, close REAL, volume REAL,
-                 PRIMARY KEY(coin, interval, ts));
-             CREATE INDEX IF NOT EXISTS idx_candles_ts ON candles(ts);
              CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
              -- 2.2 slim-down: ranking history is gone. Dropping the old
              -- table (and its index) migrates pre-2.2 databases in place;
@@ -107,7 +117,66 @@ impl Db {
              DROP TABLE IF EXISTS market_snapshots;",
         )
         .map_err(|e| e.to_string())?;
+        Self::migrate_candles_venue(&mut conn)?;
         Ok(Db { conn, path })
+    }
+
+    /// Candles venue migration (2.10.42): create the venue-keyed
+    /// table on fresh DBs; on a pre-2.10.42 DB rebuild it in one
+    /// transaction, tagging every existing row venue 'hl'.
+    /// Idempotent: a DB that already has the column is untouched.
+    fn migrate_candles_venue(conn: &mut Connection) -> Result<(), String> {
+        let has_table: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='candles'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        if !has_table {
+            conn.execute_batch(
+                "CREATE TABLE candles(
+                     venue TEXT NOT NULL DEFAULT 'hl',
+                     coin TEXT NOT NULL, interval TEXT NOT NULL, ts INTEGER NOT NULL,
+                     open REAL, high REAL, low REAL, close REAL, volume REAL,
+                     PRIMARY KEY(venue, coin, interval, ts));
+                 CREATE INDEX idx_candles_ts ON candles(ts);",
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        let has_venue: bool = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(candles)")
+                .map_err(|e| e.to_string())?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| e.to_string())?;
+            cols.flatten().collect::<Vec<_>>().iter().any(|c| c == "venue")
+        };
+        if has_venue {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_candles_ts ON candles(ts);",
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute_batch(
+            "CREATE TABLE candles_venue_new(
+                 venue TEXT NOT NULL DEFAULT 'hl',
+                 coin TEXT NOT NULL, interval TEXT NOT NULL, ts INTEGER NOT NULL,
+                 open REAL, high REAL, low REAL, close REAL, volume REAL,
+                 PRIMARY KEY(venue, coin, interval, ts));
+             INSERT INTO candles_venue_new(venue,coin,interval,ts,open,high,low,close,volume)
+                 SELECT 'hl',coin,interval,ts,open,high,low,close,volume FROM candles;
+             DROP TABLE candles;
+             ALTER TABLE candles_venue_new RENAME TO candles;
+             CREATE INDEX idx_candles_ts ON candles(ts);",
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
     }
 
     /// Store candles, writing only rows that are new or actually
@@ -119,6 +188,12 @@ impl Db {
     /// f64 bits SQLite stored — and only differences go through
     /// the cached upsert statement. Returns rows written.
     pub fn upsert_candles(&mut self, coin: &str, interval: &str, candles: &[Candle]) -> usize {
+        self.upsert_candles_venue(HL_VENUE, coin, interval, candles)
+    }
+
+    /// Venue-keyed upsert (2.10.42); see `upsert_candles`.
+    pub fn upsert_candles_venue(&mut self, venue: &str, coin: &str, interval: &str, candles: &[Candle]) -> usize {
+        let venue = norm_venue(venue);
         if candles.is_empty() {
             return 0;
         }
@@ -132,12 +207,12 @@ impl Db {
         {
             let mut stmt = match tx.prepare_cached(
                 "SELECT ts,open,high,low,close,volume FROM candles
-                 WHERE coin=?1 AND interval=?2 AND ts>=?3 AND ts<=?4",
+                 WHERE venue=?1 AND coin=?2 AND interval=?3 AND ts>=?4 AND ts<=?5",
             ) {
                 Ok(s) => s,
                 Err(_) => return 0,
             };
-            let rows = stmt.query_map(params![coin, interval, min_ts, max_ts], |r| {
+            let rows = stmt.query_map(params![venue, coin, interval, min_ts, max_ts], |r| {
                 Ok(Candle {
                     ts: r.get(0)?,
                     open: r.get(1)?,
@@ -169,17 +244,17 @@ impl Db {
         let written = changed.len();
         if written > 0 {
             let mut stmt = match tx.prepare_cached(
-                "INSERT INTO candles(coin,interval,ts,open,high,low,close,volume)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
-                 ON CONFLICT(coin,interval,ts) DO UPDATE SET
-                   open=?4, high=?5, low=?6, close=?7, volume=?8",
+                "INSERT INTO candles(venue,coin,interval,ts,open,high,low,close,volume)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                 ON CONFLICT(venue,coin,interval,ts) DO UPDATE SET
+                   open=?5, high=?6, low=?7, close=?8, volume=?9",
             ) {
                 Ok(s) => s,
                 Err(_) => return 0,
             };
             for c in changed {
                 let _ = stmt.execute(params![
-                    coin, interval, c.ts, c.open, c.high, c.low, c.close, c.volume
+                    venue, coin, interval, c.ts, c.open, c.high, c.low, c.close, c.volume
                 ]);
             }
         }
@@ -188,14 +263,20 @@ impl Db {
     }
 
     pub fn load_candles(&mut self, coin: &str, interval: &str, points: usize) -> Vec<Candle> {
+        self.load_candles_venue(HL_VENUE, coin, interval, points)
+    }
+
+    /// Venue-keyed load (2.10.42); see `load_candles`.
+    pub fn load_candles_venue(&mut self, venue: &str, coin: &str, interval: &str, points: usize) -> Vec<Candle> {
+        let venue = norm_venue(venue);
         let mut stmt = match self.conn.prepare_cached(
             "SELECT ts,open,high,low,close,volume FROM candles
-             WHERE coin=?1 AND interval=?2 ORDER BY ts DESC LIMIT ?3",
+             WHERE venue=?1 AND coin=?2 AND interval=?3 ORDER BY ts DESC LIMIT ?4",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        let rows = stmt.query_map(params![coin, interval, points as i64], |r| {
+        let rows = stmt.query_map(params![venue, coin, interval, points as i64], |r| {
             Ok(Candle {
                 ts: r.get(0)?,
                 open: r.get(1)?,
@@ -226,9 +307,20 @@ impl Db {
         interval: &str,
         points: usize,
     ) -> HashMap<String, Vec<Candle>> {
+        self.load_candles_batch_venue(HL_VENUE, coins, interval, points)
+    }
+
+    /// Venue-keyed batch load (2.10.42).
+    pub fn load_candles_batch_venue(
+        &mut self,
+        venue: &str,
+        coins: &[String],
+        interval: &str,
+        points: usize,
+    ) -> HashMap<String, Vec<Candle>> {
         let mut out: HashMap<String, Vec<Candle>> = HashMap::new();
         for coin in coins {
-            let cs = self.load_candles(coin, interval, points);
+            let cs = self.load_candles_venue(venue, coin, interval, points);
             if !cs.is_empty() {
                 out.insert(coin.clone(), cs);
             }
@@ -239,11 +331,17 @@ impl Db {
     /// Newest stored ts for one series (0 when empty) — a pure
     /// MAX(ts) PK-index probe, no COUNT(*) scan (2.9.36).
     pub fn candle_latest_ts(&self, coin: &str, interval: &str) -> i64 {
+        self.candle_latest_ts_venue(HL_VENUE, coin, interval)
+    }
+
+    /// Venue-keyed latest-ts probe (2.10.42).
+    pub fn candle_latest_ts_venue(&self, venue: &str, coin: &str, interval: &str) -> i64 {
+        let venue = norm_venue(venue);
         self.conn
             .query_row(
                 "SELECT COALESCE(MAX(ts),0) FROM candles
-                 WHERE coin=?1 AND interval=?2",
-                params![coin, interval],
+                 WHERE venue=?1 AND coin=?2 AND interval=?3",
+                params![venue, coin, interval],
                 |r| r.get::<_, i64>(0),
             )
             .unwrap_or(0)
@@ -256,16 +354,22 @@ impl Db {
     /// which the prefetch scan ran thousands of times on the
     /// UI thread.
     pub fn candle_coverage(&self, coin: &str, interval: &str, want: usize) -> (bool, i64) {
-        let latest = self.candle_latest_ts(coin, interval);
+        self.candle_coverage_venue(HL_VENUE, coin, interval, want)
+    }
+
+    /// Venue-keyed coverage probe (2.10.42).
+    pub fn candle_coverage_venue(&self, venue: &str, coin: &str, interval: &str, want: usize) -> (bool, i64) {
+        let venue = norm_venue(venue);
+        let latest = self.candle_latest_ts_venue(&venue, coin, interval);
         if latest == 0 || want == 0 {
             return (want == 0 && latest > 0, latest);
         }
         let nth: Option<i64> = self
             .conn
             .query_row(
-                "SELECT ts FROM candles WHERE coin=?1 AND interval=?2
-                 ORDER BY ts DESC LIMIT 1 OFFSET ?3",
-                params![coin, interval, (want - 1) as i64],
+                "SELECT ts FROM candles WHERE venue=?1 AND coin=?2 AND interval=?3
+                 ORDER BY ts DESC LIMIT 1 OFFSET ?4",
+                params![venue, coin, interval, (want - 1) as i64],
                 |r| r.get::<_, i64>(0),
             )
             .ok();
@@ -316,7 +420,7 @@ impl Db {
     }
 
     /// Delete cached candles older than retention days, but always keep
-    /// the newest 300 per (coin, interval) so the Single Chart long
+    /// the newest 300 per (venue, coin, interval) so the Single Chart long
     /// window survives even at large TFs (300×1d is 300 days).
     pub fn prune(&self, retention_days: i64, now_ms: i64) {
         if retention_days <= 0 {
@@ -336,7 +440,7 @@ impl Db {
             "DELETE FROM candles WHERE ts<?1 AND rowid IN (
                  SELECT rowid FROM (
                      SELECT rowid, ROW_NUMBER() OVER (
-                         PARTITION BY coin, interval ORDER BY ts DESC) AS rn
+                         PARTITION BY venue, coin, interval ORDER BY ts DESC) AS rn
                      FROM candles)
                  WHERE rn > 300)",
             params![cutoff],
@@ -518,6 +622,44 @@ mod tests {
         db.upsert_candles("BTC", "1d", &cs);
         db.prune(3, 400 * day);
         assert_eq!(db.candle_count(), 300);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// 2.10.42 venue migration: a pre-venue DB keeps every row,
+    /// tagged 'hl'; reopening is idempotent; the same coin on
+    /// another venue never overwrites HL candles.
+    #[test]
+    fn venue_migration_tags_hl_and_isolates_venues() {
+        let dir = temp_dir("venue");
+        let path = dir.join("old.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE candles(
+                     coin TEXT NOT NULL, interval TEXT NOT NULL, ts INTEGER NOT NULL,
+                     open REAL, high REAL, low REAL, close REAL, volume REAL,
+                     PRIMARY KEY(coin, interval, ts));
+                 INSERT INTO candles VALUES('BTC','15m',1000,1,2,0.5,1.5,10);
+                 INSERT INTO candles VALUES('BTC','15m',2000,1.5,2.5,1,2,20);",
+            )
+            .unwrap();
+        }
+        let mut db = Db::open(path.clone()).unwrap();
+        assert_eq!(db.candle_count(), 2);
+        assert_eq!(db.load_candles("BTC", "15m", 60)[1].close, 2.0);
+        assert_eq!(db.load_candles_venue("hl", "BTC", "15m", 60).len(), 2);
+        assert_eq!(db.load_candles_venue("bn", "BTC", "15m", 60).len(), 0);
+        // Same coin/interval/ts on BN: separate row, HL untouched.
+        let bn = [Candle { ts: 2000, open: 9.0, high: 9.0, low: 9.0, close: 9.5, volume: 1.0 }];
+        assert_eq!(db.upsert_candles_venue("BN", "BTC", "15m", &bn), 1);
+        assert_eq!(db.candle_count(), 3);
+        assert_eq!(db.load_candles("BTC", "15m", 60)[1].close, 2.0);
+        assert_eq!(db.load_candles_venue("bn", "BTC", "15m", 60)[0].close, 9.5);
+        assert_eq!(db.candle_latest_ts_venue("bn", "BTC", "15m"), 2000);
+        assert_eq!(db.candle_coverage_venue("bn", "BTC", "15m", 1), (true, 2000));
+        drop(db);
+        // Reopen: migration idempotent, rows intact.
+        let db = Db::open(path).unwrap();
+        assert_eq!(db.candle_count(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

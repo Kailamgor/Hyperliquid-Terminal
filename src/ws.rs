@@ -54,9 +54,36 @@ fn b64(data: &[u8]) -> String {
     out
 }
 
+/// Fresh unpredictable mask per frame (2.10.42; was a fixed
+/// constant). No new crate: `RandomState` is OS-seeded per
+/// instance, so hashing a monotonic counter through a fresh
+/// hasher yields unpredictable bytes each call.
+fn random_bytes<const N: usize>() -> [u8; N] {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut out = [0u8; N];
+    let mut filled = 0;
+    while filled < N {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(n);
+        h.write_u64(std::process::id() as u64);
+        if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            h.write_u128(d.as_nanos());
+        }
+        let bytes = h.finish().to_be_bytes();
+        let take = (N - filled).min(8);
+        out[filled..filled + take].copy_from_slice(&bytes[..take]);
+        filled += take;
+    }
+    out
+}
+
 fn send_frame<S: Write>(s: &mut S, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
-    // Client frames must be masked (RFC6455 5.3).
-    let mask = [0x5au8, 0xa5, 0x3c, 0xc3];
+    // Client frames must be masked (RFC6455 5.3) with a fresh
+    // unpredictable mask per frame (2.10.42).
+    let mask = random_bytes::<4>();
     let mut hdr = vec![0x80 | opcode];
     match payload.len() {
         n if n < 126 => hdr.push(0x80 | n as u8),
@@ -167,7 +194,7 @@ fn ws_connect(
     tls.get_mut()
         .set_read_timeout(Some(Duration::from_secs(1)))
         .ok();
-    let key = b64(&[7u8; 16]);
+    let key = b64(&random_bytes::<16>());
     // User-Agent: some venues' edge (Cloudflare in front
     // of OKX/Lighter) rejects bare upgrade requests.
     let req = format!(
@@ -1015,4 +1042,29 @@ fn run_trunk(
             Ok(())
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_is_fresh_and_frame_roundtrips() {
+        // Masks vary per call (collect several; all-identical
+        // would mean the fixed-mask bug is back).
+        let masks: Vec<[u8; 4]> = (0..16).map(|_| random_bytes::<4>()).collect();
+        assert!(masks.windows(2).any(|w| w[0] != w[1]));
+        // Frame: FIN+opcode, masked bit, mask, XORed payload.
+        let mut wire: Vec<u8> = Vec::new();
+        send_frame(&mut wire, 0x1, b"hello").unwrap();
+        assert_eq!(wire[0], 0x81);
+        assert_eq!(wire[1], 0x80 | 5);
+        let mask = &wire[2..6];
+        let decoded: Vec<u8> = wire[6..]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ mask[i % 4])
+            .collect();
+        assert_eq!(decoded, b"hello");
+    }
 }

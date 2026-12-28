@@ -188,6 +188,13 @@ impl App {
             .get_setting("wall_rank_trigger_15m")
             .map(|text| hyperliquid_terminal::model::rank_trigger_parse(&text, now_ms()))
             .unwrap_or_default();
+        // Smart Money tracked addresses (2.10.42): DB-persisted,
+        // empty by default -- no shipped/invented addresses.
+        let smart_addresses = db
+            .get_setting("smart_addresses")
+            .map(|j| hyperliquid_terminal::model::smart_addresses_from_json(&j))
+            .unwrap_or_default();
+        let smart_selected = smart_addresses.first().map(|a| a.address.clone());
         let start_maximized = settings.start_maximized;
         let mut app = App {
             db,
@@ -196,12 +203,14 @@ impl App {
                 Some("settings") => View::Settings,
                 Some("focus") | Some("single") => View::Focus,
                 Some("data") => View::Data,
+                Some("smart") => View::Smart,
                 Some("top48") | Some("list") | Some("watchlist") => View::List,
                 Some(_) => View::Wall,
                 None => match layout_view.as_deref() {
                     Some("list") => View::List,
                     Some("single") => View::Focus,
                     Some("data") => View::Data,
+                    Some("smart") => View::Smart,
                     Some("settings") => View::Settings,
                     _ => View::Wall,
                 },
@@ -251,6 +260,23 @@ impl App {
             liq_last_at: None,
             liq_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             liq_sub: None,
+            smart_addresses,
+            smart_input: String::new(),
+            smart_label_input: String::new(),
+            smart_selected,
+            smart_accounts: HashMap::new(),
+            smart_fills: HashMap::new(),
+            smart_seen: HashMap::new(),
+            smart_baseline: HashSet::new(),
+            smart_unread: 0,
+            smart_toasts: Vec::new(),
+            smart_events: std::collections::VecDeque::new(),
+            smart_poll_next: None,
+            smart_poll_idx: 0,
+            smart_in_flight: None,
+            smart_last_poll: HashMap::new(),
+            smart_error: String::new(),
+            smart_delete_hold: None,
             focus_fetched_at: HashMap::new(),
             focus_attempt_at: HashMap::new(),
             daily_hl: HashMap::new(),
@@ -474,6 +500,62 @@ impl App {
             Some("volume-asc") => app.settings.sort_mode = SortMode::VolumeAsc,
             Some("price") => app.settings.sort_mode = SortMode::Price,
             _ => {}
+        }
+
+        // Smart Money preview seed (2.10.42, env-gated SYNTHETIC):
+        // HLTERMINAL_SMART_DEMO=1 shows a populated page for
+        // screenshots. Clearly labelled DEMO, never persisted,
+        // address is the zero-ish placeholder, fills invented
+        // for layout only -- never presented as live data.
+        if env_override("SMART_DEMO").as_deref() == Some("1") {
+            use hyperliquid_terminal::model::{SmartAccount, SmartAddress, SmartFill, SmartPosition};
+            let addr = "0x0000000000000000000000000000000000000001".to_string();
+            app.smart_addresses = vec![
+                SmartAddress { address: addr.clone(), label: "DEMO whale".into() },
+                SmartAddress {
+                    address: "0x0000000000000000000000000000000000000002".into(),
+                    label: "DEMO second".into(),
+                },
+            ];
+            app.smart_selected = Some(addr.clone());
+            app.smart_accounts.insert(addr.clone(), SmartAccount {
+                account_value: 1_234_567.0,
+                withdrawable: 456_789.0,
+                positions: vec![
+                    SmartPosition { coin: "BTC".into(), szi: 2.5, entry_px: 97_500.0,
+                        position_value: 246_250.0, unrealized_pnl: 6_250.0,
+                        liquidation_px: Some(78_000.0), leverage: 5.0 },
+                    SmartPosition { coin: "ETH".into(), szi: -40.0, entry_px: 3_420.0,
+                        position_value: 134_800.0, unrealized_pnl: -2_000.0,
+                        liquidation_px: Some(4_100.0), leverage: 3.0 },
+                ],
+            });
+            let now = now_ms();
+            app.smart_fills.insert(addr.clone(), vec![
+                SmartFill { coin: "BTC".into(), px: 98_500.0, sz: 1.2, side: "B".into(),
+                    time_ms: now - 120_000, start_position: 1.3, dir: "Open Long".into(),
+                    closed_pnl: 0.0, hash: "0xdemo1".into(), oid: 1, tid: 1,
+                    crossed: true, fee: 42.0 },
+                SmartFill { coin: "ETH".into(), px: 3_370.0, sz: 40.0, side: "A".into(),
+                    time_ms: now - 900_000, start_position: 0.0, dir: "Open Short".into(),
+                    closed_pnl: 0.0, hash: "0xdemo2".into(), oid: 2, tid: 2,
+                    crossed: true, fee: 48.0 },
+                SmartFill { coin: "SOL".into(), px: 212.5, sz: 300.0, side: "A".into(),
+                    time_ms: now - 3_600_000, start_position: 300.0, dir: "Close Long".into(),
+                    closed_pnl: 8_400.0, hash: "0xdemo3".into(), oid: 3, tid: 3,
+                    crossed: false, fee: 22.0 },
+            ]);
+            app.smart_baseline.insert(addr.clone());
+            // Preview only: keep synthetic data from being
+            // overwritten by a live poll of the placeholder.
+            app.smart_poll_next = Some(Instant::now() + Duration::from_secs(3600));
+            app.smart_last_poll.insert(addr, Instant::now());
+            app.smart_events.push_front((now - 120_000,
+                "【大額】聰明錢 DEMO whale：Open Long BTC 1.2 @ 98500（約 $118200）".into()));
+            app.smart_toasts.push((
+                "【大額】聰明錢 DEMO whale：Open Long BTC 1.2 @ 98500（約 $118200）".into(),
+                Instant::now(),
+            ));
         }
         if env_override("SHOT_OFFLINE").as_deref() == Some("1")
             && !app.markets.is_empty()

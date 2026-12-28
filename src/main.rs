@@ -22,6 +22,7 @@ mod orderflow;
 mod data_ui;
 mod data_cards;
 mod single_ui;
+mod smart_ui;
 mod util;
 mod wall_ui;
 mod ws;
@@ -76,6 +77,9 @@ pub(crate) enum View {
     /// Data page (2.10.28): footprint + DOM + heatmap,
     /// multi-source. Shares the Single focus coin + TF.
     Data,
+    /// Smart Money page (2.10.42): watched public addresses,
+    /// fill notifications. F6.
+    Smart,
     Settings,
 }
 
@@ -213,6 +217,27 @@ pub(crate) struct App {
     pub(crate) liq_last_at: Option<Instant>,
     pub(crate) liq_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) liq_sub: Option<String>,
+    /// Smart Money (2.10.42): tracked public addresses (DB
+    /// `smart_addresses`), per-address account/fills/seen keys,
+    /// baseline set (first poll never notifies), unread count,
+    /// toast stack + notification log, poll scheduler state.
+    pub(crate) smart_addresses: Vec<hyperliquid_terminal::model::SmartAddress>,
+    pub(crate) smart_input: String,
+    pub(crate) smart_label_input: String,
+    pub(crate) smart_selected: Option<String>,
+    pub(crate) smart_accounts: HashMap<String, hyperliquid_terminal::model::SmartAccount>,
+    pub(crate) smart_fills: HashMap<String, Vec<hyperliquid_terminal::model::SmartFill>>,
+    pub(crate) smart_seen: HashMap<String, HashSet<String>>,
+    pub(crate) smart_baseline: HashSet<String>,
+    pub(crate) smart_unread: usize,
+    pub(crate) smart_toasts: Vec<(String, Instant)>,
+    pub(crate) smart_events: std::collections::VecDeque<(i64, String)>,
+    pub(crate) smart_poll_next: Option<Instant>,
+    pub(crate) smart_poll_idx: usize,
+    pub(crate) smart_in_flight: Option<String>,
+    pub(crate) smart_last_poll: HashMap<String, Instant>,
+    pub(crate) smart_error: String,
+    pub(crate) smart_delete_hold: Option<(String, Instant)>,
     pub(crate) focus_fetched_at: HashMap<String, Instant>,
     pub(crate) focus_attempt_at: HashMap<String, Instant>,
     pub(crate) daily_hl: HashMap<String, (f64, f64)>,

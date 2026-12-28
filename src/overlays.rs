@@ -101,7 +101,7 @@ impl App {
             ("Space / M", "Dock／Dashboard", "Dock / Dashboard"),
             ("Tab / Shift+Tab", "切頁 Wall/List/Single/數據/設定", "Cycle Wall/List/Single/Data/Settings"),
             ("Ctrl+Esc", "入設定頁（Tab/F4/長按 Esc 亦可）", "Settings (Tab/F4/hold Esc too)"),
-            ("F1–F5", "多圖牆/列表/單圖/設定/數據（F5）", "Wall/List/Single/Settings/Data (F5)"),
+            ("F1–F6", "多圖牆/列表/單圖/設定/數據（F5）/聰明錢（F6）", "Wall/List/Single/Settings/Data (F5)/Smart Money (F6)"),
             ("+ / −", "折點 ±10（60–180）", "Points +/-10 (60-180)"),
             ("滾輪", "多圖牆折點上−10下+10 / 單圖縮放", "Wall points up-10/down+10 / zoom"),
             ("滾輪/側滾輪", "停留分區控制；單圖側鍵切幣", "Hover zone wheel; Single side-button coin"),

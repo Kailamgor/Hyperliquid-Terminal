@@ -283,6 +283,24 @@ pub fn fetch_recent_trades(
     Ok(out)
 }
 
+
+/// Smart-money poll (2.10.42): public, keyless `userFills` +
+/// `clearinghouseState` for one watched address. Sequential in
+/// the caller's worker thread; the scheduler staggers addresses
+/// (model::smart_poll_gap_secs) and honours the global 429
+/// cooldown, so this never bursts the weight budget. A 429
+/// surfaces as Err containing "429" for that cooldown.
+pub fn fetch_smart_money(
+    address: &str,
+) -> Result<(Vec<crate::model::SmartFill>, crate::model::SmartAccount), String> {
+    let fills_v = post_info(json!({"type": "userFills", "user": address}))?;
+    let state_v = post_info(json!({"type": "clearinghouseState", "user": address}))?;
+    Ok((
+        crate::model::parse_user_fills(&fills_v),
+        crate::model::parse_clearinghouse_state(&state_v),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

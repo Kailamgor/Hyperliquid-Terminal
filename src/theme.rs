@@ -350,7 +350,7 @@ pub fn draw_wall_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
 /// icons were never replaced (old font glyphs / emoji).
 /// No glyph/emoji dependency anywhere in the sidebar.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum NavIcon { Wall, List, Single, Data, Settings, Mini }
+pub enum NavIcon { Wall, List, Single, Data, Smart, Settings, Mini }
 
 pub fn draw_nav_icon(painter: &egui::Painter, icon: NavIcon, center: Pos2, color: Color32) {
     let stroke = Stroke::new(1.6_f32, color);
@@ -400,6 +400,16 @@ pub fn draw_nav_icon(painter: &egui::Painter, icon: NavIcon, center: Pos2, color
                     painter.rect_filled(cell, 0.8, color);
                 }
             }
+        }
+        NavIcon::Smart => {
+            // Radar/target: two rings + centre dot + sweep tick.
+            painter.circle_stroke(center, 7.5, Stroke::new(1.3_f32, color));
+            painter.circle_stroke(center, 4.0, Stroke::new(1.1_f32, color));
+            painter.circle_filled(center, 1.7, color);
+            painter.line_segment(
+                [center, Pos2::new(center.x + 5.3, center.y - 5.3)],
+                Stroke::new(1.4_f32, color),
+            );
         }
         NavIcon::Settings => {
             // Gear: ring + hub + eight teeth ticks.
