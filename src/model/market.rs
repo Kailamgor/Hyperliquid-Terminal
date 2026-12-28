@@ -689,13 +689,15 @@ pub fn rank_label(rank: usize) -> String {
 /// more detailed than the old bubble: hand-drawn podium
 /// triangle (theme::draw_rank_triangle, 2.10.36 icon
 /// language, never an emoji or ▲/▼ glyph) + "24h" label +
-/// places moved vs ~1m ago. The delta is the SAME trunk
-/// as the List "1m順位" column (ticker_signals, combined
-/// 24h-volume rank vs the 55-90s-ago meta snapshot, zero
-/// extra fetch), so Wall and List never disagree. Only
-/// the combined Top 48 carries a baseline: below it (or
-/// before the first baseline) the bubble reads "24h —",
-/// never a dressed-up number; unchanged reads "24h --".
+/// places moved vs the long-window baseline (2.10.43:
+/// full-market rank snapshots persisted in the DB, delta
+/// vs ~24h ago, label showing the true window while
+/// history builds -- the 2.10.40 ~1m comparison under a
+/// "24h" label only ever read flat). The List "1m順位"
+/// column keeps its own honest 1-minute window. Every
+/// rank carries a baseline; before the first one (or a
+/// coin newer than it) the bubble reads "24h —", never
+/// a dressed-up number; unchanged reads "--".
 /// |delta| >= 3 is full up/down colour, smaller moves
 /// stay muted (the ticker noise rule). Narrow cells drop
 /// the "24h" label and keep icon + number (compact tier,
@@ -819,19 +821,91 @@ pub fn rank_trigger_parse(
     map
 }
 
-/// Rank bubble content (2.10.40): (podium-triangle
-/// direction -- Some(true) up / Some(false) down / None
-/// for flat or unknown, which draw no triangle --, the
-/// "24h" label when the tier carries it, the value text,
-/// colour tier). Detailed tier: label "24h" + places;
-/// compact (narrow cell): no label, icon + places only.
-/// Flat reads "--", no baseline reads "—" so unknown
-/// never poses as no-move.
+/// Rank-history baseline (2.10.43, Yip screenshot: every
+/// bubble read "24h --"): the 2.10.40 bubble labelled
+/// "24h" but compared against a ~1-minute-ago snapshot,
+/// and a 24h-volume rank essentially never moves in one
+/// minute, so flat was the only state anyone ever saw --
+/// while the 15-minute trigger kept those flat bubbles
+/// up long after the flicker that raised them. The fix
+/// is a real long-window baseline: full-market rank
+/// snapshots sampled every 5 minutes and persisted in
+/// the DB for 26h, delta vs the snapshot closest to
+/// 24h ago. Until a day of history exists the oldest
+/// snapshot at least 10 minutes old is the baseline and
+/// the bubble label says its true age ("10m", "6h",
+/// then "24h") -- never a dressed-up window. All ranks
+/// carry a baseline (not just the Top 48), so cells
+/// below #48 show their move too.
+pub const RANK_HISTORY_SAMPLE_MS: i64 = 5 * 60_000;
+pub const RANK_HISTORY_KEEP_MS: i64 = 26 * 3_600_000;
+pub const RANK_BASELINE_TARGET_MS: i64 = 24 * 3_600_000;
+pub const RANK_BASELINE_MIN_AGE_MS: i64 = 10 * 60_000;
+
+/// Pick the baseline snapshot timestamp from ascending
+/// snapshot times: the one closest to 24h ago once any
+/// snapshot is at least ~23h old; before that, the
+/// oldest snapshot that clears the minimum age (so the
+/// window grows honestly toward 24h). None while every
+/// snapshot is younger than the minimum.
+pub fn rank_baseline_pick(times: &[i64], now_ms: i64) -> Option<i64> {
+    let eligible: Vec<i64> = times
+        .iter()
+        .copied()
+        .filter(|ts| now_ms - ts >= RANK_BASELINE_MIN_AGE_MS)
+        .collect();
+    let oldest = *eligible.first()?;
+    if now_ms - oldest >= RANK_BASELINE_TARGET_MS - 3_600_000 {
+        let target = now_ms - RANK_BASELINE_TARGET_MS;
+        eligible
+            .into_iter()
+            .min_by_key(|ts| (ts - target).abs())
+    } else {
+        Some(oldest)
+    }
+}
+
+/// Bubble window label from the baseline's true age:
+/// minutes under 90m, rounded hours after ("24h" once
+/// the day-old snapshot is in reach).
+pub fn rank_baseline_label(age_ms: i64) -> String {
+    let mins = (age_ms.max(0) / 60_000).max(1);
+    if mins < 90 {
+        format!("{mins}m")
+    } else {
+        format!("{}h", (mins + 30) / 60)
+    }
+}
+
+/// A triggered bubble only stays up while its content
+/// is a real move: the 2.10.40 gate kept 15-minute
+/// triggers visible with "--" content (the 1-minute
+/// delta had already returned to flat), which is the
+/// screenshot Yip flagged. Hover/selected still show
+/// flat honestly; the trigger alone never does.
+pub fn wall_badge_triggered(active: bool, delta: Option<i32>) -> bool {
+    active && matches!(delta, Some(d) if d != 0)
+}
+
+/// Rank bubble content (2.10.40, window fixed 2.10.43):
+/// (podium-triangle direction -- Some(true) up /
+/// Some(false) down / None for flat or unknown, which
+/// draw no triangle --, the window label when the tier
+/// carries it, the value text, colour tier). Detailed
+/// tier: label ("24h", or the true younger age while
+/// history builds) + places; compact (narrow cell): no
+/// label, icon + places only. Flat reads "--", no
+/// baseline reads "—" so unknown never poses as no-move.
 pub fn rank_bubble(
     delta: Option<i32>,
     compact: bool,
-) -> (Option<bool>, Option<&'static str>, String, PillTier) {
-    let label = if compact { None } else { Some("24h") };
+    window_label: &str,
+) -> (Option<bool>, Option<String>, String, PillTier) {
+    let label = if compact {
+        None
+    } else {
+        Some(window_label.to_string())
+    };
     match delta {
         Some(d) if d > 0 => (
             Some(true),
@@ -1416,30 +1490,30 @@ mod tests {
         // Detailed label: podium direction + "24h" + places;
         // emphasis at |delta| >= 3, muted below.
         assert_eq!(
-            rank_bubble(Some(3), false),
-            (Some(true), Some("24h"), "3".into(), PillTier::Up)
+            rank_bubble(Some(3), false, "24h"),
+            (Some(true), Some("24h".into()), "3".into(), PillTier::Up)
         );
         assert_eq!(
-            rank_bubble(Some(-5), false),
-            (Some(false), Some("24h"), "5".into(), PillTier::Down)
+            rank_bubble(Some(-5), false, "24h"),
+            (Some(false), Some("24h".into()), "5".into(), PillTier::Down)
         );
-        assert_eq!(rank_bubble(Some(2), false).3, PillTier::Muted);
-        assert_eq!(rank_bubble(Some(-1), false).3, PillTier::Muted);
+        assert_eq!(rank_bubble(Some(2), false, "24h").3, PillTier::Muted);
+        assert_eq!(rank_bubble(Some(-1), false, "24h").3, PillTier::Muted);
         // Flat "--" and no-baseline "—" draw no triangle.
         assert_eq!(
-            rank_bubble(Some(0), false),
-            (None, Some("24h"), "--".into(), PillTier::Muted)
+            rank_bubble(Some(0), false, "24h"),
+            (None, Some("24h".into()), "--".into(), PillTier::Muted)
         );
         assert_eq!(
-            rank_bubble(None, false),
-            (None, Some("24h"), "\u{2014}".into(), PillTier::Muted)
+            rank_bubble(None, false, "24h"),
+            (None, Some("24h".into()), "\u{2014}".into(), PillTier::Muted)
         );
         // Compact tier drops the "24h" label only.
         assert_eq!(
-            rank_bubble(Some(3), true),
+            rank_bubble(Some(3), true, "24h"),
             (Some(true), None, "3".into(), PillTier::Up)
         );
-        assert_eq!(rank_bubble(None, true).2, "\u{2014}");
+        assert_eq!(rank_bubble(None, true, "24h").2, "\u{2014}");
         // Tier choice from measured widths: wide cell keeps
         // the detailed bubble, narrow cell goes compact.
         assert!(!wall_bubble_compact(220.0, 64.0));
@@ -1449,6 +1523,52 @@ mod tests {
         // right edge overhangs by 4 into the grid gap.
         let (x, y, w, h) = corner_bubble_rect(100.0, 200.0, 220.0, 64.0);
         assert_eq!((x, y, w, h), (260.0, 192.0, 64.0, 16.0));
+        // Triggered bubbles need real content (2.10.43):
+        // an active trigger with flat / unknown delta
+        // stays down; hover still shows flat honestly.
+        assert!(wall_badge_triggered(true, Some(2)));
+        assert!(wall_badge_triggered(true, Some(-1)));
+        assert!(!wall_badge_triggered(true, Some(0)));
+        assert!(!wall_badge_triggered(true, None));
+        assert!(!wall_badge_triggered(false, Some(2)));
+        // Younger-window label rides the bubble as-is.
+        assert_eq!(rank_bubble(Some(4), false, "6h").1, Some("6h".into()));
+    }
+
+    #[test]
+    fn rank_baseline_pick_and_label() {
+        let now = 100 * 3_600_000i64;
+        // No snapshot old enough yet: no baseline.
+        assert_eq!(rank_baseline_pick(&[], now), None);
+        assert_eq!(rank_baseline_pick(&[now - 60_000], now), None);
+        assert_eq!(
+            rank_baseline_pick(&[now - RANK_BASELINE_MIN_AGE_MS + 1], now),
+            None
+        );
+        // Young history: oldest eligible wins, window grows.
+        let young = [now - 3_600_000, now - 1_800_000, now - 60_000];
+        assert_eq!(rank_baseline_pick(&young, now), Some(now - 3_600_000));
+        // A day of history: closest to 24h ago, not oldest.
+        let day = [
+            now - 26 * 3_600_000,
+            now - 24 * 3_600_000 - 120_000,
+            now - 23 * 3_600_000,
+            now - 3_600_000,
+        ];
+        assert_eq!(
+            rank_baseline_pick(&day, now),
+            Some(now - 24 * 3_600_000 - 120_000)
+        );
+        // Gap across the target: nearest side wins.
+        let gap = [now - 25 * 3_600_000, now - 20 * 3_600_000];
+        assert_eq!(rank_baseline_pick(&gap, now), Some(now - 25 * 3_600_000));
+        // Labels say the true age.
+        assert_eq!(rank_baseline_label(10 * 60_000), "10m");
+        assert_eq!(rank_baseline_label(89 * 60_000), "89m");
+        assert_eq!(rank_baseline_label(90 * 60_000), "2h");
+        assert_eq!(rank_baseline_label(6 * 3_600_000), "6h");
+        assert_eq!(rank_baseline_label(24 * 3_600_000), "24h");
+        assert_eq!(rank_baseline_label(25 * 3_600_000), "25h");
     }
 
     #[test]

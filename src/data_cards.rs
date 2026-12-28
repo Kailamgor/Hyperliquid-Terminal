@@ -17,7 +17,8 @@
 
 use crate::*;
 use hyperliquid_terminal::model::{
-    big_trades, cvd_series, cvd_summary, fmt_notional, funding_extremes, funding_rates,
+    big_trades, cvd_series, cvd_summary, fmt_notional, funding_rates,
+    funding_suggest_window, funding_suggestions, FUNDING_SUGGEST_WINDOW_SECS,
     liq_summary, oi_change_pct, oi_notional, screener_rank, DataCard, DataCardLayout,
     TradePrint,
 };
@@ -65,8 +66,8 @@ fn card_intro(card: DataCard, zh: bool) -> &'static str {
         (DataCard::Trades, false) => "Largest prints in window: green = taker buy, red = taker sell",
         (DataCard::Screener, true) => "全市場異動排名：|24h%|·量·|資金費| 綜合，撳入跳幣",
         (DataCard::Screener, false) => "Market anomalies: |24h%| + volume + |funding|, click to jump",
-        (DataCard::Funding, true) => "HL 資金費：正＝多頭俾空頭、負＝空頭俾多頭",
-        (DataCard::Funding, false) => "HL funding: positive = longs pay shorts, negative = shorts pay",
+        (DataCard::Funding, true) => "結算前30分鐘列收費去向：正費做空收、負費做多收",
+        (DataCard::Funding, false) => "Last 30m before settlement: where to earn the fee",
     }
 }
 
@@ -1193,67 +1194,179 @@ impl App {
             egui::FontId::proportional(11.0),
             pal.muted,
         );
-        // Market funding extremes as arb candidates.
-        let universe = self.universe();
-        let rows_cap = (((body.bottom() - 16.0 - (body.top() + 54.0)) / 17.0).floor()
-            as usize)
-            .min(4);
-        let extremes = funding_extremes(&universe, rows_cap);
+        // Where to send money to earn the fee (2.10.43,
+        // Yip: "資金費卡建議把錢送去哪裏賺費用，結算前
+        // 半小時開始列出"): the ranked suggestion list
+        // only appears inside the last 30 minutes before
+        // the hourly settlement; before the window the
+        // card counts down to it instead of listing
+        // rates that still have time to flip. Each row:
+        // side that receives, hourly rate, fee per $10k
+        // notional over one settlement, 24h volume (thin
+        // markets flagged, never hidden). Click jumps.
+        // Preview hook: HLTERMINAL_FUNDING_WINDOW=1 with
+        // SHOT_OFFLINE pins the window open for shots.
+        let force_window = env_override("FUNDING_WINDOW").as_deref() == Some("1")
+            && env_override("SHOT_OFFLINE").as_deref() == Some("1");
+        let secs = if force_window { secs.min(25 * 60) } else { secs };
         let mut action = None;
         let mut y = body.top() + 54.0;
-        if !extremes.is_empty() {
+        if !funding_suggest_window(secs) {
+            let wait = secs - FUNDING_SUGGEST_WINDOW_SECS;
             painter.text(
-                egui::pos2(body.left(), y + 8.0),
+                egui::pos2(body.left(), y + 9.0),
                 egui::Align2::LEFT_CENTER,
-                if zh { "全市場極端：" } else { "Extremes:" },
+                if zh {
+                    format!(
+                        "收費去向：結算前30分鐘開始列出（仲有 {:02}:{:02} 入窗）",
+                        wait / 60,
+                        wait % 60
+                    )
+                } else {
+                    format!(
+                        "Fee destinations list from 30m before settlement (window in {:02}:{:02})",
+                        wait / 60,
+                        wait % 60
+                    )
+                },
+                egui::FontId::proportional(11.5),
+                pal.muted,
+            );
+            painter.text(
+                egui::pos2(body.left(), y + 27.0),
+                egui::Align2::LEFT_CENTER,
+                if zh {
+                    "太早列冇意思：費率結算前可以反轉"
+                } else {
+                    "Earlier is noise: the rate can flip before settlement"
+                },
                 egui::FontId::proportional(11.0),
                 pal.faint,
             );
-            let mut x = body.left() + if zh { 72.0 } else { 62.0 };
-            for (coin, funding) in &extremes {
-                let label = format!("{} {:+.3}%", coin, funding * 100.0);
-                let w = painter
-                    .layout_no_wrap(
-                        label.clone(),
-                        egui::FontId::monospace(11.0),
-                        pal.text,
+        } else {
+            painter.text(
+                egui::pos2(body.left(), y + 8.0),
+                egui::Align2::LEFT_CENTER,
+                if zh {
+                    format!(
+                        "去邊度收費（結算仲有 {:02}:{:02} · 按收費率排）",
+                        secs / 60,
+                        secs % 60
                     )
-                    .size()
-                    .x
-                    + 14.0;
-                if x + w > body.right() {
-                    break;
-                }
-                let chip = Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, 17.0));
+                } else {
+                    format!(
+                        "Where to earn the fee (settles in {:02}:{:02}, by earn rate)",
+                        secs / 60,
+                        secs % 60
+                    )
+                },
+                egui::FontId::proportional(11.5),
+                pal.text,
+            );
+            y += 20.0;
+            let universe = self.universe();
+            let rows_cap = (((body.bottom() - 18.0 - y) / 19.0).floor() as usize)
+                .clamp(1, 8);
+            let rows = funding_suggestions(&universe, rows_cap);
+            if rows.is_empty() {
+                painter.text(
+                    egui::pos2(body.left(), y + 9.0),
+                    egui::Align2::LEFT_CENTER,
+                    if zh { "全市場未有非零資金費" } else { "No non-zero funding in the market" },
+                    egui::FontId::proportional(11.5),
+                    pal.muted,
+                );
+            }
+            for (i, row) in rows.iter().enumerate() {
+                let rect = Rect::from_min_size(
+                    egui::pos2(body.left(), y),
+                    Vec2::new(body.width(), 18.0),
+                );
                 let resp = ui
                     .interact(
-                        chip,
-                        ui.id().with(("data-card-funding", coin)),
+                        rect,
+                        ui.id().with(("data-card-funding", &row.coin)),
                         egui::Sense::click(),
                     )
                     .hover_text_top(if zh {
-                        format!("跳去 {coin}（留喺 Data 頁）")
+                        format!("跳去 {}（留喺 Data 頁）", row.coin)
                     } else {
-                        format!("Jump to {coin} (stays on Data)")
+                        format!("Jump to {} (stays on Data)", row.coin)
                     });
-                painter.rect(
-                    chip,
-                    egui::Rounding::same(8),
-                    if resp.hovered() { pal.hover_bg } else { pal.inset_bg },
-                    egui::Stroke::new(1.0, pal.hairline),
-                    egui::StrokeKind::Inside,
+                if resp.hovered() {
+                    painter.rect(
+                        rect,
+                        egui::Rounding::same(8),
+                        pal.hover_bg,
+                        egui::Stroke::new(1.0, pal.hairline),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let cy = rect.center().y;
+                let side = if row.long_receives {
+                    if zh { "做多收" } else { "LONG earns" }
+                } else if zh {
+                    "做空收"
+                } else {
+                    "SHORT earns"
+                };
+                let thin = row.day_volume < 1_000_000.0;
+                // Fixed columns from the row width: rank+coin
+                // left, side, rate, earn/$10k, volume right.
+                let w = body.width();
+                painter.text(
+                    egui::pos2(body.left() + 4.0, cy),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{}. {}", i + 1, row.coin),
+                    egui::FontId::monospace(11.5),
+                    pal.text,
                 );
                 painter.text(
-                    chip.center(),
-                    egui::Align2::CENTER_CENTER,
-                    label,
-                    egui::FontId::monospace(11.0),
-                    if *funding >= 0.0 { pal.up } else { pal.down },
+                    egui::pos2(body.left() + w * 0.30, cy),
+                    egui::Align2::LEFT_CENTER,
+                    side,
+                    egui::FontId::proportional(11.5),
+                    if row.long_receives { pal.up } else { pal.down },
+                );
+                painter.text(
+                    egui::pos2(body.left() + w * 0.50, cy),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{:+.3}%", row.funding * 100.0),
+                    egui::FontId::monospace(11.5),
+                    if row.funding >= 0.0 { pal.up } else { pal.down },
+                );
+                painter.text(
+                    egui::pos2(body.left() + w * 0.72, cy),
+                    egui::Align2::RIGHT_CENTER,
+                    if zh {
+                        format!("收${:.2}/10k", row.earn_per_10k)
+                    } else {
+                        format!("${:.2}/$10k", row.earn_per_10k)
+                    },
+                    egui::FontId::monospace(11.5),
+                    pal.text,
+                );
+                painter.text(
+                    egui::pos2(body.right() - 4.0, cy),
+                    egui::Align2::RIGHT_CENTER,
+                    if thin {
+                        if zh {
+                            format!("量{}·薄", fmt_usd(row.day_volume))
+                        } else {
+                            format!("vol {} thin", fmt_usd(row.day_volume))
+                        }
+                    } else if zh {
+                        format!("量{}", fmt_usd(row.day_volume))
+                    } else {
+                        format!("vol {}", fmt_usd(row.day_volume))
+                    },
+                    egui::FontId::monospace(10.5),
+                    if thin { pal.down } else { pal.faint },
                 );
                 if resp.clicked() {
-                    action = Some(CardAction::PickCoin(coin.clone()));
+                    action = Some(CardAction::PickCoin(row.coin.clone()));
                 }
-                x += w + 6.0;
+                y += 19.0;
             }
         }
         self.card_source_line(
@@ -1264,7 +1377,7 @@ impl App {
                 "{} HL meta · {} · {}",
                 if zh { "來源" } else { "Source" },
                 age_label(meta_age, zh),
-                if zh { "APR＝1h×24×365，未計價差/費用" } else { "APR = 1h x24 x365, before basis/fees" }
+                if zh { "未計手續費/滑點/價差，費率可變，唔係投資建議" } else { "Before fees/slippage/basis; rate can move; not advice" }
             ),
         );
         action

@@ -188,6 +188,17 @@ impl App {
             .get_setting("wall_rank_trigger_15m")
             .map(|text| hyperliquid_terminal::model::rank_trigger_parse(&text, now_ms()))
             .unwrap_or_default();
+        // Wall bubble rank history (2.10.43): restore the
+        // persisted full-market snapshots so the ~24h
+        // baseline survives restarts; first meta recomputes
+        // the deltas from them.
+        let rank_history: std::collections::VecDeque<_> = db
+            .load_rank_history(
+                now_ms()
+                    - hyperliquid_terminal::model::RANK_HISTORY_KEEP_MS,
+            )
+            .into_iter()
+            .collect();
         // Smart Money tracked addresses (2.10.42): DB-persisted,
         // empty by default -- no shipped/invented addresses.
         let smart_addresses = db
@@ -339,6 +350,10 @@ impl App {
             ticker_hovered: false,
             ticker_hist: std::collections::VecDeque::new(),
             ticker_signals: HashMap::new(),
+            rank_history,
+            rank_deltas: HashMap::new(),
+            rank_baseline_label: "24h".to_string(),
+            rank_prev: HashMap::new(),
             rank_triggers,
             rank_trigger_saved_at: None,
             db_writer,
@@ -582,8 +597,9 @@ impl App {
             // SYN25..SYN60 rows (descending volume so rank
             // order holds) so the Top-48 boundary and Wall
             // page 2 (#25-48) are visible: #49/#50 carry
-            // stale deltas on purpose and must render
-            // blank/dash. WALL_BADGES also extends the Wall
+            // deltas that stay blank in the List 1m column
+            // but show in the full-market Wall bubble
+            // (2.10.43). WALL_BADGES also extends the Wall
             // pool itself and pins 15-minute triggers on
             // the first two cells.
             let wall_badges_seed =
@@ -617,6 +633,12 @@ impl App {
                     if let Some(d) = delta {
                         app.ticker_signals
                             .insert(item.market.coin.clone(), (d, 0.0));
+                        // Wall bubble deltas (2.10.43): full
+                        // market, so #49/#50 show theirs on
+                        // the Wall even though the List 1m
+                        // column stays blank below Top 48.
+                        app.rank_deltas
+                            .insert(item.market.coin.clone(), d);
                     }
                 }
                 if wall_badges_seed {

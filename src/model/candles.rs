@@ -160,6 +160,51 @@ pub fn wall_vol_tier(
     }
 }
 
+/// DB candle-collection policy (2.10.43, Yip: "db 收5m
+/// 就好 1m 不收，緩和整體 HL 的負荷" + "1m 補到180
+/// 盡力就好").
+///
+/// Persistent candles start at 5m: 1m/3m are memory-only
+/// and are never written to or read from SQLite (old rows
+/// are pruned). Background DB collection is narrower
+/// still -- the full market at 5m only -- because the old
+/// every-coin x every-TF backfill cost ~102k HL weight
+/// cold (~96 min at the 99% budget) while 5m-only costs
+/// ~8.3k at 60 points. Other >=5m TFs are fetched only
+/// when actually viewed (visible/focus/daily on demand)
+/// and then cached opportunistically; fetching them for
+/// every coin in the background is exactly the HL load
+/// this policy removes. The 1d daily high/low lookup is
+/// the one on-demand history exception (focus coin only).
+pub const DB_MIN_CANDLE_TF_MS: i64 = 300_000; // 5m
+pub const DB_BACKGROUND_TF: &str = "5m";
+pub const ONE_MINUTE_VISIBLE_POINTS: usize = 180;
+
+/// Whether candles at `tf` may persist in SQLite.
+pub fn db_stores_candle_tf(tf: &str) -> bool {
+    tf_millis(tf) >= DB_MIN_CANDLE_TF_MS
+}
+
+/// Whether a background/history request may collect `tf`:
+/// full-market DB collection is 5m only, plus the focus
+/// coin's on-demand 1d daily lookup. Everything else is
+/// visible-lane on demand, never background-collected.
+pub fn db_background_collects_tf(tf: &str) -> bool {
+    tf == DB_BACKGROUND_TF || tf == "1d"
+}
+
+/// In-memory window size for a visible request. 1m tops
+/// up to 180 bars best-effort (the display maximum) and
+/// never asks for the 300-bar focus window or a history
+/// window; other TFs keep the caller's requested size.
+pub fn candle_window_points(tf: &str, requested: usize) -> usize {
+    if tf == "1m" {
+        requested.min(ONE_MINUTE_VISIBLE_POINTS).max(1)
+    } else {
+        requested.max(1)
+    }
+}
+
 /// Candle-queue priority (2.9.7): what's loading on the current
 /// screen jumps the queue. Lower = sooner. Focus (Single) first,
 /// then the visible Wall page at the current TF, then the rest of
@@ -456,6 +501,39 @@ mod tests {
         assert_eq!(merged[0].ts, step);
         assert_eq!(merged[1].close, 3.5);
         assert_eq!(merged[2].close, 4.0);
+    }
+
+    #[test]
+    fn db_candle_collection_policy_5m_floor_1m_180() {
+        // Persistent floor is 5m; 1m/3m memory-only.
+        assert!(!db_stores_candle_tf("1m"));
+        assert!(!db_stores_candle_tf("3m"));
+        for tf in ["5m", "15m", "30m", "1h", "4h", "1d"] {
+            assert!(db_stores_candle_tf(tf), "{tf}");
+        }
+        // Background collection: 5m full-market + 1d daily
+        // focus lookup only; no other TF is pre-collected.
+        assert!(db_background_collects_tf("5m"));
+        assert!(db_background_collects_tf("1d"));
+        for tf in ["1m", "3m", "15m", "30m", "1h", "4h"] {
+            assert!(!db_background_collects_tf(tf), "{tf}");
+        }
+        // 1m visible top-up caps at 180 even when the
+        // focus lane asks for its usual 300; smaller user
+        // point counts are respected, other TFs untouched.
+        assert_eq!(candle_window_points("1m", 300), 180);
+        assert_eq!(candle_window_points("1m", 180), 180);
+        assert_eq!(candle_window_points("1m", 60), 60);
+        assert_eq!(candle_window_points("3m", 300), 300);
+        assert_eq!(candle_window_points("5m", 300), 300);
+        // Cold backfill arithmetic behind the policy:
+        // ~393 coins, 60 points, documented weights.
+        let w = |pts: usize| candle_request_weight(pts);
+        let old = 393.0 * (5.0 * w(60) + w(4320) + w(1080) + w(300));
+        let new = 393.0 * w(60);
+        assert_eq!(old, 102_180.0);
+        assert_eq!(new, 8_253.0);
+        assert!(new < old * 0.1);
     }
 
     #[test]

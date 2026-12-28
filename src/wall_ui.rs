@@ -149,7 +149,7 @@ impl App {
         let mut pill_hover: Option<i64> = None;
         // Rank bubbles (2.10.40) draw after the whole grid
         // + selection cursor so they float over the frame.
-        let mut corner_bubbles: Vec<(Rect, Option<i32>)> = Vec::new();
+        let mut corner_bubbles: Vec<(Rect, Option<i32>, String)> = Vec::new();
         for slot in 0..mode.cells() {
             let i = range.start + slot;
             let (r, c) = (slot / cols, slot % cols);
@@ -170,12 +170,17 @@ impl App {
                     cs
                 };
                 let starred = self.settings.watchlist.iter().any(|c| c == &m.coin);
-                // Bubble delta + gate (2.10.40): combined
-                // rank + ticker_signals delta, the List
-                // 1m順位 trunk. Beyond Top 48 / no baseline
+                // Bubble delta + gate (2.10.40, window
+                // fixed 2.10.43): full-market rank delta vs
+                // the long-window baseline (rank_deltas,
+                // ~24h; label = true age while history
+                // builds), every rank -- the old ~1m
+                // ticker_signals delta under a "24h" label
+                // only ever read flat. No baseline yet
                 // reads "24h —"; selected = cursor cell
                 // while its frame is visible; triggered =
-                // inside the 15-minute window. Synthetic
+                // inside the 15-minute window AND delta
+                // non-flat. Synthetic
                 // hook pins states by slot (labelled):
                 // slots 0-1 triggered, 2-5 selected
                 // (muted/--/—/-2), 6 expired+clean, rest
@@ -194,30 +199,16 @@ impl App {
                         _ => (Some(3), false, false),
                     }
                 } else {
-                    let delta = match combined {
-                        Some(rank) => match rank_move(
-                            rank,
-                            self.ticker_signals.get(&m.coin).map(|s| s.0),
-                        ) {
-                            RankMove::Moved(d) => Some(d),
-                            RankMove::Flat => Some(0),
-                            RankMove::NoBaseline | RankMove::OutsideTop48 => None,
-                        },
-                        // Universe not loaded yet: only the
-                        // HL scope position is the combined
-                        // rank; other scopes dash honestly
-                        // instead of mismatching the delta.
-                        None if self.scope == Scope::Hl && !self.wall_watch => {
-                            self.ticker_signals.get(&m.coin).map(|s| s.0)
-                        }
-                        None => None,
-                    };
+                    let delta = self.rank_deltas.get(&m.coin).copied();
                     (
                         delta,
                         wall_badge_selected(i == self.wall_cursor, cursor_alpha),
-                        rank_trigger_active(
-                            self.rank_triggers.get(&m.coin).copied(),
-                            now_ms(),
+                        wall_badge_triggered(
+                            rank_trigger_active(
+                                self.rank_triggers.get(&m.coin).copied(),
+                                now_ms(),
+                            ),
+                            delta,
                         ),
                     )
                 };
@@ -251,7 +242,11 @@ impl App {
                     badge_triggered,
                 );
                 if show_bubble {
-                    corner_bubbles.push((rect, badge_delta));
+                    corner_bubbles.push((
+                        rect,
+                        badge_delta,
+                        self.rank_baseline_label.clone(),
+                    ));
                 }
                 if cell_hover_ts.is_some() {
                     pill_hover = cell_hover_ts;
@@ -482,8 +477,8 @@ impl App {
         }
         // Floating rank bubbles last (2.10.40): over the
         // cell frames, anomaly glow and selection cursor.
-        for (rect, delta) in &corner_bubbles {
-            wall::draw_rank_bubble(ui, *rect, *delta, pal);
+        for (rect, delta, label) in &corner_bubbles {
+            wall::draw_rank_bubble(ui, *rect, *delta, label, pal);
         }
         // Pill sync (2.10.8): the hovered cell's candle
         // time drives every other chart next frame; leaving

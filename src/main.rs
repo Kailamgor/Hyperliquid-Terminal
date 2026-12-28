@@ -42,7 +42,9 @@ use hyperliquid_terminal::model::{
     MIN_WINDOW_H, MIN_WINDOW_W,
     classify_first_letter, classify_tab, move_sidebar_item, move_wall_cursor, move_watchlist, wall_selection_alpha, OrbMotion,
     rank_delta, rank_label, rank_move, rank_move_emphasised, RankMove,
-    rank_trigger_active, rank_trigger_record, rank_trigger_serialize,
+    rank_baseline_label, rank_baseline_pick, rank_trigger_active,
+    rank_trigger_record, rank_trigger_serialize, wall_badge_triggered,
+    RANK_HISTORY_KEEP_MS, RANK_HISTORY_SAMPLE_MS,
     wall_badge_selected, wall_page_clamp, wall_page_count, wall_page_range,
     wall_page_range_label, wall_page_step,
     resolve_pending_letter, search_markets, secs_to_next_funding, sort_items, tf_millis,
@@ -58,6 +60,8 @@ use hyperliquid_terminal::model::{
     TOTAL_CANDLE_CONCURRENCY, CANDLE_BUDGET_CAPACITY, CANDLE_BUDGET_INITIAL,
     CANDLE_BUDGET_HISTORY_RESERVE, CANDLE_BUDGET_DEFICIT_FLOOR,
     history_fresh_window_ms, prefetch_eta_secs,
+    candle_window_points, db_background_collects_tf, db_stores_candle_tf,
+    DB_BACKGROUND_TF, ONE_MINUTE_VISIBLE_POINTS,
     SortMode, TickerItem, TIMEFRAMES,
     apply_ctx_tick, live_rank_order, move_1m_pct, ws_data_stale, ws_db_flush_due,
 };
@@ -348,13 +352,30 @@ pub(crate) struct App {
     /// (volume rank, price)) for ~1m rank-move / price-move.
     pub(crate) ticker_hist: std::collections::VecDeque<(i64, HashMap<String, (usize, f64)>)>,
     /// coin -> (rank delta vs ~1m ago, 1m price move %).
-    /// Rank delta feeds the ticker tape / hover card, the
-    /// List page rank-move column (2.10.38) and, since
-    /// 2.10.40, the Wall corner rank bubble -- all the
-    /// same combined ranking, one trunk, no extra fetch;
-    /// the move feeds the Wall 1m% text + anomaly glow
-    /// frame and the ticker anomaly frame.
+    /// Rank delta feeds the ticker tape / hover card and
+    /// the List page "1m順位" column (2.10.38) -- its
+    /// label says 1m and means it. The Wall corner bubble
+    /// left this trunk in 2.10.43 (below): a "24h" label
+    /// over a 1-minute delta only ever read flat. The
+    /// move feeds the Wall 1m% text + anomaly glow frame
+    /// and the ticker anomaly frame.
     pub(crate) ticker_signals: HashMap<String, (i32, f32)>,
+    /// Wall bubble rank history (2.10.43): full-market
+    /// combined-rank snapshots (ts_ms, coin -> rank),
+    /// sampled every 5 minutes from the same meta payload
+    /// (zero extra fetch), persisted in DB rank_history
+    /// and kept 26h across restarts.
+    pub(crate) rank_history: std::collections::VecDeque<(i64, HashMap<String, usize>)>,
+    /// coin -> rank delta vs the long-window baseline
+    /// (closest to 24h ago; oldest >=10m snapshot while
+    /// history builds). Every rank, not just Top 48.
+    pub(crate) rank_deltas: HashMap<String, i32>,
+    /// True baseline age label for the bubble ("10m" ..
+    /// "24h"); "24h" while no baseline exists yet.
+    pub(crate) rank_baseline_label: String,
+    /// Previous meta full-market ranks, for the bubble's
+    /// 15-minute change trigger.
+    pub(crate) rank_prev: HashMap<String, usize>,
     /// Wall rank-bubble 15-minute triggers (2.10.40):
     /// coin -> triggered-at ms, persisted in the settings
     /// kv ("wall_rank_trigger_15m") with throttled writes.
@@ -371,7 +392,7 @@ pub(crate) struct App {
     pub(crate) grid_capacity_mode: GridMode,
     pub(crate) page_started: Instant,
     pub(crate) wall_paused: bool,
-    // background cache backfill (other TFs + 180d history)
+    // background DB collection (full-market 5m only, 2.10.43)
     /// Wall shows the watchlist pool instead of the Top-24
     /// ranking (Wall key 4, 2.9.7).
     pub(crate) wall_watch: bool,

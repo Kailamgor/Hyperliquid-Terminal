@@ -7,12 +7,16 @@
 //! nothing here is investment advice. No private key is ever
 //! asked for, accepted or stored -- only the public keyless
 //! `userFills` / `clearinghouseState` endpoints are read.
-//! Default list is empty: no address is shipped or invented.
+//! Default tracked list is empty and nothing is auto-added;
+//! the 2.10.43 recommendation panel ships a dated, screened
+//! snapshot (official leaderboard, 2026-12-28) the user can
+//! add from one tap at a time, with its limits stated.
 
 use crate::*;
 use hyperliquid_terminal::model::{
     fill_notification, fmt_price, fmt_usd, new_fills, short_address, smart_addresses_to_json, smart_poll_gap_secs,
-    validate_address, SmartAccount, SmartAddress, SmartFill, SMART_MAX_ADDRESSES,
+    validate_address, SmartAccount, SmartAddress, SmartFill, SmartRecGroup, SMART_MAX_ADDRESSES,
+    SMART_RECOMMENDATIONS, SMART_RECOMMENDATION_SNAPSHOT,
 };
 
 impl App {
@@ -43,16 +47,148 @@ impl App {
             };
             return;
         }
-        self.smart_addresses.push(SmartAddress {
-            address: address.clone(),
-            label: self.smart_label_input.trim().to_string(),
-        });
-        self.smart_selected = Some(address);
+        let label = self.smart_label_input.trim().to_string();
         self.smart_input.clear();
         self.smart_label_input.clear();
+        self.smart_add_address(address, label);
+    }
+
+    /// Shared add path (manual entry + recommendation
+    /// one-tap): duplicate / cap checks already done by
+    /// the caller for manual entry; re-checked here so
+    /// the recommendation button can never double-add.
+    pub(crate) fn smart_add_address(&mut self, address: String, label: String) {
+        let zh = self.settings.lang == Lang::Zh;
+        if self.smart_addresses.iter().any(|a| a.address == address) {
+            self.smart_error = if zh { "呢個地址已經追蹤緊".into() } else { "Already tracked".into() };
+            return;
+        }
+        if self.smart_addresses.len() >= SMART_MAX_ADDRESSES {
+            self.smart_error = if zh {
+                format!("最多追蹤 {SMART_MAX_ADDRESSES} 個地址（輪詢預算）")
+            } else {
+                format!("At most {SMART_MAX_ADDRESSES} addresses (poll budget)")
+            };
+            return;
+        }
+        self.smart_addresses.push(SmartAddress {
+            address: address.clone(),
+            label,
+        });
+        self.smart_selected = Some(address);
         self.smart_error.clear();
         self.smart_poll_next = None; // poll the new address promptly
         self.smart_save();
+    }
+
+    /// Recommendation panel (2.10.43): dated screened
+    /// snapshot from the official leaderboard -- core and
+    /// xyz groups separate, metrics + caveat per row,
+    /// one-tap Track, already-tracked shown as such.
+    /// Nothing auto-adds; this is watch/paper-follow
+    /// material, not auto-copy and not advice.
+    fn ui_smart_recommendations(&mut self, ui: &mut egui::Ui, pal: &theme::Palette, zh: bool) {
+        ui.label(
+            RichText::new(if zh {
+                format!("智能推薦（官方榜篩選 · {SMART_RECOMMENDATION_SNAPSHOT} 快照）")
+            } else {
+                format!("Smart recommendations (official leaderboard screen · {SMART_RECOMMENDATION_SNAPSHOT} snapshot)")
+            })
+            .color(pal.text)
+            .size(15.0)
+            .strong(),
+        );
+        ui.label(
+            RichText::new(if zh {
+                "篩法：帳戶$100k–$10M、月PnL/ROI封頂、週轉剔做市商，再深查勝率＋PF＋回撤＋持倉時間。過去表現唔保證將來，有倖存者偏差；先紙上跟2–4星期，唔自動跟單、唔追現有持倉。"
+            } else {
+                "Screen: $100k-$10M accounts, capped month PnL/ROI, turnover filter, then win rate + PF + drawdown + hold time. Past performance is not future results; survivorship bias applies. Paper-follow 2-4 weeks first; no auto-copy, do not chase open positions."
+            })
+            .color(pal.muted)
+            .size(11.5),
+        );
+        ui.add_space(6.0);
+        for (group, title_zh, title_en) in [
+            (SmartRecGroup::Core, "核心可複製（core perp）", "Core replicable (core perp)"),
+            (SmartRecGroup::Xyz, "xyz 專門（分開睇，唔好同 core 混跟）", "xyz specialists (separate from core)"),
+        ] {
+            ui.label(
+                RichText::new(if zh { title_zh } else { title_en })
+                    .color(pal.accent)
+                    .size(12.5)
+                    .strong(),
+            );
+            for rec in SMART_RECOMMENDATIONS.iter().filter(|r| r.group == group) {
+                let tracked = self
+                    .smart_addresses
+                    .iter()
+                    .any(|a| a.address == rec.address);
+                let frame = egui::Frame::new()
+                    .fill(pal.cell_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, pal.hairline))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::same(8));
+                frame.show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 16.0).clamp(320.0, 980.0));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(if zh { rec.label_zh } else { rec.label_en })
+                                .color(pal.text)
+                                .size(13.0)
+                                .strong(),
+                        );
+                        ui.label(
+                            RichText::new(short_address(rec.address))
+                                .color(pal.faint)
+                                .size(11.5),
+                        );
+                        ui.label(
+                            RichText::new(if zh {
+                                format!(
+                                    "勝率{:.1}% · PF{:.2} · 月ROI{:+.1}% · 回撤{:.0}% · 持倉{:.1}h · maker{:.0}%",
+                                    rec.win_rate_pct, rec.profit_factor, rec.month_roi_pct,
+                                    rec.drawdown_pct, rec.median_hold_h, rec.maker_pct
+                                )
+                            } else {
+                                format!(
+                                    "win {:.1}% · PF {:.2} · month ROI {:+.1}% · DD {:.0}% · hold {:.1}h · maker {:.0}%",
+                                    rec.win_rate_pct, rec.profit_factor, rec.month_roi_pct,
+                                    rec.drawdown_pct, rec.median_hold_h, rec.maker_pct
+                                )
+                            })
+                            .color(pal.muted)
+                            .size(11.5),
+                        );
+                        if tracked {
+                            ui.label(
+                                RichText::new(if zh { "已追蹤" } else { "Tracked" })
+                                    .color(pal.up)
+                                    .size(12.0),
+                            );
+                        } else if ui
+                            .add_sized(
+                                Vec2::new(84.0, 28.0),
+                                egui::Button::new(if zh { "＋ 追蹤" } else { "+ Track" }),
+                            )
+                            .clicked()
+                        {
+                            let label = if zh { rec.label_zh } else { rec.label_en };
+                            self.smart_add_address(
+                                rec.address.to_string(),
+                                label.to_string(),
+                            );
+                        }
+                    });
+                    ui.label(
+                        RichText::new(if zh { rec.note_zh } else { rec.note_en })
+                            .color(pal.faint)
+                            .size(11.5),
+                    );
+                });
+                ui.add_space(4.0);
+            }
+            ui.add_space(6.0);
+        }
     }
 
     pub(crate) fn smart_remove(&mut self, address: &str) {
@@ -341,6 +477,7 @@ impl App {
                     }
                 });
                 ui.add_space(10.0);
+                self.ui_smart_recommendations(ui, pal, zh);
                 if self.smart_addresses.is_empty() {
                     ui.label(
                         RichText::new(if zh {
@@ -351,8 +488,7 @@ impl App {
                         .color(pal.muted)
                         .size(13.5),
                     );
-                    return;
-                }
+                } else {
                 ui.horizontal_top(|ui| {
                     // Left: tracked addresses.
                     ui.vertical(|ui| {
@@ -654,6 +790,7 @@ impl App {
                         }
                     });
                 });
+                }
             });
     }
 }

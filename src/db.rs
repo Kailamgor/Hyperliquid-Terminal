@@ -1,9 +1,10 @@
 //! SQLite storage (rusqlite, bundled SQLite — no system dependency).
 //!
 //! Long-term cache schema (2.4): SQL is the local cache — settings,
-//! the latest ranking per scope, and up to 180 days of candles
-//! (retention configurable), pulled on startup and accumulated
-//! forward. It also keeps what the UI needs to start instantly
+//! the latest ranking per scope, and >=5m candles (retention
+//! configurable; 1m/3m are memory-only since 2.10.43, and
+//! background collection is full-market 5m only to ease HL
+//! load). It also keeps what the UI needs to start instantly
 //! and survive a disconnect:
 //!   settings(key PRIMARY KEY, value)
 //!       user settings + one overwritten `last_markets_<scope>` JSON row
@@ -17,8 +18,14 @@
 //!       overwrite Hyperliquid candles. Existing callers keep the
 //!       venue-less methods, which are exactly venue 'hl'.
 //! The old `market_snapshots` ranking-history table is dropped on open.
+//!   rank_history(ts, coin, rank)  (2.10.43)
+//!       full-market 24h-volume rank snapshots, sampled every
+//!       5 minutes and kept 26h, so the Wall corner bubble can
+//!       show the true ~24h rank change (the 2.10.40 bubble
+//!       compared ~1 minute under a "24h" label and only ever
+//!       read flat). ~393 rows per snapshot, pruned on write.
 
-use crate::model::{tf_millis, Candle, Market, Scope};
+use crate::model::{db_stores_candle_tf, tf_millis, Candle, Market, Scope};
 use std::collections::HashMap;
 use rusqlite::{params, Connection};
 use std::path::PathBuf;
@@ -114,7 +121,13 @@ impl Db {
              -- table (and its index) migrates pre-2.2 databases in place;
              -- candles/settings are untouched.
              DROP INDEX IF EXISTS idx_snap;
-             DROP TABLE IF EXISTS market_snapshots;",
+             DROP TABLE IF EXISTS market_snapshots;
+             CREATE TABLE IF NOT EXISTS rank_history(
+                 ts INTEGER NOT NULL, coin TEXT NOT NULL,
+                 rank INTEGER NOT NULL,
+                 PRIMARY KEY(ts, coin));
+             CREATE INDEX IF NOT EXISTS idx_rank_history_ts
+                 ON rank_history(ts);",
         )
         .map_err(|e| e.to_string())?;
         Self::migrate_candles_venue(&mut conn)?;
@@ -193,6 +206,11 @@ impl Db {
 
     /// Venue-keyed upsert (2.10.42); see `upsert_candles`.
     pub fn upsert_candles_venue(&mut self, venue: &str, coin: &str, interval: &str, candles: &[Candle]) -> usize {
+        // 2.10.43 DB floor: 1m/3m never persist, whatever
+        // lane fetched them (visible, WS flush, writer).
+        if !db_stores_candle_tf(interval) {
+            return 0;
+        }
         let venue = norm_venue(venue);
         if candles.is_empty() {
             return 0;
@@ -268,6 +286,10 @@ impl Db {
 
     /// Venue-keyed load (2.10.42); see `load_candles`.
     pub fn load_candles_venue(&mut self, venue: &str, coin: &str, interval: &str, points: usize) -> Vec<Candle> {
+        // Memory-only TFs never read old DB rows back.
+        if !db_stores_candle_tf(interval) {
+            return Vec::new();
+        }
         let venue = norm_venue(venue);
         let mut stmt = match self.conn.prepare_cached(
             "SELECT ts,open,high,low,close,volume FROM candles
@@ -336,6 +358,9 @@ impl Db {
 
     /// Venue-keyed latest-ts probe (2.10.42).
     pub fn candle_latest_ts_venue(&self, venue: &str, coin: &str, interval: &str) -> i64 {
+        if !db_stores_candle_tf(interval) {
+            return 0;
+        }
         let venue = norm_venue(venue);
         self.conn
             .query_row(
@@ -403,6 +428,83 @@ impl Db {
             .unwrap_or_default()
     }
 
+    /// Persist one full-market rank snapshot (2.10.43) and
+    /// prune anything older than `keep_ms` before it, in one
+    /// transaction. Re-saving the same ts replaces its rows.
+    pub fn save_rank_snapshot(
+        &mut self,
+        ts: i64,
+        ranks: &[(String, usize)],
+        keep_ms: i64,
+    ) {
+        if ranks.is_empty() {
+            return;
+        }
+        let tx = match self.conn.transaction() {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let _ = tx.execute("DELETE FROM rank_history WHERE ts=?1", params![ts]);
+        {
+            let mut stmt = match tx.prepare_cached(
+                "INSERT INTO rank_history(ts,coin,rank) VALUES(?1,?2,?3)",
+            ) {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            for (coin, rank) in ranks {
+                let _ = stmt.execute(params![ts, coin, *rank as i64]);
+            }
+        }
+        let _ = tx.execute(
+            "DELETE FROM rank_history WHERE ts<?1",
+            params![ts - keep_ms],
+        );
+        let _ = tx.commit();
+    }
+
+    /// Load rank snapshots at/after `since_ms`, ascending:
+    /// (ts, coin -> rank). Corrupt rows are skipped, never
+    /// fatal -- a damaged history just means no baseline yet.
+    pub fn load_rank_history(
+        &self,
+        since_ms: i64,
+    ) -> Vec<(i64, HashMap<String, usize>)> {
+        let mut out: Vec<(i64, HashMap<String, usize>)> = Vec::new();
+        let mut stmt = match self.conn.prepare(
+            "SELECT ts,coin,rank FROM rank_history
+             WHERE ts>=?1 ORDER BY ts",
+        ) {
+            Ok(s) => s,
+            Err(_) => return out,
+        };
+        let rows = stmt.query_map(params![since_ms], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        });
+        if let Ok(rows) = rows {
+            for (ts, coin, rank) in rows.flatten() {
+                if rank <= 0 || coin.is_empty() {
+                    continue;
+                }
+                match out.last_mut() {
+                    Some((last_ts, map)) if *last_ts == ts => {
+                        map.insert(coin, rank as usize);
+                    }
+                    _ => {
+                        let mut map = HashMap::new();
+                        map.insert(coin, rank as usize);
+                        out.push((ts, map));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn get_setting(&self, key: &str) -> Option<String> {
         self.conn
             .query_row("SELECT value FROM settings WHERE key=?1", params![key], |r| {
@@ -423,8 +525,16 @@ impl Db {
     /// the newest 300 per (venue, coin, interval) so the Single Chart long
     /// window survives even at large TFs (300×1d is 300 days).
     pub fn prune(&self, retention_days: i64, now_ms: i64) {
+        // 2.10.43: legacy 1m/3m rows are no longer collected
+        // or read; drop them on the background prune pass
+        // even under unlimited retention. Runs off the
+        // startup path (own thread/connection in App::new).
+        let _ = self.conn.execute(
+            "DELETE FROM candles WHERE interval IN ('1m','3m')",
+            [],
+        );
         if retention_days <= 0 {
-            return; // unlimited retention (2.9.19): keep everything
+            return; // unlimited retention (2.9.19): keep the rest
         }
         let cutoff = now_ms - retention_days * 86_400_000;
         // Cheap early exit: nothing older than the cutoff (the common
@@ -450,6 +560,7 @@ impl Db {
     pub fn clear_market_data(&self) {
         let _ = self.conn.execute_batch(
             "DELETE FROM candles;
+             DELETE FROM rank_history;
              DELETE FROM settings WHERE key LIKE 'last_markets_%';",
         );
     }
@@ -624,6 +735,39 @@ mod tests {
         assert_eq!(db.candle_count(), 300);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// 2.10.43 DB floor: 1m/3m never store or load, 5m
+    /// does, and prune drops legacy sub-5m rows even with
+    /// unlimited retention.
+    #[test]
+    fn sub_5m_candles_never_persist() {
+        let dir = temp_dir("sub5m");
+        let mut db = Db::open(dir.join("t.db")).unwrap();
+        let cs = vec![Candle {
+            ts: 1000, open: 1.0, high: 2.0, low: 0.5, close: 1.5, volume: 10.0,
+        }];
+        assert_eq!(db.upsert_candles("BTC", "1m", &cs), 0);
+        assert_eq!(db.upsert_candles("BTC", "3m", &cs), 0);
+        assert_eq!(db.upsert_candles("BTC", "5m", &cs), 1);
+        assert!(db.load_candles("BTC", "1m", 60).is_empty());
+        assert!(db.load_candles("BTC", "3m", 60).is_empty());
+        assert_eq!(db.load_candles("BTC", "5m", 60).len(), 1);
+        assert_eq!(db.candle_latest_ts("BTC", "1m"), 0);
+        assert_eq!(db.candle_coverage("BTC", "1m", 1), (false, 0));
+        // Simulate a pre-2.10.43 row, then prune unlimited.
+        db.conn
+            .execute(
+                "INSERT INTO candles(venue,coin,interval,ts,open,high,low,close,volume)
+                 VALUES('hl','BTC','1m',2000,1,2,0.5,1.5,10)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(db.candle_count(), 2);
+        db.prune(0, 10_000);
+        assert_eq!(db.candle_count(), 1);
+        assert_eq!(db.load_candles("BTC", "5m", 60).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 2.10.42 venue migration: a pre-venue DB keeps every row,
     /// tagged 'hl'; reopening is idempotent; the same coin on
     /// another venue never overwrites HL candles.
@@ -660,6 +804,41 @@ mod tests {
         // Reopen: migration idempotent, rows intact.
         let db = Db::open(path).unwrap();
         assert_eq!(db.candle_count(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.10.43 rank history: snapshots roundtrip grouped by
+    /// ts, same-ts re-save replaces, old snapshots prune on
+    /// write, clear_market_data wipes the history too.
+    #[test]
+    fn rank_history_roundtrip_prune_and_clear() {
+        let dir = temp_dir("rankhist");
+        let mut db = Db::open(dir.join("t.db")).unwrap();
+        let hour = 3_600_000i64;
+        let snap = |btc: usize, eth: usize| {
+            vec![("BTC".to_string(), btc), ("ETH".to_string(), eth)]
+        };
+        db.save_rank_snapshot(0, &snap(1, 2), 26 * hour);
+        db.save_rank_snapshot(24 * hour, &snap(2, 1), 26 * hour);
+        let hist = db.load_rank_history(0);
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].0, 0);
+        assert_eq!(hist[0].1["BTC"], 1);
+        assert_eq!(hist[1].1["BTC"], 2);
+        // Same ts replaces, never duplicates.
+        db.save_rank_snapshot(24 * hour, &snap(3, 1), 26 * hour);
+        let hist = db.load_rank_history(0);
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[1].1["BTC"], 3);
+        // Writing past the keep window prunes the old snapshot.
+        db.save_rank_snapshot(30 * hour, &snap(1, 2), 26 * hour);
+        let hist = db.load_rank_history(0);
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].0, 24 * hour);
+        // Since-filter and clear.
+        assert_eq!(db.load_rank_history(25 * hour).len(), 1);
+        db.clear_market_data();
+        assert!(db.load_rank_history(0).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

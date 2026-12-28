@@ -729,7 +729,10 @@ impl App {
             self.ws_db_flush_at = Some(Instant::now());
             let tf = self.tf.clone();
             for (coin, candle) in self.ws_dirty_candles.drain() {
-                let _ = self.db_writer.send((coin, tf.clone(), vec![candle]));
+                // 1m/3m are memory-only (2.10.43 DB floor).
+                if db_stores_candle_tf(&tf) {
+                    let _ = self.db_writer.send((coin, tf.clone(), vec![candle]));
+                }
             }
         }
         let save_due = self
@@ -888,6 +891,107 @@ impl App {
         }
     }
 
+    /// Wall corner-bubble rank history (2.10.43): the
+    /// 2.10.40 bubble said "24h" but compared ~1 minute,
+    /// so it only ever read "--" (Yip screenshot). Now:
+    /// sample the full combined ranking every 5 minutes
+    /// into DB rank_history (kept 26h, survives restart),
+    /// delta vs the snapshot closest to 24h ago -- or the
+    /// oldest >=10m snapshot while history builds, with
+    /// the bubble label showing that true age. The
+    /// 15-minute trigger fires on a rank change vs the
+    /// previous meta only when the long-window delta is
+    /// a real move, so a triggered bubble never sits up
+    /// showing flat. Zero extra fetch: `all` is the meta
+    /// payload already in hand.
+    pub(crate) fn update_rank_history(&mut self, all: &[TickerItem], now: i64) {
+        let current: HashMap<String, usize> = all
+            .iter()
+            .filter(|t| t.rank > 0)
+            .map(|t| (t.market.coin.clone(), t.rank))
+            .collect();
+        if current.is_empty() {
+            return;
+        }
+        // Sample at most every 5 minutes.
+        let due = self
+            .rank_history
+            .back()
+            .map(|(ts, _)| now - ts >= RANK_HISTORY_SAMPLE_MS)
+            .unwrap_or(true);
+        if due {
+            let ranks: Vec<(String, usize)> =
+                current.iter().map(|(c, r)| (c.clone(), *r)).collect();
+            self.db.save_rank_snapshot(now, &ranks, RANK_HISTORY_KEEP_MS);
+            self.rank_history.push_back((now, current.clone()));
+            while self
+                .rank_history
+                .front()
+                .map(|(ts, _)| now - ts > RANK_HISTORY_KEEP_MS)
+                .unwrap_or(false)
+            {
+                self.rank_history.pop_front();
+            }
+        }
+        // Baseline + deltas for every rank.
+        let times: Vec<i64> = self.rank_history.iter().map(|(ts, _)| *ts).collect();
+        match rank_baseline_pick(&times, now) {
+            Some(base_ts) => {
+                if let Some((_, base)) =
+                    self.rank_history.iter().find(|(ts, _)| *ts == base_ts)
+                {
+                    self.rank_deltas = current
+                        .iter()
+                        .filter_map(|(coin, rank)| {
+                            base.get(coin)
+                                .map(|old| (coin.clone(), rank_delta(*old, *rank)))
+                        })
+                        .collect();
+                    self.rank_baseline_label =
+                        rank_baseline_label(now - base_ts);
+                }
+            }
+            None => {
+                self.rank_deltas.clear();
+                self.rank_baseline_label = "24h".to_string();
+            }
+        }
+        // 15-minute trigger: rank changed vs previous meta
+        // AND the long-window delta is non-flat.
+        let mut triggered = false;
+        if !self.rank_prev.is_empty() {
+            for (coin, rank) in &current {
+                if matches!(self.rank_deltas.get(coin), Some(d) if *d != 0)
+                    && rank_trigger_record(
+                        &mut self.rank_triggers,
+                        coin,
+                        self.rank_prev.get(coin).copied(),
+                        *rank,
+                        now,
+                    )
+                {
+                    triggered = true;
+                }
+            }
+        }
+        let before = self.rank_triggers.len();
+        self.rank_triggers
+            .retain(|_, at| rank_trigger_active(Some(*at), now));
+        let pruned = self.rank_triggers.len() != before;
+        let since_save = self
+            .rank_trigger_saved_at
+            .map(|t| t.elapsed())
+            .unwrap_or(Duration::from_secs(3600));
+        if (triggered && since_save >= Duration::from_secs(5))
+            || ((triggered || pruned) && since_save >= Duration::from_secs(60))
+        {
+            let text = rank_trigger_serialize(&self.rank_triggers, now);
+            self.db.set_setting("wall_rank_trigger_15m", &text);
+            self.rank_trigger_saved_at = Some(Instant::now());
+        }
+        self.rank_prev = current;
+    }
+
     pub(crate) fn poll_messages(&mut self) {
         // Per-frame budget (2.9.40): a meta + candle burst
         // used to be processed whole in one frame, spiking
@@ -956,53 +1060,6 @@ impl App {
                                             .collect();
                                     }
                                 }
-                                // Rank-bubble trigger (2.10.40):
-                                // a coin whose combined rank
-                                // changed vs the previous meta
-                                // snapshot keeps its Wall bubble
-                                // up 15 minutes (re-change
-                                // restarts); flat (--) and first
-                                // sighting (—) never trigger.
-                                // Persisted throttled; expired
-                                // pruned on the same pass.
-                                if !rank_move_seed {
-                                    let prev = self.ticker_hist.back()
-                                        .map(|(_, m)| m.clone());
-                                    let mut triggered = false;
-                                    if let Some(prev) = &prev {
-                                        for (coin, (rank, _)) in &snap {
-                                            if rank_trigger_record(
-                                                &mut self.rank_triggers,
-                                                coin,
-                                                prev.get(coin).map(|(r, _)| *r),
-                                                *rank,
-                                                now,
-                                            ) {
-                                                triggered = true;
-                                            }
-                                        }
-                                    }
-                                    let before = self.rank_triggers.len();
-                                    self.rank_triggers.retain(|_, at| {
-                                        rank_trigger_active(Some(*at), now)
-                                    });
-                                    let pruned = self.rank_triggers.len() != before;
-                                    let since_save = self
-                                        .rank_trigger_saved_at
-                                        .map(|t| t.elapsed())
-                                        .unwrap_or(Duration::from_secs(3600));
-                                    if (triggered && since_save >= Duration::from_secs(5))
-                                        || ((triggered || pruned)
-                                            && since_save >= Duration::from_secs(60))
-                                    {
-                                        let text = rank_trigger_serialize(
-                                            &self.rank_triggers, now);
-                                        self.db.set_setting(
-                                            "wall_rank_trigger_15m", &text);
-                                        self.rank_trigger_saved_at =
-                                            Some(Instant::now());
-                                    }
-                                }
                                 self.ticker_hist.push_back((now, snap));
                                 while self.ticker_hist.front()
                                     .map(|(ts, _)| now - ts > 90_000).unwrap_or(false) {
@@ -1014,6 +1071,12 @@ impl App {
                                 self.top48_lists = lists;
                             }
                             if !all.is_empty() && !rank_move_seed {
+                                // Wall bubble long-window
+                                // baseline (2.10.43): sample /
+                                // delta / trigger from the
+                                // full combined ranking in
+                                // this same payload.
+                                self.update_rank_history(&all, now_ms());
                                 self.all_markets = all;
                             }
                             self.db.save_last_markets(scope, &markets);
@@ -1116,6 +1179,14 @@ impl App {
                                 if self.history_queued.insert(req.key()) {
                                     self.history_queue.insert(0, req);
                                 }
+                            } else if tf == "1m" {
+                                // 1m top-up is best-effort
+                                // (2.10.43): a 429 drops this
+                                // attempt instead of parking
+                                // it at the queue front; the
+                                // next meta refresh / focus
+                                // attempt re-queues naturally
+                                // after the cooldown.
                             } else if self.candle_queued.insert(req.key()) {
                                 self.candle_queue.insert(0, req);
                             }
@@ -1148,18 +1219,22 @@ impl App {
                         // the visible wall (even after scope/TF switches).
                         // Incremental rows merge into SQLite by PK.
                         if let Ok(cs) = result {
-                            let _ = self.db_writer.send((coin, tf, cs));
+                            if db_stores_candle_tf(&tf) {
+                                let _ = self.db_writer.send((coin, tf, cs));
+                            }
                         }
                         continue;
                     }
                     if let Ok(cs) = result {
                         if !cs.is_empty() {
                             // Store even if the user already switched
-                            // scope/TF: background DB fill continues
-                            // (2.9.36), only the display merge is
-                            // generation-gated. The writer upserts
-                            // just these fetched rows, changed-only.
-                            let _ = self.db_writer.send((coin.clone(), tf.clone(), cs.clone()));
+                            // scope/TF (only the display merge is
+                            // generation-gated) -- but sub-5m
+                            // series are memory-only (2.10.43),
+                            // so 1m/3m never reach the writer.
+                            if db_stores_candle_tf(&tf) {
+                                let _ = self.db_writer.send((coin.clone(), tf.clone(), cs.clone()));
+                            }
                             if gen == self.gen && tf == self.tf {
                                 if focus {
                                     let existing = self
@@ -1345,6 +1420,11 @@ impl App {
                                     Some(last) if last.ts == candle.ts => *last = candle.clone(),
                                     Some(last) if candle.ts > last.ts => cs.push(candle.clone()),
                                     _ => {}
+                                }
+                                // 1m in-memory window caps at
+                                // 180 even as WS bars append.
+                                if tf == "1m" && cs.len() > ONE_MINUTE_VISIBLE_POINTS {
+                                    cs.drain(0..cs.len() - ONE_MINUTE_VISIBLE_POINTS);
                                 }
                             }
                         }
@@ -1646,7 +1726,18 @@ impl App {
     pub(crate) fn export_csv(&mut self) {
         let Some(m) = self.markets.get(self.focus_idx) else { return };
         let coin = m.coin.clone();
-        let cs = self.db.load_candles(&coin, &self.tf, 5000);
+        // Sub-5m TFs are memory-only (2.10.43): export the
+        // in-memory window (1m: up to 180) instead of an
+        // empty DB read.
+        let cs = if db_stores_candle_tf(&self.tf) {
+            self.db.load_candles(&coin, &self.tf, 5000)
+        } else {
+            self.focus_candles
+                .get(&coin)
+                .or_else(|| self.candles.get(&coin))
+                .cloned()
+                .unwrap_or_default()
+        };
         let fname = format!("{}-{}.csv", coin.replace(':', "-"), self.tf);
         let dir = self.db.path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         let path = dir.join(&fname);

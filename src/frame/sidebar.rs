@@ -244,9 +244,9 @@ impl App {
                         let frac = prefetch_frac(
                             self.prefetch_done, self.prefetch_total, pending);
                         // ETA floor (2.10.1): queued weight /
-                        // refill rate. Cold full backfill is
-                        // ~102k weight = ~96 min at 99% budget;
-                        // showing it beats a % that looks stuck.
+                        // refill rate. Cold 5m-only backfill
+                        // (2.10.43) is ~8.3k weight at 60
+                        // points, ~8 min at the 99% budget.
                         let queued_weight: f64 = self.history_queue.iter()
                             .map(|r| candle_request_weight(r.fetch_points))
                             .sum();

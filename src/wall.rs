@@ -154,8 +154,8 @@ pub fn draw_cell(
     move_1m: f32, // 1m price move % (ticker signal)
     vol_total: f64, // combined-universe 24h volume total
     // (share denominator; 0 = not loaded, share dashes)
-    badge_delta: Option<i32>, // 24h rank move vs ~1m ago
-    // (same trunk as List 1m順位; None = no baseline)
+    badge_delta: Option<i32>, // rank move vs long-window
+    // baseline (~24h, 2.10.43; None = no baseline yet)
     badge_selected: bool,
     badge_triggered: bool,
 ) -> (CellAction, Option<i64>, bool) {
@@ -582,10 +582,12 @@ pub fn draw_cell(
     (action, hover_ts, show_bubble)
 }
 
-/// Floating 24h rank-change bubble (2.10.40): one pill
-/// straddling the cell's top frame at the top-right
-/// corner -- podium triangle + "24h" + places moved vs
-/// ~1m ago (compact on narrow cells: icon + places) --
+/// Floating rank-change bubble (2.10.40, window fixed
+/// 2.10.43): one pill straddling the cell's top frame
+/// at the top-right corner -- podium triangle + window
+/// label ("24h", or true younger age while the rank
+/// history builds) + places moved vs that baseline
+/// (compact on narrow cells: icon + places) --
 /// drawn AFTER the whole grid + selection cursor so it
 /// floats over the frame line with a soft drop shadow.
 /// Radius 8 (app frame radius, half the 16px height, so
@@ -597,7 +599,7 @@ pub fn draw_cell(
 /// never an emoji or font glyph. Widths are measured
 /// with real font metrics; the tier is chosen by
 /// model::wall_bubble_compact, never truncated.
-pub fn draw_rank_bubble(ui: &Ui, rect: Rect, delta: Option<i32>, pal: &Palette) {
+pub fn draw_rank_bubble(ui: &Ui, rect: Rect, delta: Option<i32>, window_label: &str, pal: &Palette) {
     let compact_font = rect.width() < 170.0;
     let font = if compact_font { 9.5 } else { 10.5 };
     let pad = if compact_font { 5.5 } else { 7.0 };
@@ -613,15 +615,15 @@ pub fn draw_rank_bubble(ui: &Ui, rect: Rect, delta: Option<i32>, pal: &Palette) 
     };
     let width_of = |compact: bool| -> f32 {
         let (dir, label, value, _) =
-            hyperliquid_terminal::model::rank_bubble(delta, compact);
+            hyperliquid_terminal::model::rank_bubble(delta, compact, window_label);
         pad * 2.0
             + if dir.is_some() { icon_slot + icon_gap } else { 0.0 }
-            + label.map(|l| measure(l) + seg_gap).unwrap_or(0.0)
+            + label.as_deref().map(|l| measure(l) + seg_gap).unwrap_or(0.0)
             + measure(&value)
     };
     let compact = wall_bubble_compact(rect.width(), width_of(false));
     let (dir, label, value, tier) =
-        hyperliquid_terminal::model::rank_bubble(delta, compact);
+        hyperliquid_terminal::model::rank_bubble(delta, compact, window_label);
     let width = width_of(compact);
     let (x, y, w, h) = hyperliquid_terminal::model::corner_bubble_rect(
         rect.left(),
@@ -665,15 +667,15 @@ pub fn draw_rank_bubble(ui: &Ui, rect: Rect, delta: Option<i32>, pal: &Palette) 
         crate::theme::draw_rank_triangle(&painter, center, up, tier_col);
         cx += icon_slot + icon_gap;
     }
-    if let Some(label) = label {
+    if let Some(label) = &label {
         painter.text(
             Pos2::new(cx, bubble.center().y),
             egui::Align2::LEFT_CENTER,
-            label,
+            label.as_str(),
             egui::FontId::proportional(font),
             pal.faint,
         );
-        cx += measure(label) + seg_gap;
+        cx += measure(label.as_str()) + seg_gap;
     }
     painter.text(
         Pos2::new(cx, bubble.center().y),

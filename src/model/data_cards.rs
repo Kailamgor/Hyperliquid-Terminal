@@ -469,6 +469,67 @@ pub fn funding_extremes(markets: &[Market], n: usize) -> Vec<(String, f64)> {
     rows
 }
 
+/// Funding "where to send money to earn the fee"
+/// suggestions (2.10.43, Yip with the extremes screenshot
+/// MEME -0.189% / xyz:KORU -0.184% / xyz:CXMT +0.119%):
+/// ranked by |hourly funding| -- the earn rate per
+/// settlement -- with the side that RECEIVES it spelled
+/// out: positive funding, shorts receive (longs pay);
+/// negative funding, longs receive (shorts pay).
+/// `earn_per_10k` is the fee on $10k notional held over
+/// one settlement at the current rate. This is a ranking
+/// of the current rate only: the rate can move before
+/// settlement, and price move / fees / slippage are not
+/// in the number -- the card says so, and day volume
+/// rides along so thin markets are visible, not hidden.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FundingSuggestion {
+    pub coin: String,
+    pub funding: f64,
+    /// true = go long to receive; false = go short.
+    pub long_receives: bool,
+    pub earn_per_10k: f64,
+    pub day_volume: f64,
+}
+pub fn funding_suggestions(markets: &[Market], n: usize) -> Vec<FundingSuggestion> {
+    let mut rows: Vec<FundingSuggestion> = markets
+        .iter()
+        .filter(|m| m.price > 0.0 && m.funding != 0.0 && m.day_volume > 0.0)
+        .map(|m| FundingSuggestion {
+            coin: m.coin.clone(),
+            funding: m.funding,
+            long_receives: m.funding < 0.0,
+            earn_per_10k: m.funding.abs() * 10_000.0,
+            day_volume: m.day_volume,
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.funding
+            .abs()
+            .partial_cmp(&a.funding.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(
+                b.day_volume
+                    .partial_cmp(&a.day_volume)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+            .then(a.coin.cmp(&b.coin))
+    });
+    rows.truncate(n);
+    rows
+}
+
+/// The suggestion list only appears inside the last
+/// 30 minutes before the hourly settlement (Yip:
+/// "結算前半小時開始列出") -- earlier than that the
+/// rate has too long to flip for a "send money here"
+/// list to mean anything, so the card shows the
+/// countdown to the window instead.
+pub const FUNDING_SUGGEST_WINDOW_SECS: i64 = 30 * 60;
+pub fn funding_suggest_window(secs_to_settlement: i64) -> bool {
+    secs_to_settlement > 0 && secs_to_settlement <= FUNDING_SUGGEST_WINDOW_SECS
+}
+
 /// One real liquidation print (Binance forceOrder).
 /// `long_liquidated`: the forced order was a SELL
 /// closing a long; BUY = a short was liquidated.
@@ -1057,6 +1118,39 @@ mod tests {
         let ex = funding_extremes(&markets, 2);
         assert_eq!(ex[0], ("BBB".to_string(), -0.001));
         assert_eq!(ex[1], ("CCC".to_string(), 0.0002));
+    }
+
+    #[test]
+    fn funding_suggestions_direction_earn_and_window() {
+        // Yip's screenshot values (hourly fractions).
+        let markets = vec![
+            mkt("MEME", 1.0, 1.0, 5_000_000.0, -0.00189),
+            mkt("xyz:KORU", 10.0, 10.0, 800_000.0, -0.00184),
+            mkt("xyz:CXMT", 20.0, 20.0, 300_000.0, 0.00119),
+            mkt("BTC", 50_000.0, 50_000.0, 3_000_000_000.0, 0.0001),
+            mkt("ZERO", 1.0, 1.0, 1_000_000.0, 0.0), // no fee, excluded
+            mkt("NOVOL", 1.0, 1.0, 0.0, -0.01), // no volume, excluded
+        ];
+        let rows = funding_suggestions(&markets, 10);
+        assert_eq!(rows.len(), 4);
+        // Ranked by earn rate; negative funding = long receives.
+        assert_eq!(rows[0].coin, "MEME");
+        assert!(rows[0].long_receives);
+        assert!((rows[0].earn_per_10k - 18.9).abs() < 1e-9);
+        assert_eq!(rows[1].coin, "xyz:KORU");
+        assert!(rows[1].long_receives);
+        // Positive funding = short receives.
+        assert_eq!(rows[2].coin, "xyz:CXMT");
+        assert!(!rows[2].long_receives);
+        assert!((rows[2].earn_per_10k - 11.9).abs() < 1e-9);
+        assert_eq!(rows[3].coin, "BTC");
+        assert!(funding_suggestions(&[], 5).is_empty());
+        // Window: last 30 minutes before settlement only.
+        assert!(funding_suggest_window(1800));
+        assert!(funding_suggest_window(1));
+        assert!(!funding_suggest_window(1801));
+        assert!(!funding_suggest_window(3600));
+        assert!(!funding_suggest_window(0));
     }
 
 }

@@ -76,6 +76,162 @@ pub fn smart_poll_gap_secs(n_addresses: usize) -> u64 {
     gap.max(SMART_POLL_MIN_GAP_SECS)
 }
 
+/// Smart-money recommendations (2.10.43, Yip: "聰明錢
+/// 智能推薦"): addresses screened from the official
+/// Hyperliquid leaderboard snapshot of 2026-12-28
+/// (48,868 accounts -> 84 by account size / month PnL+ROI
+/// caps / week>0 / all-time history / turnover / bp edge,
+/// then deep-checked fills: win rate, profit factor,
+/// episode win rate, median hold, maker share, drawdown).
+/// Core (perp) and xyz (HIP-3) are separate groups and
+/// must not be mixed: xyz liquidity/hours/oracle differ,
+/// and the three xyz names are one crowded Korean-stock
+/// short, not three independent signals. This is a dated
+/// snapshot, not a live ranking: past performance does
+/// not guarantee future results, survivorship bias is
+/// inherent, identity is unverified, and the intended use
+/// is watch/notify + paper-follow first -- never
+/// auto-copy, never chase an existing position. Nothing
+/// is auto-added; the user taps Track per address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmartRecGroup {
+    Core,
+    Xyz,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SmartRecommendation {
+    pub address: &'static str,
+    pub group: SmartRecGroup,
+    pub label_zh: &'static str,
+    pub label_en: &'static str,
+    /// 30d closing-fill win rate, percent.
+    pub win_rate_pct: f64,
+    pub profit_factor: f64,
+    pub month_roi_pct: f64,
+    /// Month peak-to-trough drawdown, % of account value.
+    pub drawdown_pct: f64,
+    pub median_hold_h: f64,
+    pub maker_pct: f64,
+    pub note_zh: &'static str,
+    pub note_en: &'static str,
+}
+
+pub const SMART_RECOMMENDATION_SNAPSHOT: &str = "2026-12-28";
+
+pub const SMART_RECOMMENDATIONS: &[SmartRecommendation] = &[
+    SmartRecommendation {
+        address: "0x838d8e13ec1010e7851b3dc333699db885f2520c",
+        group: SmartRecGroup::Core,
+        label_zh: "推薦1·最可複製",
+        label_en: "Rec 1 most replicable",
+        win_rate_pct: 66.5, profit_factor: 1.52, month_roi_pct: 22.3,
+        drawdown_pct: 20.0, median_hold_h: 1.1, maker_pct: 0.0,
+        note_zh: "純taker、133輪、core為主；PF唔高",
+        note_en: "Pure taker, 133 episodes, core; modest PF",
+    },
+    SmartRecommendation {
+        address: "0x9c3c0be3f3c5f56458f51fa7fbb4bacf2084e56f",
+        group: SmartRecGroup::Core,
+        label_zh: "推薦2·勝率PF平衡",
+        label_en: "Rec 2 balanced",
+        win_rate_pct: 68.4, profit_factor: 4.23, month_roi_pct: 72.1,
+        drawdown_pct: 13.0, median_hold_h: 0.6, maker_pct: 14.0,
+        note_zh: "分散BTC/HYPE/SOL/ETH；持倉短、ROI偏高唔好預期延續",
+        note_en: "Diversified; short holds, ROI unlikely to persist",
+    },
+    SmartRecommendation {
+        address: "0x86d2161a18a6eb5be550d5253496e5a161cdf731",
+        group: SmartRecGroup::Core,
+        label_zh: "推薦3·回撤最細",
+        label_en: "Rec 3 lowest drawdown",
+        win_rate_pct: 69.0, profit_factor: 6.78, month_roi_pct: 23.7,
+        drawdown_pct: 4.0, median_hold_h: 1.5, maker_pct: 34.0,
+        note_zh: "BTC+ZEC集中，留意ZEC流動性",
+        note_en: "Concentrated BTC+ZEC; watch ZEC liquidity",
+    },
+    SmartRecommendation {
+        address: "0x9eb42f017e793512e4734f8785de605c4cb3a24e",
+        group: SmartRecGroup::Core,
+        label_zh: "推薦4·勝率高樣本細",
+        label_en: "Rec 4 high win, thin sample",
+        win_rate_pct: 80.4, profit_factor: 3.06, month_roi_pct: 52.3,
+        drawdown_pct: 22.0, median_hold_h: 0.9, maker_pct: 22.0,
+        note_zh: "30日只活躍9日；有倉唔好追入",
+        note_en: "Active only 9 of 30 days; do not chase open positions",
+    },
+    SmartRecommendation {
+        address: "0xaeb0791ac2f5fa62891babf69d1445ef094fc176",
+        group: SmartRecGroup::Core,
+        label_zh: "推薦5·波段型",
+        label_en: "Rec 5 swing",
+        win_rate_pct: 67.6, profit_factor: 1.41, month_roi_pct: 40.2,
+        drawdown_pct: 23.0, median_hold_h: 11.4, maker_pct: 7.0,
+        note_zh: "持倉長跟得切；episode少、波動大",
+        note_en: "Long holds, delay-friendly; few episodes, volatile",
+    },
+    SmartRecommendation {
+        address: "0x6da3738e1fc7325765facb5eae488e2e16b10512",
+        group: SmartRecGroup::Core,
+        label_zh: "推薦6·maker高",
+        label_en: "Rec 6 maker-heavy",
+        win_rate_pct: 77.0, profit_factor: 2.99, month_roi_pct: 43.3,
+        drawdown_pct: 28.0, median_hold_h: 14.0, maker_pct: 77.0,
+        note_zh: "maker77%食spread，跟單預期打折",
+        note_en: "77% maker; copy fills will be worse",
+    },
+    SmartRecommendation {
+        address: "0xad227f63d34e7251c1d0ab65e64eeea07aee4e44",
+        group: SmartRecGroup::Core,
+        label_zh: "推薦7·高勝率存疑",
+        label_en: "Rec 7 verify first",
+        win_rate_pct: 88.9, profit_factor: 11.88, month_roi_pct: 48.9,
+        drawdown_pct: 16.0, median_hold_h: 22.3, maker_pct: 14.0,
+        note_zh: "勝率好到唔真實，可能唔斬輸家；只觀察",
+        note_en: "Suspiciously high win rate; observe only",
+    },
+    SmartRecommendation {
+        address: "0xa55a9a19f5f5e18cbb6b5892d1659956663a1f35",
+        group: SmartRecGroup::Core,
+        label_zh: "推薦8·樣本最薄",
+        label_en: "Rec 8 thinnest sample",
+        win_rate_pct: 91.7, profit_factor: 4.38, month_roi_pct: 20.2,
+        drawdown_pct: 12.0, median_hold_h: 26.9, maker_pct: 37.0,
+        note_zh: "只12次平倉7輪，勝率統計意義弱",
+        note_en: "Only 12 closes / 7 episodes; weak statistics",
+    },
+    SmartRecommendation {
+        address: "0x62f87be0f6c6145e809b852b1f7d3ab84975e7ac",
+        group: SmartRecGroup::Xyz,
+        label_zh: "xyz推薦1·韓股",
+        label_en: "xyz Rec 1 Korean stocks",
+        win_rate_pct: 73.8, profit_factor: 2.86, month_roi_pct: 26.8,
+        drawdown_pct: 19.0, median_hold_h: 10.4, maker_pct: 22.0,
+        note_zh: "xyz:SKHX為主；同下面兩個係同一注擁擠交易",
+        note_en: "xyz:SKHX-led; same crowded trade as below",
+    },
+    SmartRecommendation {
+        address: "0x2eaca7c0b93064c8f5c9c67cd2415cf68724bcef",
+        group: SmartRecGroup::Xyz,
+        label_zh: "xyz推薦2·韓股",
+        label_en: "xyz Rec 2 Korean stocks",
+        win_rate_pct: 56.3, profit_factor: 1.45, month_roi_pct: 21.3,
+        drawdown_pct: 19.0, median_hold_h: 2.0, maker_pct: 0.0,
+        note_zh: "純taker；韓股假期/跳空風險",
+        note_en: "Pure taker; Korean holiday/gap risk",
+    },
+    SmartRecommendation {
+        address: "0x8230cf5bc3de7f18889fabdb8e649b3c45ff3650",
+        group: SmartRecGroup::Xyz,
+        label_zh: "xyz推薦3·韓股",
+        label_en: "xyz Rec 3 Korean stocks",
+        win_rate_pct: 54.9, profit_factor: 1.57, month_roi_pct: 30.1,
+        drawdown_pct: 17.0, median_hold_h: 7.4, maker_pct: 6.0,
+        note_zh: "xyz:SKHX 89%集中",
+        note_en: "89% concentrated in xyz:SKHX",
+    },
+];
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SmartFill {
     pub coin: String,
@@ -373,5 +529,36 @@ mod tests {
         );
         assert_eq!(junk.len(), 1);
         assert_eq!(smart_addresses_from_json("not json").len(), 0);
+    }
+
+    #[test]
+    fn smart_recommendations_snapshot_is_valid() {
+        // 8 core + 3 xyz, every address valid and unique,
+        // metrics in sane ranges (2026-12-28 snapshot).
+        assert_eq!(SMART_RECOMMENDATIONS.len(), 11);
+        assert_eq!(
+            SMART_RECOMMENDATIONS
+                .iter()
+                .filter(|r| r.group == SmartRecGroup::Core)
+                .count(),
+            8
+        );
+        assert_eq!(
+            SMART_RECOMMENDATIONS
+                .iter()
+                .filter(|r| r.group == SmartRecGroup::Xyz)
+                .count(),
+            3
+        );
+        let mut seen = std::collections::HashSet::new();
+        for r in SMART_RECOMMENDATIONS {
+            assert_eq!(validate_address(r.address).as_deref(), Some(r.address));
+            assert!(seen.insert(r.address), "duplicate {}", r.address);
+            assert!((0.0..=100.0).contains(&r.win_rate_pct));
+            assert!(r.profit_factor > 1.0);
+            assert!(r.median_hold_h >= 0.5, "replicable holds only");
+            assert!(!r.note_zh.is_empty() && !r.note_en.is_empty());
+        }
+        assert_eq!(SMART_RECOMMENDATION_SNAPSHOT, "2026-12-28");
     }
 }
