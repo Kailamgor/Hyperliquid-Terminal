@@ -528,3 +528,37 @@ pub fn back_action_button(
     }
     resp.clicked()
 }
+
+/// Rank-move mark (2.10.36 icon language, restored
+/// 2.10.40 for the Wall rank bubble): a podium triangle
+/// over a baseline bar. The triangle says direction; the
+/// bar is the rank line the coin rose above (up: triangle
+/// over the bar) or dropped below (down: bar over the
+/// triangle), so the mark reads as a rank move instead of
+/// a generic delta. Self-drawn vector in the sidebar icon
+/// language (rounded joins via a same-colour stroke
+/// around the filled triangle, bar ends fully rounded),
+/// never a font glyph and never an emoji. `center` is
+/// the icon slot centre; the mark is about 8.6 wide, 9.6
+/// tall.
+pub fn draw_rank_triangle(painter: &egui::Painter, center: Pos2, up: bool, color: Color32) {
+    let dir = if up { 1.0 } else { -1.0 };
+    let pts = vec![
+        Pos2::new(center.x, center.y - dir * 4.2),
+        Pos2::new(center.x + 3.8, center.y + dir * 1.5),
+        Pos2::new(center.x - 3.8, center.y + dir * 1.5),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        pts,
+        color,
+        Stroke::new(1.4_f32, color),
+    ));
+    // Podium baseline: same width as the triangle base,
+    // 1.1 clear of it, ends rounded at half height.
+    let (bar_top, bar_bot) = if up { (3.3, 4.7) } else { (-4.7, -3.3) };
+    let bar = Rect::from_min_max(
+        Pos2::new(center.x - 4.3, center.y + bar_top),
+        Pos2::new(center.x + 4.3, center.y + bar_bot),
+    );
+    painter.rect_filled(bar, 0.7, color);
+}

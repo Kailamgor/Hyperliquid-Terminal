@@ -241,7 +241,8 @@ pub(crate) enum UpdateState {
     Failed(String),
 }
 
-/// Fixed wall size: Top 24 by rolling 24h volume.
+/// Wall page size: 24 cells per page, paging through
+/// the whole 24h-volume ranking (2.10.40).
 pub(crate) const WALL_COUNT: usize = 24;
 
 /// One queued candle request. Wall batch and focus long-window requests

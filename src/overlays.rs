@@ -89,8 +89,9 @@ impl App {
             return;
         }
         let zh = self.settings.lang == Lang::Zh;
-        let rows: [(&str, &str, &str); 15] = [
-            ("↑↓←→", "多圖牆揀格", "Wall: select cell"),
+        let rows: [(&str, &str, &str); 16] = [
+            ("↑↓←→", "多圖牆揀格（跨頁跟住）", "Wall: select cell (page follows)"),
+            ("PgUp/PgDn", "多圖牆翻頁（24格一頁）", "Wall: page 24 cells"),
             ("Enter", "入單圖", "Open Single"),
             ("T / Shift+T", "TF 轉換 / 反向（兩端停）", "TF step / back (ends stop)"),
             ("G / Shift+G", "格數轉換 / 反向（兩端停）", "Grid step / back (ends stop)"),
@@ -292,8 +293,7 @@ impl App {
                 let rel = pos.x - rect.left() + self.ticker_offset;
                 let idx = idx_at(rel);
                 let coin = self.ticker[idx].market.coin.clone();
-                // Straight into the K-line (candle) chart, pinned
-                // even when the coin ranks below the Top 24.
+                // Straight into the K-line (candle) chart.
                 self.open_coin_candle(coin);
             }
         }

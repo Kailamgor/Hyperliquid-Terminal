@@ -353,7 +353,7 @@ pub fn hold_progress(start: f64, now: f64) -> f32 {
 }
 
 /// All user settings, persisted in the SQLite `settings` table.
-/// Wall pool is fixed at Top 24; grid mode picks how many show at once.
+/// Wall shows 24 cells per page over the whole pool (2.10.40).
 /// Volume-bar colour mode (2.9.47): follow candle
 /// red/green, red/blue, or the theme accent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

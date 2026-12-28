@@ -191,7 +191,11 @@ pub fn fetch_ranking_and_ticker(
     let lists = top48_lists(crypto.clone(), xyz.clone());
     // Full universe for cross-market search (2.7), same payload.
     let all = all_markets(crypto.clone(), xyz.clone());
-    let ranked24 = ranked(
+    // Wall pool (2.10.40): the WHOLE scope ranking by 24h
+    // volume -- the Wall pages through it 24 cells at a
+    // time instead of stopping at the Top 24. Same payload,
+    // zero extra fetch.
+    let ranked_all = ranked(
         match scope {
             Scope::Crypto => crypto,
             Scope::Xyz => xyz,
@@ -201,9 +205,9 @@ pub fn fetch_ranking_and_ticker(
                 v
             }
         },
-        24,
+        usize::MAX,
     );
-    Ok((ranked24, ticker, lists, all))
+    Ok((ranked_all, ticker, lists, all))
 }
 
 /// Ticker tape pool: the 3 markets combined (HL = Crypto + xyz merged),

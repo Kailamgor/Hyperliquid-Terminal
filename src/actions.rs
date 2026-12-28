@@ -218,24 +218,57 @@ impl App {
         self.open_coin_candle(coin);
     }
 
-    /// Select a coin as focus without switching page
-    /// (2.10.31 single click; also card row jumps).
-    /// Coins beyond the Top-24 wall pool are pinned
-    /// after it so meta refreshes keep the focus --
-    /// the pinned-focus mechanism still serves the
-    /// full-ranking step / picker / ticker entries,
-    /// only the Pin menu item was deleted.
-    pub(crate) fn select_focus_coin(&mut self, coin: &str) {
-        if let Some(i) = self
-            .markets
+    /// Combined (Crypto+xyz) 24h-volume rank of a coin,
+    /// the one trunk Wall cells / List rows / header all
+    /// print (2.10.40). None until the universe loads.
+    pub(crate) fn combined_rank(&self, coin: &str) -> Option<usize> {
+        self.all_markets
             .iter()
-            .take(WALL_COUNT)
-            .position(|m| m.coin == coin)
-        {
+            .find(|t| t.market.coin == coin)
+            .map(|t| t.rank)
+            .filter(|r| *r > 0)
+    }
+
+    /// Combined-universe 24h volume total: the share
+    /// denominator for the Wall vol row (2.10.40). 0
+    /// while the universe is unloaded (share dashes).
+    pub(crate) fn vol_total(&self) -> f64 {
+        self.all_markets.iter().map(|t| t.market.day_volume).sum()
+    }
+
+    /// Pool indices on the visible Wall page (24 cells,
+    /// clamped -- a scope shrink never lands on air).
+    pub(crate) fn wall_visible_range(&self) -> std::ops::Range<usize> {
+        wall_page_range(self.grid_page, self.markets.len())
+    }
+
+    /// Go to a Wall page (2.10.40 paging): clamp, queue
+    /// that page's candles; the WS trunk subscription
+    /// follows the visible page on the next frame
+    /// (ensure_ws_trunk). Browsing only -- focus, cursor
+    /// and header coin do not move with the page.
+    pub(crate) fn wall_set_page(&mut self, page: usize) {
+        let page = wall_page_clamp(page, self.markets.len());
+        if page != self.grid_page {
+            self.grid_page = page;
+            self.page_started = Instant::now();
+            self.queue_wall_candles();
+        }
+    }
+
+    /// Select a coin as focus without switching page
+    /// (2.10.31 single click; also card row jumps). The
+    /// Wall pool is the whole scope ranking since
+    /// 2.10.40, so most coins are found in place and the
+    /// page follows; a coin outside the pool (watchlist
+    /// scope mismatch) is pinned after it so meta
+    /// refreshes keep the focus.
+    pub(crate) fn select_focus_coin(&mut self, coin: &str) {
+        if let Some(i) = self.markets.iter().position(|m| m.coin == coin) {
             self.pinned_focus_coin = None;
-            self.markets.truncate(WALL_COUNT);
             self.focus_idx = i;
             self.wall_cursor = i;
+            self.grid_page = i / WALL_COUNT;
         } else {
             self.pinned_focus_coin = Some(coin.to_string());
             self.apply_pinned_focus();
@@ -275,8 +308,8 @@ impl App {
 
     /// Full volume ranking for the current 1/2/3 filter (2.9.22):
     /// 1 HL = Crypto+xyz combined, 2 Crypto, 3 xyz — the digits
-    /// are only Wall/List filters. Wall cells stay Top 24; the
-    /// coin button, Single arrows and picker use this full list.
+    /// are only Wall/List filters. The Wall pages through this
+    /// same list 24 cells at a time (2.10.40).
     pub(crate) fn full_ranked_coins(&self) -> Vec<String> {
         if self.wall_watch {
             return self.settings.watchlist.clone();
@@ -286,17 +319,20 @@ impl App {
             .map(|t| t.market.coin.clone())
             .collect();
         if coins.is_empty() {
-            coins = self.markets.iter().take(WALL_COUNT)
-                .map(|m| m.coin.clone()).collect();
+            coins = self.markets.iter().map(|m| m.coin.clone()).collect();
         }
         coins
     }
 
-    /// Rank label for the header coin button: position in the
-    /// full filtered ranking (a pinned coin beyond the wall
-    /// Top 24 shows its real rank, e.g. #137, not #25).
+    /// Rank label for the header coin button: the combined
+    /// 24h-volume rank (same trunk as Wall cells and List
+    /// rows, 2.10.40), falling back to the filtered-pool
+    /// position until the universe loads.
     pub(crate) fn focus_rank_label(&self) -> usize {
         if let Some(m) = self.markets.get(self.focus_idx) {
+            if let Some(rank) = self.combined_rank(&m.coin) {
+                return rank;
+            }
             let coins = self.full_ranked_coins();
             if let Some(i) = coins.iter().position(|c| c == &m.coin) {
                 return i + 1;
@@ -306,9 +342,9 @@ impl App {
     }
 
     /// Step the focus coin through the FULL ranking (2.9.22),
-    /// wrapping at both ends. Inside Top 24 the wall cursor and
-    /// page follow; beyond 24 the coin is pinned after the wall
-    /// pool so Wall cells remain Top 24 untouched.
+    /// wrapping at both ends. The wall cursor and page follow
+    /// the coin through the whole pool (2.10.40); a coin
+    /// outside the pool is pinned after it.
     pub(crate) fn step_focus_full_rank(&mut self, steps: i32) {
         let coins = self.full_ranked_coins();
         if coins.is_empty() || steps == 0 { return; }
@@ -320,17 +356,12 @@ impl App {
         let next = hyperliquid_terminal::model::full_rank_loop_idx(
             cur, steps, coins.len());
         let coin = coins[next].clone();
-        if let Some(i) = self.markets.iter().take(WALL_COUNT)
-            .position(|m| m.coin == coin)
-        {
+        if let Some(i) = self.markets.iter().position(|m| m.coin == coin) {
             self.pinned_focus_coin = None;
-            // Drop any previously pinned coin beyond the wall.
-            self.markets.truncate(WALL_COUNT);
             self.focus_idx = i;
             self.wall_cursor = i;
             if self.view == View::Wall {
-                let mode = self.effective_grid();
-                self.grid_page = i / mode.cells().max(1);
+                self.grid_page = i / WALL_COUNT;
                 self.page_started = Instant::now();
             }
         } else {
@@ -347,7 +378,7 @@ impl App {
     }
 
     /// Point focus_idx at the pinned coin, appending its market
-    /// after the Top-24 ranking when it ranks below 24.
+    /// after the pool when it is not in the current scope pool.
     pub(crate) fn apply_pinned_focus(&mut self) {
         let Some(coin) = self.pinned_focus_coin.clone() else { return };
         if let Some(i) = self.markets.iter().position(|m| m.coin == coin) {
@@ -360,15 +391,15 @@ impl App {
             .or_else(|| self.ticker.iter().find(|t| t.market.coin == coin))
             .or_else(|| self.all_markets.iter().find(|t| t.market.coin == coin))
         {
-            self.markets.truncate(WALL_COUNT);
             self.markets.push(item.market.clone());
             self.focus_idx = self.markets.len() - 1;
         }
     }
 
     pub(crate) fn effective_grid(&self) -> GridMode {
-        // Wall fixed at 24 (2.10.7, Yip): no grid choice,
-        // no capacity downgrade.
+        // Wall fixed at 24 cells per page (2.10.7 grid,
+        // 2.10.40 paging): no grid choice, no capacity
+        // downgrade; pages browse the whole pool.
         GridMode::Wall24
     }
 
@@ -514,7 +545,8 @@ impl App {
         self.focus_fetched_at.clear();
         self.focus_attempt_at.clear();
         self.apply_pinned_focus();
-        let coins: Vec<String> = self.markets.iter().map(|m| m.coin.clone()).collect();
+        let range = self.wall_visible_range();
+        let coins: Vec<String> = self.markets[range].iter().map(|m| m.coin.clone()).collect();
         self.candles = self
             .db
             .load_candles_batch(&coins, &self.tf.clone(), self.settings.points);
@@ -642,7 +674,10 @@ impl App {
     /// Data disconnects them. Coin/source changes bump
     /// the generation, clear old data, resubscribe.
     /// WS trunk (2.10.35): spawn once, keep the ctx
-    /// subscription set synced to the Wall Top-24 coins.
+    /// subscription set synced to the VISIBLE Wall page's
+    /// 24 coins (2.10.40 paging: flipping the page swaps
+    /// the subscription set, never subscribes the whole
+    /// market; allMids still covers every coin's price).
     /// Skipped only for offline screenshot previews
     /// (HLTERMINAL_SHOT_OFFLINE=1) so shots stay frozen.
     pub(crate) fn ensure_ws_trunk(&mut self) {
@@ -655,10 +690,9 @@ impl App {
             ws::spawn_trunk(self.tx.clone(), self.ws_trunk_gen.clone(), g, ctl_rx);
             self.ws_trunk_ctl = Some(ctl_tx);
         }
-        let want: Vec<String> = self
-            .markets
+        let range = self.wall_visible_range();
+        let want: Vec<String> = self.markets[range]
             .iter()
-            .take(WALL_COUNT)
             .map(|m| m.coin.clone())
             .collect();
         if want != self.ws_trunk_coins {
@@ -873,8 +907,8 @@ impl App {
                             // screenshots; live meta would
                             // replace the SYN rows within ~2s.
                             // Never set outside preview shots.
-                            let rank_move_seed =
-                                env_override("RANK_MOVE").as_deref() == Some("1")
+                            let rank_move_seed = (env_override("RANK_MOVE").as_deref() == Some("1")
+                                    || env_override("WALL_BADGES").as_deref() == Some("1"))
                                     && env_override("SHOT_OFFLINE").as_deref() == Some("1");
                             if !ticker.is_empty() {
                                 // Ticker signals vs ~1m ago
@@ -910,6 +944,53 @@ impl App {
                                             .collect();
                                     }
                                 }
+                                // Rank-bubble trigger (2.10.40):
+                                // a coin whose combined rank
+                                // changed vs the previous meta
+                                // snapshot keeps its Wall bubble
+                                // up 15 minutes (re-change
+                                // restarts); flat (--) and first
+                                // sighting (—) never trigger.
+                                // Persisted throttled; expired
+                                // pruned on the same pass.
+                                if !rank_move_seed {
+                                    let prev = self.ticker_hist.back()
+                                        .map(|(_, m)| m.clone());
+                                    let mut triggered = false;
+                                    if let Some(prev) = &prev {
+                                        for (coin, (rank, _)) in &snap {
+                                            if rank_trigger_record(
+                                                &mut self.rank_triggers,
+                                                coin,
+                                                prev.get(coin).map(|(r, _)| *r),
+                                                *rank,
+                                                now,
+                                            ) {
+                                                triggered = true;
+                                            }
+                                        }
+                                    }
+                                    let before = self.rank_triggers.len();
+                                    self.rank_triggers.retain(|_, at| {
+                                        rank_trigger_active(Some(*at), now)
+                                    });
+                                    let pruned = self.rank_triggers.len() != before;
+                                    let since_save = self
+                                        .rank_trigger_saved_at
+                                        .map(|t| t.elapsed())
+                                        .unwrap_or(Duration::from_secs(3600));
+                                    if (triggered && since_save >= Duration::from_secs(5))
+                                        || ((triggered || pruned)
+                                            && since_save >= Duration::from_secs(60))
+                                    {
+                                        let text = rank_trigger_serialize(
+                                            &self.rank_triggers, now);
+                                        self.db.set_setting(
+                                            "wall_rank_trigger_15m", &text);
+                                        self.rank_trigger_saved_at =
+                                            Some(Instant::now());
+                                    }
+                                }
                                 self.ticker_hist.push_back((now, snap));
                                 while self.ticker_hist.front()
                                     .map(|(ts, _)| now - ts > 90_000).unwrap_or(false) {
@@ -924,18 +1005,39 @@ impl App {
                                 self.all_markets = all;
                             }
                             self.db.save_last_markets(scope, &markets);
+                            // Focus/cursor follow their coin
+                            // across the refresh (the pool
+                            // reorders under them); the browse
+                            // page stays put, clamped if the
+                            // pool shrank (2.10.40).
+                            let focus_coin = self.markets
+                                .get(self.focus_idx).map(|m| m.coin.clone());
+                            let cursor_coin = self.markets
+                                .get(self.wall_cursor).map(|m| m.coin.clone());
                             if self.wall_watch {
                                 self.rebuild_wall_watch();
-                            } else {
+                            } else if !rank_move_seed {
                                 self.markets = markets;
                             }
-                            // Top-48/ticker pick on a coin outside the
-                            // Top 24: resolve now the ranking landed.
+                            if let Some(c) = &focus_coin {
+                                if let Some(i) = self.markets.iter()
+                                    .position(|m| &m.coin == c) {
+                                    self.focus_idx = i;
+                                }
+                            }
+                            if let Some(c) = &cursor_coin {
+                                if let Some(i) = self.markets.iter()
+                                    .position(|m| &m.coin == c) {
+                                    self.wall_cursor = i;
+                                }
+                            }
+                            self.grid_page = wall_page_clamp(
+                                self.grid_page, self.markets.len());
                             if let Some(coin) = self.pending_focus_coin.take() {
                                 self.open_coin_candle(coin);
                             } else {
-                                // Keep a pinned pick (rank > 24) in
-                                // place across ranking refreshes.
+                                // Keep a pinned pick in place
+                                // across ranking refreshes.
                                 self.apply_pinned_focus();
                             }
                             // Backfill only after the first screen is
@@ -1158,25 +1260,57 @@ impl App {
                             sig.1 = mv;
                         }
                     }
-                    // Live ranking: re-sort the Wall
-                    // segment by WS day volume at most
-                    // every 5s (cells do not jitter per
-                    // tick); focus/cursor follow their coin.
+                    // Live ranking: re-sort the VISIBLE
+                    // Wall page segment by WS day volume
+                    // at most every 5s (cells do not
+                    // jitter per tick; other pages keep
+                    // meta order until visited/refresh);
+                    // focus/cursor follow their coin, and
+                    // a position change inside the Top 48
+                    // (re)starts the bubble trigger.
                     let rerank_due = self.ws_rerank_at
                         .map(|t| t.elapsed() >= Duration::from_secs(5))
                         .unwrap_or(true);
                     if rerank_due && !self.wall_watch && self.markets.len() > 1 {
                         self.ws_rerank_at = Some(Instant::now());
-                        let n = self.markets.len().min(WALL_COUNT);
-                        let order = live_rank_order(&self.markets[..n]);
+                        let range = self.wall_visible_range();
+                        let order = live_rank_order(&self.markets[range.clone()]);
                         if order.iter().enumerate().any(|(i, &o)| i != o) {
+                            let prev_pos: HashMap<String, usize> = self.markets[range.clone()]
+                                .iter().enumerate()
+                                .map(|(i, m)| (m.coin.clone(), range.start + i + 1))
+                                .collect();
                             let focus_coin = self.markets
                                 .get(self.focus_idx).map(|m| m.coin.clone());
                             let cursor_coin = self.markets
                                 .get(self.wall_cursor).map(|m| m.coin.clone());
                             let seg: Vec<Market> = order.iter()
-                                .map(|&o| self.markets[o].clone()).collect();
-                            self.markets[..n].clone_from_slice(&seg);
+                                .map(|&o| self.markets[range.start + o].clone()).collect();
+                            self.markets[range.clone()].clone_from_slice(&seg);
+                            let mut triggered = false;
+                            for (i, m) in self.markets[range.clone()].iter().enumerate() {
+                                let pos = range.start + i + 1;
+                                if pos <= 48 && rank_trigger_record(
+                                    &mut self.rank_triggers,
+                                    &m.coin,
+                                    prev_pos.get(&m.coin).copied(),
+                                    pos,
+                                    now,
+                                ) {
+                                    triggered = true;
+                                }
+                            }
+                            if triggered {
+                                let since_save = self.rank_trigger_saved_at
+                                    .map(|t| t.elapsed())
+                                    .unwrap_or(Duration::from_secs(3600));
+                                if since_save >= Duration::from_secs(5) {
+                                    let text = rank_trigger_serialize(
+                                        &self.rank_triggers, now);
+                                    self.db.set_setting("wall_rank_trigger_15m", &text);
+                                    self.rank_trigger_saved_at = Some(Instant::now());
+                                }
+                            }
                             if let Some(c) = focus_coin {
                                 if let Some(i) = self.markets.iter().position(|m| m.coin == c) {
                                     self.focus_idx = i;
@@ -1378,7 +1512,7 @@ impl App {
                     self.set_tf(tf);
                 }
             }
-            'g' => {} // Wall fixed 24 (2.10.7): G does nothing.
+            'g' => {} // Wall fixed 24/page (2.10.7/2.10.40): G does nothing.
             _ => {}
         }
     }

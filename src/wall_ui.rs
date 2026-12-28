@@ -50,12 +50,16 @@ impl App {
             self.page_started = Instant::now();
         }
         let mode = self.effective_grid();
-        let pool = self.markets.len().min(WALL_COUNT);
-        let pages = mode.page_count(pool.max(1));
-        if self.grid_page >= pages {
-            self.grid_page = 0;
-        }
-        let range = mode.page_range(self.grid_page, pool);
+        // Wall paging (2.10.40): 24 cells a page through
+        // the WHOLE ranked pool; a stale page after a pool
+        // shrink clamps to the tail, never resets to air.
+        let pool = self.markets.len();
+        let pages = wall_page_count(pool);
+        self.grid_page = wall_page_clamp(self.grid_page, pool);
+        let range = wall_page_range(self.grid_page, pool);
+        let vol_total = self.vol_total();
+        let synthetic = std::env::var("HLTERMINAL_WALL_BADGES").as_deref() == Ok("1")
+            && std::env::var("HLTERMINAL_SHOT_OFFLINE").as_deref() == Ok("1");
         let (cols, rows) = match mode {
             GridMode::Wall24 => {
                 // 6x4 wide, 4x6 narrow — both fill exactly, no tail.
@@ -143,6 +147,9 @@ impl App {
         let mut clicked: Option<usize> = None;
         let mut copy_coin: Option<String> = None;
         let mut pill_hover: Option<i64> = None;
+        // Rank bubbles (2.10.40) draw after the whole grid
+        // + selection cursor so they float over the frame.
+        let mut corner_bubbles: Vec<(Rect, Option<i32>)> = Vec::new();
         for slot in 0..mode.cells() {
             let i = range.start + slot;
             let (r, c) = (slot / cols, slot % cols);
@@ -163,10 +170,62 @@ impl App {
                     cs
                 };
                 let starred = self.settings.watchlist.iter().any(|c| c == &m.coin);
-                let (cell_action, cell_hover_ts) = wall::draw_cell(
+                // Bubble delta + gate (2.10.40): combined
+                // rank + ticker_signals delta, the List
+                // 1m順位 trunk. Beyond Top 48 / no baseline
+                // reads "24h —"; selected = cursor cell
+                // while its frame is visible; triggered =
+                // inside the 15-minute window. Synthetic
+                // hook pins states by slot (labelled):
+                // slots 0-1 triggered, 2-5 selected
+                // (muted/--/—/-2), 6 expired+clean, rest
+                // clean. Hover stays pure preview either
+                // way -- the bubble never selects.
+                let combined = self.combined_rank(&m.coin);
+                let display_rank = combined.unwrap_or(if self.wall_watch { 0 } else { i + 1 });
+                let (badge_delta, badge_selected, badge_triggered) = if synthetic {
+                    match slot {
+                        0 => (Some(5), false, true),
+                        1 => (Some(-4), false, true),
+                        2 => (Some(2), true, false),
+                        3 => (Some(0), true, false),
+                        4 => (None, true, false),
+                        5 => (Some(-2), true, false),
+                        _ => (Some(3), false, false),
+                    }
+                } else {
+                    let delta = match combined {
+                        Some(rank) => match rank_move(
+                            rank,
+                            self.ticker_signals.get(&m.coin).map(|s| s.0),
+                        ) {
+                            RankMove::Moved(d) => Some(d),
+                            RankMove::Flat => Some(0),
+                            RankMove::NoBaseline | RankMove::OutsideTop48 => None,
+                        },
+                        // Universe not loaded yet: only the
+                        // HL scope position is the combined
+                        // rank; other scopes dash honestly
+                        // instead of mismatching the delta.
+                        None if self.scope == Scope::Hl && !self.wall_watch => {
+                            self.ticker_signals.get(&m.coin).map(|s| s.0)
+                        }
+                        None => None,
+                    };
+                    (
+                        delta,
+                        wall_badge_selected(i == self.wall_cursor, cursor_alpha),
+                        rank_trigger_active(
+                            self.rank_triggers.get(&m.coin).copied(),
+                            now_ms(),
+                        ),
+                    )
+                };
+                let (cell_action, cell_hover_ts, show_bubble) = wall::draw_cell(
                     ui,
                     rect,
-                    i + 1,
+                    slot,
+                    display_rank,
                     &m,
                     slice,
                     &self.tf.clone(),
@@ -181,12 +240,19 @@ impl App {
                     // Preview hook: HLTERMINAL_ANOMALY=1 forces
                     // the 1m anomaly frame on cells 2/3 for shots.
                     if std::env::var("HLTERMINAL_ANOMALY").as_deref() == Ok("1")
-                        && (i == 1 || i == 2) {
-                        if i == 1 { 0.42 } else { -0.38 }
+                        && (slot == 1 || slot == 2) {
+                        if slot == 1 { 0.42 } else { -0.38 }
                     } else {
                         self.ticker_signals.get(&m.coin).map(|s| s.1).unwrap_or(0.0)
                     },
+                    vol_total,
+                    badge_delta,
+                    badge_selected,
+                    badge_triggered,
                 );
+                if show_bubble {
+                    corner_bubbles.push((rect, badge_delta));
+                }
                 if cell_hover_ts.is_some() {
                     pill_hover = cell_hover_ts;
                 }
@@ -218,6 +284,10 @@ impl App {
                     wall::CellAction::OpenHl => open_hl_page(&m.coin),
                     wall::CellAction::None => {}
                 }
+            } else if pool > 0 {
+                // Ragged tail page (2.10.40): slots past the
+                // pool end stay clean background -- no fake
+                // filler cells.
             } else {
                 let painter = ui.painter_at(rect);
                 painter.rect(
@@ -258,21 +328,33 @@ impl App {
                 );
             }
         }
-        // Note clipped to its own strip (2.8.1): long text must
-        // not run under the page indicator on narrow walls.
-        let note_w = if mode != GridMode::Wall24 {
-            (avail.x - 170.0).max(80.0)
-        } else {
-            avail.x
+        // Note strip (2.8.1) + Wall pager (2.10.40): the
+        // legend ellipsises on the left; the right carries
+        // one-button-one-function prev/next page buttons
+        // (radius 8, hover frame exactly on the button,
+        // disabled muted at the ends -- paging clamps, no
+        // wrap) around the page + true rank-range label.
+        // Keyboard PgUp/PgDn does the same (frame.rs); the
+        // wheel keeps adjusting points, never pages.
+        let zh = self.settings.lang == Lang::Zh;
+        let rank_of = |i: usize| -> usize {
+            self.markets.get(i)
+                .and_then(|m| self.combined_rank(&m.coin))
+                .unwrap_or(if self.wall_watch { 0 } else { i + 1 })
         };
-        let note_rect = Rect::from_min_size(
-            Pos2::new(origin.x, origin.y + avail.y - note_h),
-            Vec2::new(note_w, 20.0),
-        );
-        // Ellipsise to the strip width: painter text never wraps
-        // or truncates by itself, so measure and cut (2.9.8).
+        let range_label = if range.is_empty() {
+            "\u{2014}".to_string()
+        } else {
+            wall_page_range_label(rank_of(range.start), rank_of(range.end - 1))
+        };
+        let page_label = if zh {
+            format!("第{}/{}頁 · {}", self.grid_page + 1, pages, range_label)
+        } else {
+            format!("Page {}/{} · {}", self.grid_page + 1, pages, range_label)
+        };
+        let prev_label = if zh { "\u{2039} 上一頁" } else { "\u{2039} Prev" };
+        let next_label = if zh { "下一頁 \u{203a}" } else { "Next \u{203a}" };
         let note_font = egui::FontId::proportional(11.0);
-        let mut note_text = texts.rank_note.to_string();
         let measure = |ui: &egui::Ui, t: &str| {
             ui.fonts(|f| {
                 f.layout_no_wrap(t.to_string(), note_font.clone(), pal.muted)
@@ -280,49 +362,91 @@ impl App {
                     .x
             })
         };
+        let btn_pad = 16.0;
+        let prev_w = measure(ui, prev_label) + btn_pad;
+        let next_w = measure(ui, next_label) + btn_pad;
+        let label_w = measure(ui, &page_label);
+        let pager_w = prev_w + 8.0 + label_w + 8.0 + next_w;
+        let note_w = (avail.x - pager_w - 16.0).max(60.0);
+        let note_rect = Rect::from_min_size(
+            Pos2::new(origin.x, origin.y + avail.y - note_h),
+            Vec2::new(note_w, 20.0),
+        );
+        let mut note_text = texts.rank_note.to_string();
         if measure(ui, &note_text) > note_w {
             while !note_text.is_empty()
-                && measure(ui, &format!("{note_text}…")) > note_w
+                && measure(ui, &format!("{note_text}\u{2026}")) > note_w
             {
                 note_text.pop();
             }
-            note_text.push('…');
+            note_text.push('\u{2026}');
         }
         ui.painter_at(note_rect).text(
             Pos2::new(origin.x, origin.y + avail.y - note_h + 10.0),
             egui::Align2::LEFT_CENTER,
             &note_text,
-            note_font,
+            note_font.clone(),
             pal.muted,
         );
-        if mode != GridMode::Wall24 {
-            // Page indicator + 10s countdown bar (Space pauses).
-            let label = format!(
-                "{} {} {}/{} {}",
-                mode.label(),
-                texts.page,
-                self.grid_page + 1,
-                pages,
-                if self.wall_paused { "⏸" } else { "" }
-            );
-            ui.painter().text(
-                Pos2::new(origin.x + avail.x, origin.y + avail.y - note_h + 10.0),
-                egui::Align2::RIGHT_CENTER,
-                &label,
-                egui::FontId::proportional(11.0),
-                pal.text,
-            );
-            // Countdown bar only while auto scroll runs
-            // (2.9.23): stopped = no bar at all.
-            if self.settings.wall_auto_scroll_on(mode) && !self.wall_paused {
-                let frac = (self.page_started.elapsed().as_secs_f32() / 10.0)
-                    .clamp(0.0, 1.0);
-                let bar = Rect::from_min_size(
-                    Pos2::new(origin.x, origin.y + avail.y - 4.0),
-                    Vec2::new(avail.x * frac, 3.0),
+        // Pager buttons, right-aligned in the strip.
+        let strip_y = origin.y + avail.y - note_h;
+        let mut px = origin.x + avail.x - pager_w;
+        let mut page_dir: i32 = 0;
+        for (label, w, dir, enabled) in [
+            (prev_label, prev_w, -1i32, self.grid_page > 0),
+            (next_label, next_w, 1i32, self.grid_page + 1 < pages),
+        ] {
+            if dir > 0 {
+                // Page label between the two buttons.
+                ui.painter().text(
+                    Pos2::new(px + label_w / 2.0, strip_y + 10.0),
+                    egui::Align2::CENTER_CENTER,
+                    &page_label,
+                    note_font.clone(),
+                    pal.text,
                 );
-                ui.painter().rect_filled(bar, 1.5, pal.accent);
+                px += label_w + 8.0;
             }
+            let rect = Rect::from_min_size(Pos2::new(px, strip_y), Vec2::new(w, 20.0));
+            let resp = ui.allocate_rect(rect, egui::Sense::click());
+            let hovered = enabled && resp.hovered();
+            let painter = ui.painter_at(rect);
+            painter.rect(
+                rect,
+                8.0,
+                if hovered { pal.raised_bg } else { pal.cell_bg },
+                egui::Stroke::new(
+                    1.0_f32,
+                    if hovered { pal.accent } else { pal.border },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                note_font.clone(),
+                if enabled { pal.text } else { pal.faint },
+            );
+            if enabled && resp.clicked() {
+                page_dir = dir;
+            }
+            px += w + 8.0;
+        }
+        if page_dir != 0 {
+            let next = wall_page_step(self.grid_page, pool, page_dir);
+            self.wall_set_page(next);
+        }
+        // Auto-scroll countdown bar only while it runs
+        // (2.9.23): stopped = no bar at all.
+        if self.settings.wall_auto_scroll_on(mode) && !self.wall_paused && pages > 1 {
+            let frac = (self.page_started.elapsed().as_secs_f32() / 10.0)
+                .clamp(0.0, 1.0);
+            let bar = Rect::from_min_size(
+                Pos2::new(origin.x, origin.y + avail.y - 4.0),
+                Vec2::new(avail.x * frac, 3.0),
+            );
+            ui.painter().rect_filled(bar, 1.5, pal.accent);
         }
         // RPG cell cursor (2.9.2): arrows move it, Enter
         // opens that cell's Single chart. Shown only while
@@ -355,6 +479,11 @@ impl App {
                     );
                 }
             }
+        }
+        // Floating rank bubbles last (2.10.40): over the
+        // cell frames, anomaly glow and selection cursor.
+        for (rect, delta) in &corner_bubbles {
+            wall::draw_rank_bubble(ui, *rect, *delta, pal);
         }
         // Pill sync (2.10.8): the hovered cell's candle
         // time drives every other chart next frame; leaving

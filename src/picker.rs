@@ -100,11 +100,20 @@ pub(crate) fn picker_rows(
         // squeezed; secondary right columns drop first via
         // list_columns above.
         let move_w = if rank_moves.is_some() && width >= 560.0 { 52.0 } else { 0.0 };
-        let coin_x = 72.0 + move_w;
+        // 24h rank column (2.10.39): 64px so the header
+        // "24h順位" + sort arrow and a full-market "#393"
+        // both fit untruncated at 12-13pt; the coin column
+        // flexes to absorb it. The number is the true
+        // combined-market 24h-volume rank (item.rank, one
+        // trunk from all_markets) on every row -- sorting,
+        // filter, search and watchlist never renumber it --
+        // while the 1m column beside it is only the Top-48
+        // move vs ~1m ago. Position vs delta, side by side.
+        let coin_x = 92.0 + move_w;
         let coin_w = (width - coin_x - right_w - reserve).max(70.0);
-        let mut cols = vec![(Col::Rank, 28.0, 44.0)];
+        let mut cols = vec![(Col::Rank, 28.0, 64.0)];
         if move_w > 0.0 {
-            cols.push((Col::RankMove, 72.0, move_w));
+            cols.push((Col::RankMove, 92.0, move_w));
         }
         cols.push((Col::Coin, coin_x, coin_w));
         let mut x = coin_x + coin_w;
@@ -315,14 +324,15 @@ pub(crate) fn picker_rows(
                         );
                     }
                 };
+                // 24h rank (2.10.39): full-market position
+                // in primary text colour so it reads as the
+                // row's standing, distinct from the coloured
+                // 1m-move delta beside it; unranked
+                // placeholder stays a faint honest dash.
                 cell(
                     Col::Rank,
-                    if item.rank > 0 {
-                        format!("#{}", item.rank)
-                    } else {
-                        "\u{2014}".into()
-                    },
-                    pal.muted,
+                    rank_label(item.rank),
+                    if item.rank > 0 { pal.text } else { pal.faint },
                     13.0,
                     false,
                 );

@@ -44,14 +44,26 @@ impl App {
     /// count covers the points) are skipped — DB cache hits must not
     /// refetch on every launch / scope / TF switch.
     pub(crate) fn queue_wall_candles(&mut self) {
-        let pool = self.markets.len().min(WALL_COUNT);
-        let range = self.effective_grid().page_range(self.grid_page, pool);
-        let mut order: Vec<usize> = range.clone().collect();
-        order.extend((0..pool).filter(|i| !range.contains(i)));
+        // Visible page first (2.10.40 paging: the pool is
+        // the whole ranking, only the 24 on screen queue
+        // here; other pages arrive via predictive prefetch
+        // / on flip). The focus coin queues too so the
+        // header window % stays fed off-page.
+        let range = self.wall_visible_range();
+        let mut order: Vec<usize> = range.collect();
+        if self.focus_idx < self.markets.len() && !order.contains(&self.focus_idx) {
+            order.push(self.focus_idx);
+        }
         let fresh_after = now_ms() - tf_millis(&self.tf);
         for i in order {
             let Some(m) = self.markets.get(i) else { continue };
             let coin = m.coin.clone();
+            if !self.candles.contains_key(&coin) {
+                let cs = self.db.load_candles(&coin, &self.tf.clone(), self.settings.points);
+                if !cs.is_empty() {
+                    self.candles.insert(coin.clone(), cs);
+                }
+            }
             let fresh = self
                 .candles
                 .get(&coin)
@@ -351,14 +363,13 @@ impl App {
                 }
             }
         }
-        // Next Wall page (paging / G grid change lands there).
-        let pool = self.markets.len().min(WALL_COUNT);
+        // Next Wall page (2.10.40 paging lands there).
+        let pool = self.markets.len();
         if pool > 0 {
-            let mode = self.effective_grid();
-            let pages = mode.page_count(pool);
+            let pages = wall_page_count(pool);
             if pages > 1 {
                 let next = (self.grid_page + 1) % pages;
-                for i in mode.page_range(next, pool) {
+                for i in wall_page_range(next, pool) {
                     if let Some(m) = self.markets.get(i) {
                         targets.push((m.coin.clone(), tf.clone(), points));
                     }
@@ -441,19 +452,16 @@ impl App {
         // list / stale-TF leftovers. Stable sort keeps FIFO
         // inside each priority band.
         if self.candle_queue.len() > 1 {
-            let pool_n = self.markets.len().min(WALL_COUNT);
-            let range = self.effective_grid().page_range(self.grid_page, pool_n);
+            let range = self.wall_visible_range();
             let mut visible: Vec<String> = range
                 .filter_map(|i| self.markets.get(i).map(|m| m.coin.clone()))
                 .collect();
             // List/picker rows on screen share band 1 (2.10.12).
             visible.extend(self.list_visible_coins.iter().cloned());
-            let pool: Vec<String> = self
-                .markets
-                .iter()
-                .take(pool_n)
-                .map(|m| m.coin.clone())
-                .collect();
+            // Band 2 = the visible page itself (the pool is
+            // the whole ranking since 2.10.40; off-page coins
+            // are prefetch, not wall batch).
+            let pool: Vec<String> = visible.clone();
             let cur_tf = self.tf.clone();
             self.candle_queue.sort_by_key(|r| {
                 candle_priority(r.focus, &r.coin, &r.tf, &cur_tf, &visible, &pool)
@@ -563,7 +571,12 @@ impl App {
     pub(crate) fn set_tf(&mut self, tf: &str) {
         if self.tf != tf {
             self.tf = tf.to_string();
+            // TF change keeps the browse page (2.10.40);
+            // only a scope/pool change resets to page 1.
+            let page = self.grid_page;
             self.on_scope_or_tf_changed();
+            self.grid_page = wall_page_clamp(page, self.markets.len());
+            self.queue_wall_candles();
         }
     }
 
@@ -578,8 +591,7 @@ impl App {
         self.settings.points = points;
         self.settings.save(&self.db);
         self.points_fetch_due = None;
-        self.grid_page = 0;
-        self.page_started = Instant::now();
+        // Points change keeps the browse page (2.10.40).
         self.apply_points_fetch();
     }
 
@@ -596,10 +608,9 @@ impl App {
         }
         self.settings.points = points;
         self.db.set_setting("points", &points.to_string());
-        let need_more = self
-            .markets
+        let range = self.wall_visible_range();
+        let need_more = self.markets[range]
             .iter()
-            .take(WALL_COUNT)
             .any(|m| self.candles.get(&m.coin).map(|c| c.len()).unwrap_or(0) < points);
         self.points_fetch_due = if need_more {
             Some(Instant::now() + Duration::from_millis(350))
@@ -614,7 +625,8 @@ impl App {
         let points = self.settings.points;
         self.gen += 1;
         self.candle_fetched_at.clear();
-        let coins: Vec<String> = self.markets.iter().map(|m| m.coin.clone()).collect();
+        let range = self.wall_visible_range();
+        let coins: Vec<String> = self.markets[range].iter().map(|m| m.coin.clone()).collect();
         let cached = self.db.load_candles_batch(&coins, &self.tf.clone(), points);
         for (coin, cs) in cached {
             if cs.len() >= points {
@@ -626,9 +638,8 @@ impl App {
 
     /// Open a coin's K-line (candle) Single Chart from the Top-48
     /// picker or the ticker tape. The coin may sit outside the
-    /// Top-24 ranking: it is pinned so meta refreshes keep showing
-    /// it (appended after the ranking; wall pool stays Top 24),
-    /// and the Dock Loop pauses so the picked coin stays put.
+    /// current scope pool: it is pinned so meta refreshes keep
+    /// showing it, and the Dock Loop pauses so it stays put.
     pub(crate) fn open_coin_candle(&mut self, coin: String) {
         self.pinned_focus_coin = Some(coin.clone());
         if self.markets.iter().any(|m| m.coin == coin)

@@ -80,9 +80,9 @@ pub fn cycle_tf_wrap(current: &str, dir: i32) -> &'static str {
 
 /// Coin-button wheel (2.9.22): loop through the FULL volume
 /// ranking of the current 1/2/3 filter (not just Top 48),
-/// wrapping at both ends. Wall cells stay Top 24; a focus coin
-/// beyond 24 is pinned after the wall pool. Rank label is the
-/// position in the full filtered ranking + 1.
+/// wrapping at both ends. The Wall pages through the same
+/// pool 24 cells at a time (2.10.40); rank label is the
+/// combined 24h-volume rank.
 pub fn full_rank_loop_idx(current: usize, steps: i32, market_len: usize) -> usize {
     let n = market_len as i32;
     if n <= 0 { return 0; }
@@ -91,7 +91,7 @@ pub fn full_rank_loop_idx(current: usize, steps: i32, market_len: usize) -> usiz
 
 /// Wall grid modes, cycled with G / the grid button (2.9.2):
 /// 24 cells (6x4 full wall) -> 1 -> 2x2 (4) -> 2 rows x 4 cols (8) -> 24.
-/// Modes smaller than 24 page through the Top-24 pool every 10 seconds.
+/// Wall24 pages through the whole pool (2.10.40).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum GridMode {
     Wall24,
@@ -996,6 +996,296 @@ pub fn rank_move_emphasised(delta: i32) -> bool {
     delta.abs() >= RANK_MOVE_EMPHASIS
 }
 
+/// List 24h rank label (2.10.39, Yip: "list 顯示 24h 排行
+/// 順位"): every row prints its true combined-market 24h
+/// volume rank as "#N" -- the whole market, not just the
+/// Top 48 -- and the number never follows display order:
+/// sorting, scope filter, search and watchlist all clone
+/// the TickerItem with its rank intact (all_markets assigns
+/// it once from day_volume; sort_items only reorders rows).
+/// Rank 0 is the unranked watchlist placeholder (coin not
+/// in the loaded universe yet): honest "—", never a fake
+/// position. Distinct from the 1m rank-MOVE column beside
+/// it, which is a delta, not a position.
+pub fn rank_label(rank: usize) -> String {
+    if rank > 0 {
+        format!("#{rank}")
+    } else {
+        "\u{2014}".to_string()
+    }
+}
+
+/// Wall 24h rank-change bubble (2.10.40, Yip: "再詳細
+/// 右上角，照樣用氣泡呈現二十四小時排行變化，wall 上"):
+/// ONE floating bubble straddling each Wall cell's top
+/// frame at the top-right corner, back in the 2.10.35/36
+/// bubble form but rank-only -- the flame / 90m heat
+/// statistics deleted in 2.10.37 stay deleted. Content is
+/// more detailed than the old bubble: hand-drawn podium
+/// triangle (theme::draw_rank_triangle, 2.10.36 icon
+/// language, never an emoji or ▲/▼ glyph) + "24h" label +
+/// places moved vs ~1m ago. The delta is the SAME trunk
+/// as the List "1m順位" column (ticker_signals, combined
+/// 24h-volume rank vs the 55-90s-ago meta snapshot, zero
+/// extra fetch), so Wall and List never disagree. Only
+/// the combined Top 48 carries a baseline: below it (or
+/// before the first baseline) the bubble reads "24h —",
+/// never a dressed-up number; unchanged reads "24h --".
+/// |delta| >= 3 is full up/down colour, smaller moves
+/// stay muted (the ticker noise rule). Narrow cells drop
+/// the "24h" label and keep icon + number (compact tier,
+/// measured widths, never truncated).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PillTier {
+    Up,
+    Down,
+    Muted,
+}
+
+/// Bubble visibility (2.10.35 gate, restored 2.10.40):
+/// hovered (pointer resting on the cell -- pure preview,
+/// 2.10.37: showing the bubble never selects), selected
+/// (cursor cell while its selection frame is visible,
+/// see wall_badge_selected), or inside the 15-minute
+/// rank-change trigger window. Every other cell is clean.
+pub fn wall_badge_visible(hovered: bool, selected: bool, triggered: bool) -> bool {
+    hovered || selected || triggered
+}
+
+/// Whether the cursor cell counts as "selected" for the
+/// bubble: only while its selection frame is visible
+/// (2.10.24 input recency); once the frame fades the
+/// bubble goes with it and the Wall returns to clean.
+pub fn wall_badge_selected(is_cursor: bool, selection_alpha: f32) -> bool {
+    is_cursor && selection_alpha > 0.01
+}
+
+/// Rank-change trigger window (2.10.35, restored
+/// 2.10.40): from the moment a coin's combined 24h-volume
+/// rank position changes, its bubble stays up for 15
+/// minutes without hover; another change inside the
+/// window restarts the 15 minutes; no new change folds it
+/// away (hover/selected only after that). Persisted in
+/// the settings kv ("wall_rank_trigger_15m", the same key
+/// 2.10.35 used -- stale values from an old DB parse
+/// tolerantly and expired ones are dropped, never crash)
+/// so an unexpired trigger survives a restart.
+pub const RANK_TRIGGER_MS: i64 = 15 * 60_000;
+
+/// Record one rank observation: a position change against
+/// the previous snapshot (re)starts the trigger at
+/// `now_ms` and returns true. No previous snapshot (first
+/// sighting / no baseline, the "—" state) never triggers,
+/// and an unchanged rank (the "--" state) never triggers
+/// or extends an existing window.
+pub fn rank_trigger_record(
+    map: &mut std::collections::HashMap<String, i64>,
+    coin: &str,
+    prev_rank: Option<usize>,
+    rank: usize,
+    now_ms: i64,
+) -> bool {
+    match prev_rank {
+        Some(prev) if prev != rank => {
+            map.insert(coin.to_string(), now_ms);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// True while `triggered_at` is inside the 15-minute
+/// window. Future stamps do not count as active (the
+/// parser clamps small clock skew before this is asked).
+pub fn rank_trigger_active(triggered_at: Option<i64>, now_ms: i64) -> bool {
+    match triggered_at {
+        Some(at) => now_ms >= at && now_ms - at < RANK_TRIGGER_MS,
+        None => false,
+    }
+}
+
+/// Serialise rank triggers for the settings kv: a "v1"
+/// header, then "coin<TAB>triggered_ms" per coin, expired
+/// entries omitted, coins sorted for stable output.
+pub fn rank_trigger_serialize(
+    map: &std::collections::HashMap<String, i64>,
+    now_ms: i64,
+) -> String {
+    let mut out = String::from("v1\n");
+    let mut coins: Vec<&String> = map.keys().collect();
+    coins.sort();
+    for coin in coins {
+        if rank_trigger_active(Some(map[coin]), now_ms) {
+            out.push_str(&format!("{coin}\t{}\n", map[coin]));
+        }
+    }
+    out
+}
+
+/// Parse the settings-kv rank triggers, tolerating any
+/// corruption: bad lines/numbers skipped, expired and
+/// far-future stamps dropped (2m clock-skew allowance,
+/// clamped to now so the window never runs long). An old
+/// DB's stale value therefore loads as empty, not a crash.
+pub fn rank_trigger_parse(
+    text: &str,
+    now_ms: i64,
+) -> std::collections::HashMap<String, i64> {
+    let mut map = std::collections::HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line == "v1" {
+            continue;
+        }
+        let Some((coin, stamp)) = line.split_once('\t') else {
+            continue;
+        };
+        let coin = coin.trim();
+        if coin.is_empty() {
+            continue;
+        }
+        if let Ok(raw) = stamp.trim().parse::<i64>() {
+            let ts = raw.min(now_ms);
+            if raw - now_ms <= 120_000 && rank_trigger_active(Some(ts), now_ms) {
+                map.insert(coin.to_string(), ts);
+            }
+        }
+    }
+    map
+}
+
+/// Rank bubble content (2.10.40): (podium-triangle
+/// direction -- Some(true) up / Some(false) down / None
+/// for flat or unknown, which draw no triangle --, the
+/// "24h" label when the tier carries it, the value text,
+/// colour tier). Detailed tier: label "24h" + places;
+/// compact (narrow cell): no label, icon + places only.
+/// Flat reads "--", no baseline reads "—" so unknown
+/// never poses as no-move.
+pub fn rank_bubble(
+    delta: Option<i32>,
+    compact: bool,
+) -> (Option<bool>, Option<&'static str>, String, PillTier) {
+    let label = if compact { None } else { Some("24h") };
+    match delta {
+        Some(d) if d > 0 => (
+            Some(true),
+            label,
+            format!("{d}"),
+            if d >= RANK_MOVE_EMPHASIS { PillTier::Up } else { PillTier::Muted },
+        ),
+        Some(d) if d < 0 => (
+            Some(false),
+            label,
+            format!("{}", -d),
+            if d <= -RANK_MOVE_EMPHASIS { PillTier::Down } else { PillTier::Muted },
+        ),
+        Some(_) => (None, label, "--".to_string(), PillTier::Muted),
+        None => (None, label, "\u{2014}".to_string(), PillTier::Muted),
+    }
+}
+
+/// Bubble tier from measured widths (2.10.40): the
+/// detailed bubble (icon + "24h" + value) is used while
+/// the cell is wide enough for it to sit on the top frame
+/// without crowding the header row beneath; narrow cells
+/// (or a very wide value) fall back to the compact
+/// icon + value form. Widths are real font measurements
+/// from the caller -- the bubble is never truncated.
+pub fn wall_bubble_compact(cell_w: f32, detailed_w: f32) -> bool {
+    cell_w < 170.0 || detailed_w > cell_w - 24.0
+}
+
+/// Corner-bubble geometry (2.10.35, restored 2.10.40 for
+/// the single rank bubble): height 16 with the centre ON
+/// the cell's top border line, so exactly half (8) floats
+/// above the cell -- the Wall grid gap is 8, so the
+/// bubble fills the gap and touches but never covers the
+/// cell above or its data; radius 8 is both the app frame
+/// radius and half the bubble height (full pill). The
+/// right edge overhangs the cell's right frame by 4 (half
+/// the 8 gap), so it never reaches the neighbouring cell;
+/// the bottom half ends 8 below the top frame, clear of
+/// the header-row glyphs. `width` is the measured bubble
+/// width; returns (x, y, w, h).
+pub const CORNER_BUBBLE_H: f32 = 16.0;
+pub const CORNER_BUBBLE_RIGHT_OVERHANG: f32 = 4.0;
+pub fn corner_bubble_rect(
+    cell_x: f32,
+    cell_y: f32,
+    cell_w: f32,
+    width: f32,
+) -> (f32, f32, f32, f32) {
+    (
+        cell_x + cell_w + CORNER_BUBBLE_RIGHT_OVERHANG - width,
+        cell_y - CORNER_BUBBLE_H / 2.0,
+        width,
+        CORNER_BUBBLE_H,
+    )
+}
+
+/// Wall paging (2.10.40, Yip: "wall 的頁面可以以24格
+/// 繼續瀏覽"): the Wall keeps its fixed 24-cell grid but
+/// pages through the WHOLE ranked pool (24h-volume order,
+/// same trunk as List, zero extra fetch) -- page 1 is
+/// #1-24, page 2 #25-48, and so on to the tail. Cell rank
+/// labels keep their true combined rank (never renumbered
+/// per page). Paging clamps at both ends (first page
+/// cannot go up, last page cannot go down -- no wrap, the
+/// app-wide wheel rule); a pool shrink (scope filter /
+/// watchlist switch) clamps the page into range instead
+/// of landing on an empty page, and a ragged tail page
+/// simply shows fewer cells (no fake filler cells).
+pub const WALL_PAGE_CELLS: usize = 24;
+
+pub fn wall_page_count(total: usize) -> usize {
+    if total == 0 {
+        return 1;
+    }
+    (total + WALL_PAGE_CELLS - 1) / WALL_PAGE_CELLS
+}
+
+/// Clamp `page` into the valid range for a pool of
+/// `total` (scope-filter shrink lands on the last page,
+/// never past it).
+pub fn wall_page_clamp(page: usize, total: usize) -> usize {
+    page.min(wall_page_count(total) - 1)
+}
+
+/// Step one page in `dir` (+1 next / -1 prev), clamped at
+/// both ends.
+pub fn wall_page_step(page: usize, total: usize, dir: i32) -> usize {
+    let pages = wall_page_count(total) as i32;
+    (wall_page_clamp(page, total) as i32 + dir).clamp(0, pages - 1) as usize
+}
+
+/// Pool indices shown on `page` (clamped first, so a
+/// stale page after a shrink shows the tail, not nothing).
+pub fn wall_page_range(page: usize, total: usize) -> std::ops::Range<usize> {
+    if total == 0 {
+        return 0..0;
+    }
+    let start = wall_page_clamp(page, total) * WALL_PAGE_CELLS;
+    start..(start + WALL_PAGE_CELLS).min(total)
+}
+
+/// Page rank-range label from the first/last visible
+/// cells' true combined ranks, e.g. "#25–48" on page 2 of
+/// the combined ranking. Scope-filtered pools keep their
+/// combined ranks, so the range can span wider than 24
+/// numbers -- it prints the real first and last, never a
+/// renumbered span. Unranked ends (0) read as the dash.
+pub fn wall_page_range_label(first_rank: usize, last_rank: usize) -> String {
+    if first_rank == 0 || last_rank == 0 {
+        return "\u{2014}".to_string();
+    }
+    if first_rank == last_rank {
+        format!("#{first_rank}")
+    } else {
+        format!("#{first_rank}\u{2013}{last_rank}")
+    }
+}
+
 /// Top-48 picker search: case-insensitive substring on the full
 /// coin id (so "ant" and "xyz:" both match xyz:ANT). Empty = all.
 pub fn ticker_matches(item: &TickerItem, query: &str) -> bool {
@@ -1096,6 +1386,82 @@ pub fn fmt_usd(v: f64) -> String {
 
 pub fn fmt_pct(p: f64) -> String {
     format!("{:+.2}%", p)
+}
+
+/// 24h volume share of the whole HL market (2.10.40,
+/// Yip: "同時顯示 vol 在 hl 佔比 多少美元 Usd"): the
+/// coin's 24h notional volume (dayNtlVlm, the same
+/// day_volume trunk the ranking sorts by, zero extra
+/// fetch) over the sum of every market in the combined
+/// Crypto+xyz universe -- the same universe the combined
+/// 24h rank comes from, so share and rank never use
+/// different denominators. None when the total is zero /
+/// not loaded yet: the cell shows an honest dash, never
+/// a dressed-up 0.0%.
+pub fn vol_share_pct(coin_vol: f64, total_vol: f64) -> Option<f64> {
+    if total_vol > 0.0 && coin_vol >= 0.0 {
+        Some(coin_vol / total_vol * 100.0)
+    } else {
+        None
+    }
+}
+
+/// Share label: big shares one decimal (18.4%), small
+/// shares two decimals so tail coins do not all collapse
+/// to 0.0% (0.42%), and anything under 0.1% reads
+/// "<0.1%" rather than a false-precision 0.03%. A true
+/// zero-volume coin reads 0.0%.
+pub fn fmt_vol_share(pct: f64) -> String {
+    if pct <= 0.0 {
+        "0.0%".to_string()
+    } else if pct < 0.1 {
+        "<0.1%".to_string()
+    } else if pct < 1.0 {
+        format!("{pct:.2}%")
+    } else {
+        format!("{pct:.1}%")
+    }
+}
+
+/// Inline vol tier on the Wall price row (2.10.41, Yip:
+/// "在價錢% +- 隔壁右邊 直接 vol $ %"): the 24h volume
+/// USD + HL share sits directly right of the price row's
+/// 24h % on the SAME line -- no separate vol row under
+/// the price (2.10.40), so the chart reclaims that row
+/// height. Tiers shed decoration, never data: Full keeps
+/// the vol label and separator dot, Compact drops the
+/// label, Tight drops the dot too. Amount and share are
+/// identical in every tier (share "<0.1%" / unloaded "—"
+/// rules unchanged); the caller measures real text widths
+/// and picks the fullest tier that fits beside price +
+/// 24h % (+ 1m % when anomalous), shrinking the row font
+/// before ever truncating or overlapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WallVolTier {
+    Full,
+    Compact,
+    Tight,
+}
+
+/// Fullest inline vol tier whose measured width fits
+/// `avail` (the room left on the price row), or None
+/// when even Tight does not fit at this font size --
+/// the caller then retries smaller, never truncates.
+pub fn wall_vol_tier(
+    avail: f32,
+    full_w: f32,
+    compact_w: f32,
+    tight_w: f32,
+) -> Option<WallVolTier> {
+    if full_w <= avail {
+        Some(WallVolTier::Full)
+    } else if compact_w <= avail {
+        Some(WallVolTier::Compact)
+    } else if tight_w <= avail {
+        Some(WallVolTier::Tight)
+    } else {
+        None
+    }
 }
 
 /// Candle-queue priority (2.9.7): what's loading on the current
@@ -2782,14 +3148,12 @@ pub fn click_intent(clicked: bool, double_clicked: bool) -> u8 {
     }
 }
 
-/// 1m-anomaly threshold (2.10.37, Yip: ranking + heat
-/// statistics cancelled): |1m move| at or above this
+/// 1m-anomaly threshold: |1m move| at or above this
 /// percent shows the 1m% text and the glowing warning
-/// frame on Wall cells and ticker capsules. It is a
-/// warning signal only -- the corner bubbles, the 90m
-/// anomaly count and the 15-minute rank-change trigger
-/// are deleted, with their DB keys no longer read or
-/// written (stale values in an old DB are ignored).
+/// frame on Wall cells and ticker capsules. Warning
+/// signal only -- the 90m anomaly count / flame heat
+/// statistics stay deleted (2.10.37); the rank bubble
+/// that returned in 2.10.40 is rank-only.
 pub const ANOMALY_MOVE_PCT: f32 = 0.30;
 
 /// WS trunk ticks (2.10.35, Yip: "web socket 即時更新
@@ -3684,6 +4048,217 @@ mod tests {
         assert!(!rank_move_emphasised(2));
         assert!(!rank_move_emphasised(-1));
         assert!(!rank_move_emphasised(0));
+    }
+
+    #[test]
+    fn rank_label_full_market_and_unranked() {
+        // Whole market shows its position, not just Top 48.
+        assert_eq!(rank_label(1), "#1");
+        assert_eq!(rank_label(48), "#48");
+        assert_eq!(rank_label(49), "#49");
+        assert_eq!(rank_label(393), "#393");
+        // Unranked placeholder: honest dash, no fake number.
+        assert_eq!(rank_label(0), "\u{2014}");
+    }
+
+    #[test]
+    fn wall_rank_bubble_gate_trigger_and_label() {
+        // Gate: hover / selected / triggered, any one shows
+        // it; none keeps the Wall clean.
+        assert!(wall_badge_visible(true, false, false));
+        assert!(wall_badge_visible(false, true, false));
+        assert!(wall_badge_visible(false, false, true));
+        assert!(!wall_badge_visible(false, false, false));
+        // Selected only while the selection frame is up.
+        assert!(wall_badge_selected(true, 1.0));
+        assert!(!wall_badge_selected(true, 0.0));
+        assert!(!wall_badge_selected(false, 1.0));
+        // Trigger: a rank change starts the 15 minutes, a
+        // re-change restarts it, flat / no-baseline never do.
+        let mut map = std::collections::HashMap::new();
+        assert!(!rank_trigger_record(&mut map, "BTC", None, 1, 1_000));
+        assert!(!rank_trigger_record(&mut map, "BTC", Some(1), 1, 2_000));
+        assert!(map.is_empty());
+        assert!(rank_trigger_record(&mut map, "ETH", Some(5), 3, 10_000));
+        assert!(rank_trigger_active(map.get("ETH").copied(), 10_000));
+        assert!(rank_trigger_active(
+            map.get("ETH").copied(),
+            10_000 + RANK_TRIGGER_MS - 1
+        ));
+        assert!(!rank_trigger_active(
+            map.get("ETH").copied(),
+            10_000 + RANK_TRIGGER_MS
+        ));
+        // Re-change inside the window restarts the clock.
+        assert!(rank_trigger_record(&mut map, "ETH", Some(3), 4, 500_000));
+        assert!(rank_trigger_active(
+            map.get("ETH").copied(),
+            500_000 + RANK_TRIGGER_MS - 1
+        ));
+        // Persist roundtrip: unexpired survives, expired and
+        // corrupt / stale-DB values drop without crashing.
+        let text = rank_trigger_serialize(&map, 500_000);
+        let back = rank_trigger_parse(&text, 500_000);
+        assert_eq!(back.get("ETH"), Some(&500_000));
+        assert!(rank_trigger_parse(&text, 500_000 + RANK_TRIGGER_MS).is_empty());
+        assert!(rank_trigger_parse("garbage\n\t\nBTC\tnotanumber\n", 500_000).is_empty());
+        assert!(rank_trigger_parse("", 500_000).is_empty());
+        // Far-future stamp (clock skew beyond allowance) drops.
+        let future = format!("v1\nBTC\t{}\n", 500_000 + 3_600_000);
+        assert!(rank_trigger_parse(&future, 500_000).is_empty());
+        // Detailed label: podium direction + "24h" + places;
+        // emphasis at |delta| >= 3, muted below.
+        assert_eq!(
+            rank_bubble(Some(3), false),
+            (Some(true), Some("24h"), "3".into(), PillTier::Up)
+        );
+        assert_eq!(
+            rank_bubble(Some(-5), false),
+            (Some(false), Some("24h"), "5".into(), PillTier::Down)
+        );
+        assert_eq!(rank_bubble(Some(2), false).3, PillTier::Muted);
+        assert_eq!(rank_bubble(Some(-1), false).3, PillTier::Muted);
+        // Flat "--" and no-baseline "—" draw no triangle.
+        assert_eq!(
+            rank_bubble(Some(0), false),
+            (None, Some("24h"), "--".into(), PillTier::Muted)
+        );
+        assert_eq!(
+            rank_bubble(None, false),
+            (None, Some("24h"), "\u{2014}".into(), PillTier::Muted)
+        );
+        // Compact tier drops the "24h" label only.
+        assert_eq!(
+            rank_bubble(Some(3), true),
+            (Some(true), None, "3".into(), PillTier::Up)
+        );
+        assert_eq!(rank_bubble(None, true).2, "\u{2014}");
+        // Tier choice from measured widths: wide cell keeps
+        // the detailed bubble, narrow cell goes compact.
+        assert!(!wall_bubble_compact(220.0, 64.0));
+        assert!(wall_bubble_compact(150.0, 64.0));
+        assert!(wall_bubble_compact(180.0, 170.0));
+        // Geometry: centre on the top frame, half above,
+        // right edge overhangs by 4 into the grid gap.
+        let (x, y, w, h) = corner_bubble_rect(100.0, 200.0, 220.0, 64.0);
+        assert_eq!((x, y, w, h), (260.0, 192.0, 64.0, 16.0));
+    }
+
+    #[test]
+    fn wall_paging_24_per_page_clamps_and_labels() {
+        // 393-coin market: 17 pages, tail page ragged (9).
+        assert_eq!(wall_page_count(393), 17);
+        assert_eq!(wall_page_count(24), 1);
+        assert_eq!(wall_page_count(25), 2);
+        assert_eq!(wall_page_count(0), 1);
+        assert_eq!(wall_page_range(0, 393), 0..24);
+        assert_eq!(wall_page_range(1, 393), 24..48);
+        assert_eq!(wall_page_range(16, 393), 384..393);
+        // Both ends clamp: first page cannot go up, last
+        // page cannot go down (no wrap).
+        assert_eq!(wall_page_step(0, 393, -1), 0);
+        assert_eq!(wall_page_step(0, 393, 1), 1);
+        assert_eq!(wall_page_step(16, 393, 1), 16);
+        assert_eq!(wall_page_step(16, 393, -1), 15);
+        // Scope-filter shrink: a stale deep page clamps to
+        // the new last page instead of an empty page.
+        assert_eq!(wall_page_clamp(16, 30), 1);
+        assert_eq!(wall_page_range(16, 30), 24..30);
+        assert_eq!(wall_page_clamp(5, 0), 0);
+        assert_eq!(wall_page_range(5, 0), 0..0);
+        // Rank-range label uses true combined ranks.
+        assert_eq!(wall_page_range_label(25, 48), "#25\u{2013}48");
+        assert_eq!(wall_page_range_label(1, 24), "#1\u{2013}24");
+        assert_eq!(wall_page_range_label(2, 180), "#2\u{2013}180");
+        assert_eq!(wall_page_range_label(0, 0), "\u{2014}");
+        // Arrow keys cross page boundaries over the full
+        // pool (caller flips grid_page = cursor / 24).
+        assert_eq!(move_wall_cursor(23, 60, 6, 1, 0), 24);
+        assert_eq!(move_wall_cursor(24, 60, 6, -1, 0), 23);
+        assert_eq!(move_wall_cursor(42, 60, 6, 0, 1), 48);
+        assert_eq!(move_wall_cursor(59, 60, 6, 1, 0), 0);
+    }
+
+    #[test]
+    fn vol_share_of_hl_total_and_formats() {
+        // Normal share: coin / combined-universe total.
+        assert_eq!(vol_share_pct(184.0, 1000.0), Some(18.4));
+        assert_eq!(fmt_vol_share(18.4), "18.4%");
+        assert_eq!(fmt_vol_share(vol_share_pct(1.0, 3.0).unwrap()), "33.3%");
+        // No total yet (unloaded / all zero): honest None,
+        // the cell dashes instead of printing 0.0%.
+        assert_eq!(vol_share_pct(100.0, 0.0), None);
+        assert_eq!(vol_share_pct(0.0, 0.0), None);
+        // Small shares keep resolution: two decimals under
+        // 1%, "<0.1%" under that, true zero stays 0.0%.
+        assert_eq!(fmt_vol_share(0.42), "0.42%");
+        assert_eq!(fmt_vol_share(0.1), "0.10%");
+        assert_eq!(fmt_vol_share(0.03), "<0.1%");
+        assert_eq!(fmt_vol_share(0.0), "0.0%");
+        assert_eq!(vol_share_pct(0.0, 1000.0), Some(0.0));
+        // USD amount boundaries follow the existing fmt_usd
+        // language (K/M/B, same decimals everywhere).
+        assert_eq!(fmt_usd(999.0), "$999");
+        assert_eq!(fmt_usd(1_000.0), "$1.0K");
+        assert_eq!(fmt_usd(999_499.0), "$999.5K");
+        assert_eq!(fmt_usd(1_000_000.0), "$1.0M");
+        assert_eq!(fmt_usd(1_230_000_000.0), "$1.23B");
+        assert_eq!(fmt_usd(0.0), "$0");
+    }
+
+    #[test]
+    fn wall_vol_inline_tier_from_measured_widths() {
+        // 2.10.41: vol $ + share inline right of the price
+        // row 24h %; fullest measured tier that fits wins,
+        // decoration sheds before data, None = retry at a
+        // smaller row font (never truncate / overlap).
+        assert_eq!(wall_vol_tier(120.0, 110.0, 90.0, 80.0), Some(WallVolTier::Full));
+        assert_eq!(wall_vol_tier(110.0, 110.0, 90.0, 80.0), Some(WallVolTier::Full));
+        assert_eq!(wall_vol_tier(100.0, 110.0, 90.0, 80.0), Some(WallVolTier::Compact));
+        assert_eq!(wall_vol_tier(85.0, 110.0, 90.0, 80.0), Some(WallVolTier::Tight));
+        assert_eq!(wall_vol_tier(79.9, 110.0, 90.0, 80.0), None);
+        assert_eq!(wall_vol_tier(0.0, 110.0, 90.0, 80.0), None);
+    }
+
+    #[test]
+    fn display_sort_never_renumbers_24h_rank() {
+        // 2.10.39: the printed #N is the combined 24h-volume
+        // rank assigned once by all_markets; re-sorting the
+        // display (change / name / volume-asc) or filtering
+        // a scope out of the combined list must leave every
+        // coin's rank untouched -- rows jump, numbers do not.
+        let mk = |coin: &str, vol: f64, px: f64, prev: f64| Market {
+            coin: coin.into(), price: px, prev_day_px: prev,
+            day_volume: vol, funding: 0.0, open_interest: 0.0,
+            day_high: px, day_low: px,
+        };
+        let all = all_markets(
+            vec![mk("BTC", 300.0, 100.0, 100.0), mk("ETH", 200.0, 50.0, 40.0)],
+            vec![mk("xyz:SP500", 250.0, 10.0, 10.0), mk("xyz:NVDA", 10.0, 20.0, 10.0)],
+        );
+        // Combined ranking interleaves the dexes by volume.
+        let ranks: Vec<(&str, usize)> = all.iter()
+            .map(|t| (t.market.coin.as_str(), t.rank)).collect();
+        assert_eq!(ranks, vec![("BTC", 1), ("xyz:SP500", 2), ("ETH", 3), ("xyz:NVDA", 4)]);
+        for mode in [SortMode::ChangeDesc, SortMode::Name,
+                     SortMode::VolumeAsc, SortMode::Price] {
+            let mut rows = all.clone();
+            sort_items(&mut rows, mode);
+            for row in &rows {
+                let want = all.iter()
+                    .find(|t| t.market.coin == row.market.coin).unwrap().rank;
+                assert_eq!(row.rank, want, "{mode:?} renumbered {}", row.market.coin);
+            }
+        }
+        // Scope filter (xyz only): combined ranks keep their
+        // gaps (#2, #4) instead of renumbering to #1, #2.
+        let xyz: Vec<usize> = all.iter()
+            .filter(|t| t.source == Scope::Xyz).map(|t| t.rank).collect();
+        assert_eq!(xyz, vec![2, 4]);
+        // Search hits keep the combined rank too.
+        let (hits, _) = search_markets(&all, "nvda", usize::MAX);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rank, 4);
     }
 
     #[test]

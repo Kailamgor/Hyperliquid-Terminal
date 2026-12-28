@@ -88,7 +88,7 @@ impl App {
         let dock_carousel_on = db.get_setting("dock_carousel").as_deref() != Some("0");
         // Instant display from DB, then background refresh.
         let markets = db.load_last_markets(scope);
-        let coins: Vec<String> = markets.iter().map(|m| m.coin.clone()).collect();
+        let coins: Vec<String> = markets.iter().take(WALL_COUNT).map(|m| m.coin.clone()).collect();
         let candles = db.load_candles_batch(&coins, &tf, settings.points);
         let (tx, rx) = channel();
         // Self-update (2.9.19): one quiet check at startup so the
@@ -181,6 +181,13 @@ impl App {
             .or_else(|| db.get_setting("of_alpha_pct").and_then(|v| v.parse::<i64>().ok()))
             .map(hyperliquid_terminal::model::clamp_of_alpha_pct)
             .unwrap_or(85);
+        // Wall rank-bubble triggers (2.10.40): restore the
+        // unexpired 15-minute windows; stale/corrupt values
+        // parse to empty (old DB residual never crashes).
+        let rank_triggers = db
+            .get_setting("wall_rank_trigger_15m")
+            .map(|text| hyperliquid_terminal::model::rank_trigger_parse(&text, now_ms()))
+            .unwrap_or_default();
         let start_maximized = settings.start_maximized;
         let mut app = App {
             db,
@@ -306,6 +313,8 @@ impl App {
             ticker_hovered: false,
             ticker_hist: std::collections::VecDeque::new(),
             ticker_signals: HashMap::new(),
+            rank_triggers,
+            rank_trigger_saved_at: None,
             db_writer,
             pending_focus_coin: None,
             grid_capacity_mode: GridMode::Wall24,
@@ -356,8 +365,7 @@ impl App {
             sidebar_sel: 0,
             wall_cursor: env_override("CURSOR")
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(0)
-                .min(WALL_COUNT - 1),
+                .unwrap_or(0),
             wall_mouse_input_at: None,
             wall_key_input_at: None,
             wall_cols: 6,
@@ -456,6 +464,17 @@ impl App {
         // previews would show empty strips. Seed them from
         // the cached DB markets (real data, stale-labelled)
         // only when HLTERMINAL_SHOT_OFFLINE=1.
+        // Preview hook: pin the List sort for shots (e.g.
+        // HLTERMINAL_SORT=change proves the printed 24h rank
+        // does not follow display order, 2.10.39). Direct
+        // assignment only -- never saved to the DB.
+        match env_override("SORT").as_deref() {
+            Some("change") => app.settings.sort_mode = SortMode::ChangeDesc,
+            Some("name") => app.settings.sort_mode = SortMode::Name,
+            Some("volume-asc") => app.settings.sort_mode = SortMode::VolumeAsc,
+            Some("price") => app.settings.sort_mode = SortMode::Price,
+            _ => {}
+        }
         if env_override("SHOT_OFFLINE").as_deref() == Some("1")
             && !app.markets.is_empty()
         {
@@ -470,17 +489,25 @@ impl App {
             for list in app.top48_lists.iter_mut() {
                 *list = items.clone();
             }
-            // Rank-move preview seed (2.10.38, env-gated,
-            // SYNTHETIC -- labelled as such in the skill /
-            // report, never live data): HLTERMINAL_RANK_MOVE=1
-            // pins ticker_signals deltas covering emphasised
-            // up/down, muted small moves, flat "--" and
-            // no-baseline "—", and extends all_markets with
-            // synthetic SYN25..SYN60 rows (descending volume
-            // so the default sort keeps rank order) so the
-            // Top-48 boundary is visible: #49/#50 carry stale
-            // deltas on purpose and must render blank.
-            if env_override("RANK_MOVE").as_deref() == Some("1") {
+            // Rank-move / Wall-bubble preview seed (2.10.38,
+            // extended 2.10.40, env-gated, SYNTHETIC --
+            // labelled as such in the skill / report, never
+            // live data): HLTERMINAL_RANK_MOVE=1 or
+            // HLTERMINAL_WALL_BADGES=1 pins ticker_signals
+            // deltas covering emphasised up/down, muted
+            // small moves, flat "--" and no-baseline "—",
+            // and extends the universe with synthetic
+            // SYN25..SYN60 rows (descending volume so rank
+            // order holds) so the Top-48 boundary and Wall
+            // page 2 (#25-48) are visible: #49/#50 carry
+            // stale deltas on purpose and must render
+            // blank/dash. WALL_BADGES also extends the Wall
+            // pool itself and pins 15-minute triggers on
+            // the first two cells.
+            let wall_badges_seed =
+                env_override("WALL_BADGES").as_deref() == Some("1");
+            if env_override("RANK_MOVE").as_deref() == Some("1") || wall_badges_seed {
+                let items: Vec<TickerItem> = items.into_iter().take(24).collect();
                 let pattern: [Option<i32>; 8] = [
                     Some(5), Some(2), Some(0), Some(-1),
                     Some(-7), None, Some(3), Some(-3),
@@ -508,6 +535,26 @@ impl App {
                     if let Some(d) = delta {
                         app.ticker_signals
                             .insert(item.market.coin.clone(), (d, 0.0));
+                    }
+                }
+                if wall_badges_seed {
+                    // Wall pool = the synthetic 60 so paging
+                    // to #25-48 / #49-60 works offline;
+                    // candles copied across so SYN cells
+                    // draw charts; triggers pinned on the
+                    // first two coins (bubble up, no hover).
+                    for item in &all {
+                        if !app.candles.contains_key(&item.market.coin) {
+                            let src = &items[(item.rank - 1) % items.len()].market.coin;
+                            if let Some(cs) = app.candles.get(src).cloned() {
+                                app.candles.insert(item.market.coin.clone(), cs);
+                            }
+                        }
+                    }
+                    app.markets = all.iter().map(|t| t.market.clone()).collect();
+                    for item in all.iter().take(2) {
+                        app.rank_triggers
+                            .insert(item.market.coin.clone(), now_ms());
                     }
                 }
                 app.all_markets = all;

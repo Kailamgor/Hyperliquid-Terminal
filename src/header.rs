@@ -165,8 +165,8 @@ impl App {
             }
             5 => {
                 // Coin button wheel (2.9.22): loop through the
-                // FULL ranking of the 1/2/3 filter; Wall cells
-                // stay Top 24, beyond-24 focus is pinned.
+                // FULL ranking of the 1/2/3 filter; the Wall
+                // page follows the focus coin (2.10.40).
                 self.step_focus_full_rank(steps);
             }
             6 => {
@@ -535,7 +535,7 @@ impl App {
                                 let pts = cycle_points(self.settings.points, -1);
                                 self.set_points(pts);
                             }
-                            // Wall fixed 24 (2.10.7): no grid / auto-scroll button.
+                            // Wall fixed 24/page (2.10.7/2.10.40): no grid button; pager is in the note strip.
                         }
                         });
                     });

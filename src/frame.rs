@@ -192,7 +192,7 @@ impl eframe::App for App {
             && !self.markets.is_empty()
             && self.page_started.elapsed() >= Duration::from_secs(10)
         {
-            let pages = self.effective_grid().page_count(self.markets.len().min(WALL_COUNT));
+            let pages = wall_page_count(self.markets.len());
             self.grid_page = (self.grid_page + 1) % pages;
             self.page_started = Instant::now();
         }
@@ -723,7 +723,7 @@ impl eframe::App for App {
                         }
                         FocusZone::Main => match self.view {
                             View::Wall => {
-                                let pool = self.markets.len().min(WALL_COUNT);
+                                let pool = self.markets.len();
                                 let cols = self.wall_cols.max(1);
                                 let (dx, dy) = if right { (1, 0) }
                                     else if left { (-1, 0) }
@@ -877,7 +877,20 @@ impl eframe::App for App {
                 );
                 match self.view {
                     View::Wall => {
-                        let pool = self.markets.len().min(WALL_COUNT);
+                        // PgUp/PgDn page the Wall 24 cells at
+                        // a time through the whole pool
+                        // (2.10.40), clamped at both ends;
+                        // browsing only, selection stays.
+                        if pressed(egui::Key::PageDown) {
+                            let next = wall_page_step(
+                                self.grid_page, self.markets.len(), 1);
+                            self.wall_set_page(next);
+                        } else if pressed(egui::Key::PageUp) {
+                            let next = wall_page_step(
+                                self.grid_page, self.markets.len(), -1);
+                            self.wall_set_page(next);
+                        }
+                        let pool = self.markets.len();
                         let (dx, dy) = if right { (1, 0) }
                             else if left { (-1, 0) }
                             else if down { (0, 1) }
@@ -1768,7 +1781,7 @@ impl eframe::App for App {
                     vec![("↑↓", if zh {"揀幣"} else {"coin"}), ("Enter", ""), ("Esc", if zh {"閂"} else {"close"})]
                 } else {
                     match self.view {
-                        View::Wall => vec![("↑↓←→", if zh {"揀格"} else {"cell"}), ("Enter", ""), ("T", "TF"), ("+/−", if zh {"折點"} else {"points"}), ("Tab", if zh {"切頁"} else {"page"}), ("Ctrl+Esc", if zh {"設定"} else {"Settings"})],
+                        View::Wall => vec![("↑↓←→", if zh {"揀格"} else {"cell"}), ("PgUp/PgDn", if zh {"翻頁24格"} else {"page 24"}), ("Enter", ""), ("T", "TF"), ("+/−", if zh {"折點"} else {"points"}), ("Tab", if zh {"切頁"} else {"page"}), ("Ctrl+Esc", if zh {"設定"} else {"Settings"})],
                         View::Focus => vec![("←→", if zh {"換幣"} else {"coin"}), (if zh {"滾輪"} else {"Wheel"}, if zh {"縮放"} else {"zoom"}), ("T", "TF"), ("Tab", if zh {"切頁"} else {"page"}), ("Ctrl+Esc", if zh {"設定"} else {"Settings"})],
                         View::List => vec![("↑↓", if zh {"揀行"} else {"row"}), ("Enter", ""), ("+/−", if zh {"折點"} else {"points"}), ("Tab", if zh {"切頁"} else {"page"}), ("L", if zh {"多圖牆"} else {"Wall"}), ("Ctrl+Esc", if zh {"設定"} else {"Settings"})],
                         View::Data => vec![("←→", if zh {"換幣"} else {"coin"}), ("T", "TF"), ("F5", if zh {"數據"} else {"Data"}), ("Tab", if zh {"切頁"} else {"page"}), ("Ctrl+Esc", if zh {"設定"} else {"Settings"})],

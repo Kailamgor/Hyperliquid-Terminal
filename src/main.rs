@@ -40,7 +40,10 @@ use hyperliquid_terminal::model::{
     clamp_window, cycle_tf, hold_frac, HOLD_TOGGLE_SECS, ease_out_cubic, cycle_tf_wrap, dock_anchor_phys, dock_anchor_pos_exact, dock_window_indices, pick_dock_monitor, mini_next_idx, MINI_POOL, DOCK_W, DOCK_H, lerp_rect, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
     MIN_WINDOW_H, MIN_WINDOW_W,
     classify_first_letter, classify_tab, move_sidebar_item, move_wall_cursor, move_watchlist, wall_selection_alpha, OrbMotion,
-    rank_delta, rank_move, rank_move_emphasised, RankMove,
+    rank_delta, rank_label, rank_move, rank_move_emphasised, RankMove,
+    rank_trigger_active, rank_trigger_record, rank_trigger_serialize,
+    wall_badge_selected, wall_page_clamp, wall_page_count, wall_page_range,
+    wall_page_range_label, wall_page_step,
     resolve_pending_letter, search_markets, secs_to_next_funding, sort_items, tf_millis,
     LetterKeyOutcome, PendingLetterOutcome,
     sidebar_focus_allows, tab_cycle_page, tab_step_page, wheel_steps, dock_wheel_coin_steps,
@@ -320,14 +323,18 @@ pub(crate) struct App {
     /// (volume rank, price)) for ~1m rank-move / price-move.
     pub(crate) ticker_hist: std::collections::VecDeque<(i64, HashMap<String, (usize, f64)>)>,
     /// coin -> (rank delta vs ~1m ago, 1m price move %).
-    /// Rank delta feeds the ticker tape / hover card and,
-    /// since 2.10.38, the List page rank-move column beside
-    /// each Top-48 rank (same combined ranking the List
-    /// prints, one trunk, no extra fetch); the move feeds
-    /// the Wall 1m% text + anomaly glow frame and the
-    /// ticker anomaly frame (2.10.37: the Wall corner
-    /// bubbles that also read this are gone).
+    /// Rank delta feeds the ticker tape / hover card, the
+    /// List page rank-move column (2.10.38) and, since
+    /// 2.10.40, the Wall corner rank bubble -- all the
+    /// same combined ranking, one trunk, no extra fetch;
+    /// the move feeds the Wall 1m% text + anomaly glow
+    /// frame and the ticker anomaly frame.
     pub(crate) ticker_signals: HashMap<String, (i32, f32)>,
+    /// Wall rank-bubble 15-minute triggers (2.10.40):
+    /// coin -> triggered-at ms, persisted in the settings
+    /// kv ("wall_rank_trigger_15m") with throttled writes.
+    pub(crate) rank_triggers: HashMap<String, i64>,
+    pub(crate) rank_trigger_saved_at: Option<Instant>,
     /// Background SQLite writer: candle upserts (incl. 5000-row
     /// history) never block the UI thread.
     pub(crate) db_writer: Sender<(String, String, Vec<Candle>)>,

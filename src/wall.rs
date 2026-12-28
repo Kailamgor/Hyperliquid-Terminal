@@ -6,7 +6,11 @@ use crate::chart;
 use crate::i18n::T;
 use crate::theme::Palette;
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
-use hyperliquid_terminal::model::{fmt_pct, fmt_price, fmt_usd, window_change_pct, Candle, Market};
+use hyperliquid_terminal::model::{
+    fmt_pct, fmt_price, fmt_usd, fmt_vol_share, rank_label, vol_share_pct,
+    wall_badge_visible, wall_bubble_compact, wall_vol_tier, window_change_pct, Candle,
+    Market, PillTier, WallVolTier,
+};
 
 #[derive(PartialEq, Clone, Copy)]
 pub enum CellAction {
@@ -134,6 +138,7 @@ pub fn menu_item(
 pub fn draw_cell(
     ui: &mut Ui,
     rect: Rect,
+    slot: usize,
     rank: usize,
     market: &Market,
     candles: &[Candle],
@@ -146,10 +151,14 @@ pub fn draw_cell(
     pal: &Palette,
     texts: &T,
     sync_ts: Option<i64>,
-    move_1m: f32, // 1m price move % (ticker signal;
-    // the rank delta stays with the ticker tape /
-    // hover card, the Wall shows move only)
-) -> (CellAction, Option<i64>) {
+    move_1m: f32, // 1m price move % (ticker signal)
+    vol_total: f64, // combined-universe 24h volume total
+    // (share denominator; 0 = not loaded, share dashes)
+    badge_delta: Option<i32>, // 24h rank move vs ~1m ago
+    // (same trunk as List 1m順位; None = no baseline)
+    badge_selected: bool,
+    badge_triggered: bool,
+) -> (CellAction, Option<i64>, bool) {
     let resp = ui.allocate_rect(rect, Sense::click());
     let painter = ui.painter_at(rect);
     // 2.9.45: hover lifts the surface one step (cell ->
@@ -161,7 +170,7 @@ pub fn draw_cell(
     // Hover preview pin for shots (HLTERMINAL_CROSSHAIR=1
     // pins the hover state on the #3 cell: surface lift +
     // crosshair pill, labelled synthetic in reports).
-    let preview_pin = rank == 3
+    let preview_pin = slot == 2
         && std::env::var("HLTERMINAL_CROSSHAIR").as_deref() == Ok("1");
     let ht = anim::hover_t(
         ui.ctx(), resp.id.with("cell-hover"), resp.hovered() || preview_pin);
@@ -202,7 +211,7 @@ pub fn draw_cell(
     let gap = 6.0 * sc.clamp(0.7, 1.4);
 
     // Header row: #rank COIN [xyz]   60×15m +0.88% (full width)
-    let rank_text = format!("#{rank}");
+    let rank_text = rank_label(rank);
     let coin_text = market.short_name().to_string();
     // Window label: points×TF — the whole chart window, NOT one TF period.
     let win_text = match win_pct {
@@ -272,87 +281,132 @@ pub fn draw_cell(
         win_col,
     );
 
-    // Price row: $153.0  24h +10.12%  1m +0.42% (full
-    // width). The 1m % text and the anomaly glow frame
-    // are the warning signal that stays (2.10.37).
+    // Price row (2.10.41, Yip: "在價錢% +- 隔壁右邊
+    // 直接 vol $ %"): $153.0  24h +10.12%  vol $1.23B ·
+    // 18.4%  [1m +0.42%] -- the 24h volume USD + HL share
+    // sits directly right of the 24h % on the SAME line;
+    // the separate vol row under the price (2.10.40) is
+    // gone and the chart reclaims its height below.
+    // Amount = coin 24h notional volume USD (fmt_usd);
+    // share = coin / combined Crypto+xyz universe total
+    // (same denominator as the combined rank, zero extra
+    // fetch), "<0.1%" under 0.1, honest dash while the
+    // total is unloaded. Measured tiers shed decoration
+    // before data (Full "vol $1.23B · 18.4%" -> Compact
+    // "$1.23B · 18.4%" -> Tight "$1.23B 18.4%"), then the
+    // row font shrinks, then the 24h label sheds (value
+    // stays) -- never truncated, never over coin/window%
+    // (header row above) or price/24h%. The 1m % warning
+    // text + anomaly glow frame stay (2.10.37), after vol
+    // so vol is directly beside the 24h %. Pure text: no
+    // hover/click of its own.
     let price_text = fmt_price(market.price);
     let ch24_text = format!("24h {}", fmt_pct(ch24));
+    let ch24_bare = fmt_pct(ch24);
+    let vol_amount = fmt_usd(market.day_volume);
+    let vol_share = vol_share_pct(market.day_volume, vol_total)
+        .map(fmt_vol_share)
+        .unwrap_or_else(|| "\u{2014}".to_string());
     let anomaly = move_1m.abs() >= hyperliquid_terminal::model::ANOMALY_MOVE_PCT;
     let m1_text = if anomaly && inner.width() >= 190.0 {
         Some(format!("1m {:+.2}%", move_1m))
     } else {
         None
     };
-    // (show 24h%, font factor) attempts; 1m % stays in
-    // every attempt, 24h% drops on narrow cells.
-    let mut row2: Option<(bool, f32)> = None;
-    for (show24, f) in [
-        (true, 1.0f32),
-        (true, 0.9),
-        (false, 1.0),
-        (false, 0.85),
-        (false, 0.78),
-    ] {
-        let show24 = show24 && inner.width() >= 135.0;
-        let mut need = measure(&price_text, 16.0 * sc * f);
-        if show24 {
-            need += measure(&ch24_text, 11.0 * sc * f) + gap;
+    let seg_gap = (gap * 0.75).max(3.5);
+    // Width of the vol segment at a font size, per tier.
+    let vol_widths = |font: f32| -> (f32, f32, f32) {
+        let label = measure(texts.vol_inline, font) + 3.0;
+        let amount = measure(&vol_amount, font);
+        let dot = 3.0 + measure("\u{00b7}", font) + 3.0;
+        let share = measure(&vol_share, font);
+        (
+            label + amount + dot + share,
+            amount + dot + share,
+            amount + 4.0 + share,
+        )
+    };
+    // Attempts: (24h label shown, 1m shown, font factor).
+    // Fullest vol tier at each attempt via wall_vol_tier.
+    let mut attempts: Vec<(bool, bool, f32)> = Vec::new();
+    for f in [1.0f32, 0.95, 0.9, 0.85, 0.8, 0.75] {
+        attempts.push((true, true, f));
+    }
+    for f in [0.85f32, 0.8, 0.75, 0.7] {
+        attempts.push((false, true, f));
+    }
+    attempts.push((false, false, 0.7));
+    let mut row2: Option<(bool, bool, f32, WallVolTier)> = None;
+    for (label24, show_m1, f) in attempts {
+        let small = (11.0 * sc * f).clamp(8.0, 13.0);
+        let mut need = measure(&price_text, 16.0 * sc * f) + seg_gap;
+        need += measure(if label24 { &ch24_text } else { &ch24_bare }, small)
+            + seg_gap;
+        if show_m1 {
+            if let Some(m1) = &m1_text {
+                need += measure(m1, small) + seg_gap;
+            }
         }
-        if let Some(m1) = &m1_text {
-            need += measure(m1, 11.0 * sc * f) + gap;
-        }
-        if need <= inner.width() {
-            row2 = Some((show24, f));
+        let (full_w, compact_w, tight_w) = vol_widths(small);
+        if let Some(tier) =
+            wall_vol_tier(inner.width() - need, full_w, compact_w, tight_w)
+        {
+            row2 = Some((label24, show_m1, f, tier));
             break;
         }
     }
-    let (show24, f2) = row2.unwrap_or((false, 0.78));
+    // Last resort (extremely narrow): smallest font, Tight
+    // vol, bare 24h % -- still measured, still one line.
+    let (label24, show_m1, f2, vol_tier) =
+        row2.unwrap_or((false, false, 0.7, WallVolTier::Tight));
+    let small = (11.0 * sc * f2).clamp(8.0, 13.0);
     let cy2 = inner.top() + head_h * 1.5;
     let mut x = inner.left();
-    painter.text(
-        Pos2::new(x, cy2),
-        egui::Align2::LEFT_CENTER,
-        &price_text,
-        egui::FontId::proportional(16.0 * sc * f2),
-        pal.text,
+    let seg = |x: &mut f32, text: &str, size: f32, col: Color32| {
+        painter.text(
+            Pos2::new(*x, cy2),
+            egui::Align2::LEFT_CENTER,
+            text,
+            egui::FontId::proportional(size),
+            col,
+        );
+        *x += measure(text, size);
+    };
+    seg(&mut x, &price_text, 16.0 * sc * f2, pal.text);
+    x += seg_gap;
+    seg(
+        &mut x,
+        if label24 { &ch24_text } else { &ch24_bare },
+        small,
+        ch24_col,
     );
-    x += measure(&price_text, 16.0 * sc * f2) + gap;
-    if show24 {
-        painter.text(
-            Pos2::new(x, cy2),
-            egui::Align2::LEFT_CENTER,
-            &ch24_text,
-            egui::FontId::proportional(11.0 * sc * f2),
-            ch24_col,
-        );
-        x += measure(&ch24_text, 11.0 * sc * f2) + gap;
+    x += seg_gap;
+    // Vol $ + share, directly right of the 24h %.
+    if vol_tier == WallVolTier::Full {
+        seg(&mut x, texts.vol_inline, small, pal.faint);
+        x += 3.0;
     }
-    if let Some(m1) = &m1_text {
-        painter.text(
-            Pos2::new(x, cy2),
-            egui::Align2::LEFT_CENTER,
-            m1,
-            egui::FontId::proportional(11.0 * sc * f2),
-            if move_1m >= 0.0 { pal.up } else { pal.down },
-        );
-        x += measure(m1, 11.0 * sc * f2) + gap;
+    seg(&mut x, &vol_amount, small, pal.text);
+    if vol_tier == WallVolTier::Tight {
+        x += 4.0;
+    } else {
+        x += 3.0;
+        seg(&mut x, "\u{00b7}", small, pal.muted);
+        x += 3.0;
     }
-    let vol_right = inner.right();
-    if inner.width() >= 300.0 {
-        // 24h volume keeps its wide-cell slot at the
-        // right edge of the price row.
-        let vol_text = format!("{} {}", texts.vol24, fmt_usd(market.day_volume));
-        let vol_w = measure(&vol_text, 11.0 * sc);
-        if x + vol_w <= vol_right {
-            painter.text(
-                Pos2::new(vol_right, cy2),
-                egui::Align2::RIGHT_CENTER,
-                &vol_text,
-                egui::FontId::proportional(11.0 * sc),
-                pal.muted,
+    seg(&mut x, &vol_share, small, pal.text);
+    if show_m1 {
+        if let Some(m1) = &m1_text {
+            x += seg_gap;
+            seg(
+                &mut x,
+                m1,
+                small,
+                if move_1m >= 0.0 { pal.up } else { pal.down },
             );
         }
     }
+    let _ = x;
 
     // chart area (line + volume bars)
     let chart_rect = Rect::from_min_max(
@@ -442,14 +496,6 @@ pub fn draw_cell(
             font,
             pal.muted,
         );
-    } else if rect.height() >= 105.0 {
-        ui.painter_at(rect).text(
-            Pos2::new(inner.left(), inner.bottom() - 7.0 * sc),
-            egui::Align2::LEFT_CENTER,
-            format!("{} {}", texts.vol24, fmt_usd(market.day_volume)),
-            egui::FontId::proportional(11.0 * sc),
-            pal.muted,
-        );
     }
     if starred {
         // Watchlist marker, bottom-right corner (top-right would
@@ -486,7 +532,7 @@ pub fn draw_cell(
     // Preview hook (HLTERMINAL_CONTEXT_MENU=1): force
     // this cell's real context menu open for shots
     // (synthetic X11 clicks do not reach winit).
-    let force_menu = rank == 2
+    let force_menu = slot == 1
         && std::env::var("HLTERMINAL_CONTEXT_MENU").as_deref() == Ok("1");
     let menu = |ui: &mut Ui| {
         // Open on Hyperliquid first, accent + arrow (2.9.44).
@@ -526,5 +572,114 @@ pub fn draw_cell(
     } else {
         resp.context_menu(menu);
     }
-    (action, hover_ts)
+    // Bubble gate (2.10.40): hover is pure preview --
+    // showing the bubble never selects or moves focus.
+    let show_bubble = wall_badge_visible(
+        resp.hovered() || preview_pin,
+        badge_selected,
+        badge_triggered,
+    );
+    (action, hover_ts, show_bubble)
+}
+
+/// Floating 24h rank-change bubble (2.10.40): one pill
+/// straddling the cell's top frame at the top-right
+/// corner -- podium triangle + "24h" + places moved vs
+/// ~1m ago (compact on narrow cells: icon + places) --
+/// drawn AFTER the whole grid + selection cursor so it
+/// floats over the frame line with a soft drop shadow.
+/// Radius 8 (app frame radius, half the 16px height, so
+/// a full pill); geometry from model::corner_bubble_rect
+/// (half above the cell filling the 8px grid gap, right
+/// edge overhanging 4 into the gap, never covering the
+/// cell above, the neighbour, or the header row). The
+/// icon is hand-drawn vector (theme::draw_rank_triangle),
+/// never an emoji or font glyph. Widths are measured
+/// with real font metrics; the tier is chosen by
+/// model::wall_bubble_compact, never truncated.
+pub fn draw_rank_bubble(ui: &Ui, rect: Rect, delta: Option<i32>, pal: &Palette) {
+    let compact_font = rect.width() < 170.0;
+    let font = if compact_font { 9.5 } else { 10.5 };
+    let pad = if compact_font { 5.5 } else { 7.0 };
+    let icon_slot = 10.0;
+    let icon_gap = 3.0;
+    let seg_gap = 3.0;
+    let measure = |text: &str| -> f32 {
+        ui.ctx().fonts(|f| {
+            f.layout_no_wrap(text.to_string(), egui::FontId::proportional(font), pal.text)
+                .size()
+                .x
+        })
+    };
+    let width_of = |compact: bool| -> f32 {
+        let (dir, label, value, _) =
+            hyperliquid_terminal::model::rank_bubble(delta, compact);
+        pad * 2.0
+            + if dir.is_some() { icon_slot + icon_gap } else { 0.0 }
+            + label.map(|l| measure(l) + seg_gap).unwrap_or(0.0)
+            + measure(&value)
+    };
+    let compact = wall_bubble_compact(rect.width(), width_of(false));
+    let (dir, label, value, tier) =
+        hyperliquid_terminal::model::rank_bubble(delta, compact);
+    let width = width_of(compact);
+    let (x, y, w, h) = hyperliquid_terminal::model::corner_bubble_rect(
+        rect.left(),
+        rect.top(),
+        rect.width(),
+        width,
+    );
+    let bubble = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
+    // Painter clipped to the bubble's neighbourhood (the
+    // bubble straddles the frame, so the cell clip would
+    // cut the floating half off).
+    let clip = Rect::from_min_max(
+        Pos2::new(rect.left(), rect.top() - 12.0),
+        Pos2::new(rect.right() + 8.0, rect.top() + 12.0),
+    );
+    let painter = ui.painter_at(clip);
+    // Soft shadow, offset down only: the bubble lifts off
+    // the frame without darkening the cell above.
+    for (dy, alpha) in [(2.5f32, 46u8), (1.2, 70)] {
+        painter.rect_filled(
+            bubble.translate(Vec2::new(0.0, dy)),
+            8.0,
+            Color32::from_rgba_unmultiplied(0, 0, 0, if pal.dark { alpha } else { alpha / 2 }),
+        );
+    }
+    painter.rect(
+        bubble,
+        8.0,
+        pal.raised_bg,
+        Stroke::new(1.0_f32, pal.border),
+        egui::StrokeKind::Inside,
+    );
+    let tier_col = match tier {
+        PillTier::Up => pal.up,
+        PillTier::Down => pal.down,
+        PillTier::Muted => pal.muted,
+    };
+    let mut cx = bubble.left() + pad;
+    if let Some(up) = dir {
+        let center = Pos2::new(cx + icon_slot / 2.0, bubble.center().y);
+        crate::theme::draw_rank_triangle(&painter, center, up, tier_col);
+        cx += icon_slot + icon_gap;
+    }
+    if let Some(label) = label {
+        painter.text(
+            Pos2::new(cx, bubble.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(font),
+            pal.faint,
+        );
+        cx += measure(label) + seg_gap;
+    }
+    painter.text(
+        Pos2::new(cx, bubble.center().y),
+        egui::Align2::LEFT_CENTER,
+        &value,
+        egui::FontId::proportional(font),
+        tier_col,
+    );
 }
