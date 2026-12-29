@@ -199,8 +199,14 @@ impl App {
                 if self.applied_on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal },
             ));
         }
-        if !self.candle_queue.is_empty() || self.rate_cooldown_until.is_some() {
-            // Paced queue / cooldown wakeup (2.9.7).
+        if !self.candle_queue.is_empty() {
+            // Queue wakeup (2.10.48): 16ms so start
+            // credit is spent as it earns (12ms spacing)
+            // even with the ticker off -- the old 60ms
+            // wakeup plus one-start-per-frame stretched
+            // 24 starts past 1.4s.
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.rate_cooldown_until.is_some() {
             ctx.request_repaint_after(Duration::from_millis(60));
         }
         // Settings scroll smoothness (2.10.11): egui emits

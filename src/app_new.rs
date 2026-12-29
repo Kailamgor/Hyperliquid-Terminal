@@ -236,6 +236,8 @@ impl App {
             ws_trunk_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             ws_trunk_ctl: None,
             ws_trunk_coins: Vec::new(),
+            ws_trunk_tf: String::new(),
+            ws_candle_at: HashMap::new(),
             ws_trunk_live: false,
             ws_trunk_last_at: None,
             ws_price_hist: HashMap::new(),
@@ -829,6 +831,20 @@ impl App {
                 }
                 app.oi_last_sample = Some(Instant::now());
             }
+        }
+        // First page absolute priority (2.10.48): queue
+        // the cached first page's candle seed/heal NOW,
+        // in parallel with the first meta fetch, instead
+        // of waiting for meta to land before queueing
+        // (the old order serialised meta RTT + candle
+        // queue behind each other). DB cache already
+        // paints; warm current-bar series skip REST via
+        // the WS/heal rule, stale ones fetch at once.
+        // Ranking churn may waste a fetch or two on a
+        // coin about to drop off the page -- bounded,
+        // and the heal rule keeps warm coins at zero.
+        if !app.markets.is_empty() {
+            app.queue_wall_candles();
         }
         app
     }

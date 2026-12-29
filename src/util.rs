@@ -206,6 +206,12 @@ pub(crate) enum Msg {
     /// (live only after first data; down carries reason).
     WsMids(Vec<(String, f64)>),
     WsCtx(Vec<hyperliquid_terminal::model::CtxTick>),
+    /// WS candle batch for the visible Wall page
+    /// (2.10.48): (coin, tf, candle), coalesced in
+    /// the trunk thread, at most 10 flushes/s. Push
+    /// covers the forming bar + bar rolls at zero
+    /// REST weight; history still comes from REST.
+    WsCandleBatch(Vec<(String, String, Candle)>),
     WsTrunkStatus { live: bool, note: String },
     /// Orderflow (2.10.27; multi-source 2.10.28): book /
     /// trades push + seed, tagged by source index

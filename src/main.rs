@@ -60,6 +60,7 @@ use hyperliquid_terminal::model::{
     TOTAL_CANDLE_CONCURRENCY, CANDLE_BUDGET_CAPACITY, CANDLE_BUDGET_INITIAL,
     CANDLE_BUDGET_HISTORY_RESERVE, CANDLE_BUDGET_DEFICIT_FLOOR,
     visible_dispatch_affordable, history_dispatch_affordable,
+    dispatch_start_allowance, wall_candle_rest_needed,
     smart_poll_affordable, SMART_POLL_WEIGHT, RECENT_TRADES_WEIGHT,
     history_fresh_window_ms, prefetch_eta_secs,
     candle_window_points, db_background_collects_tf, db_stores_candle_tf,
@@ -180,12 +181,25 @@ pub(crate) struct App {
     /// batch behind (dirty last-candles flushed to the
     /// writer thread every 5s, markets snapshot 60s).
     pub(crate) ws_trunk_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    pub(crate) ws_trunk_ctl: Option<std::sync::mpsc::Sender<Vec<String>>>,
+    /// Control channel carries (visible coins, TF): the
+    /// trunk subscribes activeAssetCtx + candle for
+    /// exactly that set (2.10.48), following page flips
+    /// and TF switches, never the whole market.
+    pub(crate) ws_trunk_ctl: Option<std::sync::mpsc::Sender<(Vec<String>, String)>>,
     pub(crate) ws_trunk_coins: Vec<String>,
+    pub(crate) ws_trunk_tf: String,
+    /// Coin -> last WS candle push instant (current TF
+    /// only; cleared on TF switch). Drives the REST
+    /// refresh skip: push covers the forming bar, REST
+    /// only heals history gaps (2.10.48).
+    pub(crate) ws_candle_at: HashMap<String, Instant>,
     pub(crate) ws_trunk_live: bool,
     pub(crate) ws_trunk_last_at: Option<Instant>,
     pub(crate) ws_price_hist: HashMap<String, std::collections::VecDeque<(i64, f64)>>,
-    pub(crate) ws_dirty_candles: HashMap<String, Candle>,
+    /// Dirty WS candles keyed by coin, tagged with
+    /// their TF (2.10.48: a TF switch before the 5s
+    /// flush must not file a bar under the new TF).
+    pub(crate) ws_dirty_candles: HashMap<String, (String, Candle)>,
     pub(crate) ws_db_flush_at: Option<Instant>,
     pub(crate) ws_rerank_at: Option<Instant>,
     pub(crate) ws_markets_save_at: Option<Instant>,

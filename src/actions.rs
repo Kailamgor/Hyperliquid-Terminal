@@ -738,19 +738,25 @@ impl App {
     /// while on Data with that source enabled -- leaving
     /// Data disconnects them. Coin/source changes bump
     /// the generation, clear old data, resubscribe.
-    /// WS trunk (2.10.35): spawn once, keep the ctx
-    /// subscription set synced to the VISIBLE Wall page's
-    /// 24 coins (2.10.40 paging: flipping the page swaps
-    /// the subscription set, never subscribes the whole
-    /// market; allMids still covers every coin's price).
-    /// Skipped only for offline screenshot previews
-    /// (HLTERMINAL_SHOT_OFFLINE=1) so shots stay frozen.
+    /// WS trunk (2.10.35; candle lane 2.10.48): spawn
+    /// once, keep the ctx + candle subscription set
+    /// synced to the VISIBLE Wall page's 24 coins at
+    /// the current TF (2.10.40 paging: flipping the
+    /// page or switching TF swaps the subscription
+    /// set, never subscribes the whole market; allMids
+    /// still covers every coin's price). The candle
+    /// lane lets the Wall skip periodic REST refreshes
+    /// -- push delivers the forming bar and bar rolls
+    /// at zero REST weight. Skipped only for offline
+    /// screenshot previews (HLTERMINAL_SHOT_OFFLINE=1)
+    /// so shots stay frozen.
     pub(crate) fn ensure_ws_trunk(&mut self) {
         if env_override("SHOT_OFFLINE").as_deref() == Some("1") {
             return;
         }
         if self.ws_trunk_ctl.is_none() {
-            let (ctl_tx, ctl_rx) = std::sync::mpsc::channel::<Vec<String>>();
+            let (ctl_tx, ctl_rx) =
+                std::sync::mpsc::channel::<(Vec<String>, String)>();
             let g = self.ws_trunk_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             ws::spawn_trunk(self.tx.clone(), self.ws_trunk_gen.clone(), g, ctl_rx);
             self.ws_trunk_ctl = Some(ctl_tx);
@@ -760,12 +766,35 @@ impl App {
             .iter()
             .map(|m| m.coin.clone())
             .collect();
-        if want != self.ws_trunk_coins {
+        if want != self.ws_trunk_coins || self.tf != self.ws_trunk_tf {
+            if self.tf != self.ws_trunk_tf {
+                // Push cover is per-TF: old-TF arrivals
+                // must not vouch for the new TF's bars.
+                self.ws_candle_at.clear();
+            }
             self.ws_trunk_coins = want.clone();
+            self.ws_trunk_tf = self.tf.clone();
             if let Some(ctl) = &self.ws_trunk_ctl {
-                let _ = ctl.send(want);
+                let _ = ctl.send((want, self.tf.clone()));
             }
         }
+    }
+
+    /// Whether WS candle push currently covers `coin`
+    /// at the current TF (2.10.48): trunk live, coin in
+    /// the visible subscription set, and a push seen
+    /// within the last 3 minutes (quiet coins push
+    /// rarely; the heal fetch bounds the risk either
+    /// way -- see wall_candle_rest_needed).
+    pub(crate) fn ws_candle_live(&self, coin: &str) -> bool {
+        self.ws_trunk_live
+            && self.ws_trunk_tf == self.tf
+            && self.ws_trunk_coins.iter().any(|c| c == coin)
+            && self
+                .ws_candle_at
+                .get(coin)
+                .map(|t| t.elapsed() < Duration::from_secs(180))
+                .unwrap_or(false)
     }
 
     /// Render-first DB batch (2.10.35): WS-updated last
@@ -780,11 +809,11 @@ impl App {
             .unwrap_or(0);
         if ws_db_flush_due(last, now, !self.ws_dirty_candles.is_empty(), 5_000) {
             self.ws_db_flush_at = Some(Instant::now());
-            let tf = self.tf.clone();
-            for (coin, candle) in self.ws_dirty_candles.drain() {
-                // 1m persists (2.10.46); 3m never reaches DB.
+            for (coin, (tf, candle)) in self.ws_dirty_candles.drain() {
+                // 1m persists (2.10.46); 3m never reaches
+                // DB. TF travels with the bar (2.10.48).
                 if db_stores_candle_tf(&tf) {
-                    let _ = self.db_writer.send((coin, tf.clone(), vec![candle]));
+                    let _ = self.db_writer.send((coin, tf, vec![candle]));
                 }
             }
         }
@@ -817,7 +846,8 @@ impl App {
                     last.high = last.high.max(price);
                     last.low = if last.low > 0.0 { last.low.min(price) } else { price };
                     let candle = last.clone();
-                    self.ws_dirty_candles.insert(coin.to_string(), candle);
+                    self.ws_dirty_candles
+                        .insert(coin.to_string(), (self.tf.clone(), candle));
                 }
             }
         }
@@ -1048,6 +1078,36 @@ impl App {
             self.rank_trigger_saved_at = Some(Instant::now());
         }
         self.rank_prev = current;
+    }
+
+    /// Merge one WS-pushed candle (2.10.48): replace
+    /// the forming bar or append the rolled bar, trim
+    /// to the window, mark push cover + DB-dirty.
+    /// Only into series that already exist -- WS never
+    /// invents a history window; REST seeds it once.
+    pub(crate) fn apply_ws_candle(&mut self, coin: String, tf: String, candle: Candle) {
+        if tf != self.tf {
+            return;
+        }
+        self.ws_candle_at.insert(coin.clone(), Instant::now());
+        let wall_cap = candle_window_points(&tf, self.settings.points);
+        let focus_cap = candle_window_points(&tf, chart::FOCUS_CANDLES);
+        for (map, cap) in [
+            (&mut self.candles, wall_cap),
+            (&mut self.focus_candles, focus_cap),
+        ] {
+            if let Some(cs) = map.get_mut(&coin) {
+                match cs.last_mut() {
+                    Some(last) if last.ts == candle.ts => *last = candle.clone(),
+                    Some(last) if candle.ts > last.ts => cs.push(candle.clone()),
+                    _ => {}
+                }
+                if cs.len() > cap {
+                    cs.drain(0..cs.len() - cap);
+                }
+            }
+        }
+        self.ws_dirty_candles.insert(coin, (tf, candle));
     }
 
     pub(crate) fn poll_messages(&mut self) {
@@ -1466,21 +1526,13 @@ impl App {
                     self.flush_ws_db();
                 }
                 Msg::WsCandle { coin, tf, candle } => {
-                    if tf == self.tf {
-                        for map in [&mut self.focus_candles, &mut self.candles] {
-                            if let Some(cs) = map.get_mut(&coin) {
-                                match cs.last_mut() {
-                                    Some(last) if last.ts == candle.ts => *last = candle.clone(),
-                                    Some(last) if candle.ts > last.ts => cs.push(candle.clone()),
-                                    _ => {}
-                                }
-                                // 1m in-memory window caps at
-                                // 180 even as WS bars append.
-                                if tf == "1m" && cs.len() > ONE_MINUTE_VISIBLE_POINTS {
-                                    cs.drain(0..cs.len() - ONE_MINUTE_VISIBLE_POINTS);
-                                }
-                            }
-                        }
+                    self.apply_ws_candle(coin, tf, candle);
+                }
+                Msg::WsCandleBatch(batch) => {
+                    // Visible-page candle push (2.10.48):
+                    // same merge as Single, per coin.
+                    for (coin, tf, candle) in batch {
+                        self.apply_ws_candle(coin, tf, candle);
                     }
                 }
                 Msg::WsBook { src, coin, bids, asks, ts } => {

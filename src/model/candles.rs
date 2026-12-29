@@ -367,7 +367,17 @@ pub fn rate_cooldown_secs(streak: u32) -> u64 {
 /// only surplus above the reserve (2.10.45: 84 weight,
 /// inside the 16 weight/sec shared-IP guarantee).
 pub const VISIBLE_CANDLE_CONCURRENCY: usize = 12;
-pub const VISIBLE_CANDLE_START_MS: u64 = 35;
+/// Start spacing (2.10.48): 35ms was never achieved --
+/// the pump runs once per frame and the spacing gate
+/// reset on every dispatch, so starts were one per
+/// frame (~50ms at 60fps, 60ms on the queue wakeup),
+/// 24 starts taking 1.2-1.44s before the last cell
+/// even began. The pump now spends start credit
+/// (dispatch_start_allowance) so spacing is a rate,
+/// not a per-frame cap, and 12ms puts 24 starts in
+/// ~0.28s -- two round-trip waves at 12-wide. Weight
+/// tokens, not spacing, remain the real limit.
+pub const VISIBLE_CANDLE_START_MS: u64 = 12;
 pub const HISTORY_CANDLE_CONCURRENCY: usize = 3;
 pub const HISTORY_CANDLE_START_MS: u64 = 150;
 pub const TOTAL_CANDLE_CONCURRENCY: usize = 12;
@@ -406,11 +416,33 @@ pub const HL_WEB_RESERVE_PER_MIN: f64 = 240.0; // 20% for HL web/app
 pub const HL_WEIGHT_TARGET_PER_MIN: f64 = 960.0; // 16/s x 60 = 80%
 pub const CANDLE_BUDGET_CAPACITY: f64 = 560.0;
 pub const CANDLE_BUDGET_INITIAL: f64 = 520.0;
-/// Background history / Smart Money / 1m top-up spend
-/// only surplus above this reserve (84 = four cheap
-/// 21-weight requests), so they can never eat the
-/// tokens a visible page flip needs next.
-pub const CANDLE_BUDGET_HISTORY_RESERVE: f64 = 84.0;
+/// Background history spends only surplus above this
+/// reserve (2.10.48: 336 = sixteen cheap 21-weight
+/// requests; was 84). With the 168 visible overdraft
+/// a page flip can always burst 336+168 = 504 = one
+/// full 24-coin Wall page immediately, however deep
+/// background collection is. Before this, background
+/// 1m could also spend the overdraft (2.10.46) and
+/// drained the bucket to the -147 floor between
+/// visible dispatches; the next page then dispatched
+/// at refill pace (14/s / 21 = 0.67 coins/s, tens of
+/// seconds a page) -- the first page loaded slowly
+/// even though its 504 weight "fit" the bucket.
+/// Background sustained rate is refill-bound either
+/// way; the reserve only parks tokens for the screen
+/// (idle refill past capacity is wasted, which is
+/// the price of an instant page inside the same
+/// 16/s cap -- the 240/min HL-web guarantee is
+/// untouched).
+pub const CANDLE_BUDGET_HISTORY_RESERVE: f64 = 336.0;
+/// Smart Money polls keep the old small surplus gate
+/// (2.10.48): at the 336 history reserve a cold
+/// backfill would starve address polls for minutes;
+/// one poll is 40 weight and user-triggered tracking,
+/// so it may spend down to 84 like before. It can
+/// nibble the page-flip burst by at most a poll or
+/// two, never drain it like background history did.
+pub const CANDLE_BUDGET_SMART_RESERVE: f64 = 84.0;
 /// Visible overdraft (2.10.45): a page flip may borrow
 /// 168 weight (eight cheap requests) past an empty
 /// bucket so the first cells refresh immediately, then
@@ -441,25 +473,106 @@ pub fn visible_dispatch_affordable(_tf: &str, tokens: f64, weight: f64) -> bool 
     tokens + CANDLE_BUDGET_VISIBLE_OVERDRAFT >= weight
 }
 
-/// Whether background history may dispatch now. 1m
-/// collection is first inside the 16/s cap (2.10.46):
-/// it may use the same bounded overdraft as visible
-/// work, so a page flip cannot starve it indefinitely;
-/// sustained spend still cannot pass 16/s because the
-/// refill and deficit floor are unchanged. Other
-/// history (5m, 1d) spends surplus above the reserve.
+/// Whether background history may dispatch now
+/// (2.10.48, supersedes the 2.10.46 overdraft share):
+/// 1m/5m tier collection spends ONLY surplus above
+/// the 336 reserve and never touches the visible
+/// overdraft, so the screen's page-flip burst
+/// (reserve + overdraft = one full Wall page) is
+/// always intact. The one exception is the 1d daily
+/// high/low lookup: one user-triggered coin at a
+/// time on the header, so it keeps visible terms
+/// instead of waiting out a cold backfill.
 pub fn history_dispatch_affordable(tf: &str, tokens: f64, weight: f64) -> bool {
-    if tf == DB_BACKGROUND_1M_TF {
+    if tf == "1d" {
         tokens + CANDLE_BUDGET_VISIBLE_OVERDRAFT >= weight
     } else {
         tokens >= CANDLE_BUDGET_HISTORY_RESERVE + weight
     }
 }
 
+/// Start-credit allowance (2.10.48): how many request
+/// starts the pump may fire this round given the
+/// last start was `behind_ms` ago. The old gate
+/// (elapsed since last start >= spacing, reset per
+/// dispatch, pump once per frame) capped starts at
+/// one per frame whatever the spacing -- 24 visible
+/// starts took 1.2-1.44s. Credit makes spacing a
+/// true rate: a 60ms frame gap at 12ms spacing
+/// earns 5 starts, capped so a long stall
+/// cannot burst the whole queue at once (concurrency
+/// and weight tokens still bound the rest).
+pub fn dispatch_start_allowance(behind_ms: u64, spacing_ms: u64, cap: usize) -> usize {
+    if spacing_ms == 0 {
+        return cap;
+    }
+    ((behind_ms / spacing_ms) as usize).min(cap)
+}
+
+/// Whether a Wall/List cell still needs a REST candle
+/// fetch (2.10.48 WS candle trunk). The visible 24
+/// subscribe to HL WS `candle` at the current TF, so
+/// the forming bar and every bar roll arrive by push
+/// (zero REST weight) and the periodic REST refresh
+/// -- 24 x 21 weight every bar roll, ~8.4 weight/s
+/// sustained at 1m TF inside the 14/s refill -- is
+/// only a gap healer: fetch when the window is short,
+/// the last bar is older than the previous bar, WS
+/// has not delivered for this coin, or the last REST
+/// fetch is older than the heal interval. History
+/// still comes from REST once (WS only pushes the
+/// current/new bars, never the window).
+/// `fetched_ago_ms` None = never REST-fetched this
+/// session (DB cache only): heal once so a cache with
+/// a silent middle gap cannot pose as fresh forever.
+pub fn wall_candle_rest_needed(
+    have_len: usize,
+    want_points: usize,
+    last_ts: Option<i64>,
+    tf: &str,
+    now_ms: i64,
+    ws_candle_live: bool,
+    fetched_ago_ms: Option<i64>,
+) -> bool {
+    let Some(last) = last_ts else { return true };
+    if have_len == 0 {
+        return true;
+    }
+    let step = tf_millis(tf).max(1);
+    let current_bar = now_ms.div_euclid(step) * step;
+    if last < current_bar - step {
+        return true; // older than the previous bar: real gap
+    }
+    if have_len < want_points {
+        // Short window (young coin / partial cache):
+        // refetch at most every 2 minutes instead of
+        // every meta refresh -- a coin younger than the
+        // window can never reach want_points, and the
+        // old len>=points freshness test requeued it
+        // (full-window weight) every 20s forever.
+        return fetched_ago_ms.map(|a| a >= 120_000).unwrap_or(true);
+    }
+    if !ws_candle_live {
+        // No push cover: only the current bar counts
+        // as fresh (the pre-2.10.48 rule).
+        return last < current_bar;
+    }
+    // WS covers the forming bar + rolls; REST heals
+    // gaps at most every 10 minutes per coin. A
+    // never-fetched DB cache already holding the
+    // current bar is trusted (the caller starts the
+    // heal clock on first skip); one holding only
+    // the previous bar heals once at startup.
+    match fetched_ago_ms {
+        Some(a) => a >= 600_000,
+        None => last < current_bar,
+    }
+}
+
 /// Whether a Smart Money poll may dispatch now: same
 /// surplus rule as history, charged SMART_POLL_WEIGHT.
 pub fn smart_poll_affordable(tokens: f64) -> bool {
-    tokens >= CANDLE_BUDGET_HISTORY_RESERVE + SMART_POLL_WEIGHT
+    tokens >= CANDLE_BUDGET_SMART_RESERVE + SMART_POLL_WEIGHT
 }
 /// History freshness window (2.10.1): max(2 TF bars, 10 min).
 /// At 1m/3m the old 2-bar window made predictive targets go
@@ -892,7 +1005,13 @@ mod tests {
                 - (CANDLE_BUDGET_CAPACITY + CANDLE_BUDGET_VISIBLE_OVERDRAFT)
                 >= 472.0
         );
-        assert_eq!(CANDLE_BUDGET_HISTORY_RESERVE, 84.0);
+        assert_eq!(CANDLE_BUDGET_HISTORY_RESERVE, 336.0);
+        // Reserve + overdraft = one full Wall page burst
+        // (2.10.48 first-page guarantee).
+        assert_eq!(
+            CANDLE_BUDGET_HISTORY_RESERVE + CANDLE_BUDGET_VISIBLE_OVERDRAFT,
+            24.0 * candle_request_weight(60)
+        );
         assert_eq!(CANDLE_BUDGET_VISIBLE_OVERDRAFT, 168.0);
         assert_eq!(CANDLE_BUDGET_DEFICIT_FLOOR, -168.0);
     }
@@ -911,14 +1030,18 @@ mod tests {
         assert!(visible_dispatch_affordable("1m", 0.0, w));
         assert!(visible_dispatch_affordable("1m", -147.0, w));
         assert!(!visible_dispatch_affordable("1m", -148.0, w));
-        // Background 1m collection may use the bounded
-        // overdraft (first inside the 16/s cap); other
-        // history + Smart Money: surplus above reserve.
-        assert!(history_dispatch_affordable("1m", 0.0, w));
-        assert!(!history_dispatch_affordable("1m", -148.0, w));
-        assert!(history_dispatch_affordable("5m", 105.0, w));
-        assert!(!history_dispatch_affordable("5m", 104.0, w));
-        assert!(!history_dispatch_affordable("5m", 0.0, w));
+        // Background tiers (2.10.48): surplus above the
+        // 336 reserve only, never the visible overdraft
+        // -- a page flip's 504 burst stays intact.
+        assert!(!history_dispatch_affordable("1m", 0.0, w));
+        assert!(!history_dispatch_affordable("1m", 336.0, w));
+        assert!(history_dispatch_affordable("1m", 357.0, w));
+        assert!(history_dispatch_affordable("5m", 357.0, w));
+        assert!(!history_dispatch_affordable("5m", 356.0, w));
+        // 1d daily lookup is one user-triggered coin:
+        // visible terms.
+        assert!(history_dispatch_affordable("1d", 0.0, w));
+        assert!(!history_dispatch_affordable("1d", -148.0, w));
         assert!(smart_poll_affordable(124.0));
         assert!(!smart_poll_affordable(123.0));
         // Simulated worst case: bucket full, visible
@@ -933,6 +1056,49 @@ mod tests {
         assert!(spent <= CANDLE_BUDGET_CAPACITY + CANDLE_BUDGET_VISIBLE_OVERDRAFT);
         assert!(!history_dispatch_affordable("5m", tokens, w));
         assert!(!smart_poll_affordable(tokens));
+    }
+
+    #[test]
+    fn dispatch_start_credit_and_ws_rest_skip() {
+        // Start credit (2.10.48): spacing is a rate, not
+        // one start per frame. 60ms frame gap at 12ms
+        // spacing earns 6 starts; a long stall caps.
+        assert_eq!(dispatch_start_allowance(0, 12, 12), 0);
+        assert_eq!(dispatch_start_allowance(11, 12, 12), 0);
+        assert_eq!(dispatch_start_allowance(12, 12, 12), 1);
+        assert_eq!(dispatch_start_allowance(60, 12, 12), 5);
+        assert_eq!(dispatch_start_allowance(10_000, 12, 12), 12);
+        assert_eq!(dispatch_start_allowance(10_000, 150, 3), 3);
+        // 24 starts at 12ms spacing fit in ~0.28s of
+        // schedule (was 24 frames = 1.2-1.44s).
+        assert_eq!(23 * VISIBLE_CANDLE_START_MS, 276);
+        // WS candle skip (2.10.48): 1m TF, now mid-bar.
+        let step = 60_000i64;
+        let now = step * 100 + 30_000;
+        let cur = step * 100;
+        // Full window, current bar, WS live, healed
+        // recently: no REST (the 8.4 weight/s saving).
+        assert!(!wall_candle_rest_needed(180, 180, Some(cur), "1m", now, true, Some(60_000)));
+        // Previous bar + WS live (quiet coin, no push
+        // yet this bar): still covered.
+        assert!(!wall_candle_rest_needed(180, 180, Some(cur - step), "1m", now, true, Some(60_000)));
+        // Heal interval reached / never healed: fetch.
+        assert!(wall_candle_rest_needed(180, 180, Some(cur), "1m", now, true, Some(600_000)));
+        // Warm DB cache with the current bar: trusted,
+        // no 504-weight startup refresh; prev-bar-only
+        // cache heals once.
+        assert!(!wall_candle_rest_needed(180, 180, Some(cur), "1m", now, true, None));
+        assert!(wall_candle_rest_needed(180, 180, Some(cur - step), "1m", now, true, None));
+        // No WS cover: previous bar is stale (old rule).
+        assert!(wall_candle_rest_needed(180, 180, Some(cur - step), "1m", now, false, Some(0)));
+        assert!(!wall_candle_rest_needed(180, 180, Some(cur), "1m", now, false, Some(0)));
+        // Real gap / empty: always fetch.
+        assert!(wall_candle_rest_needed(180, 180, Some(cur - 2 * step), "1m", now, true, Some(0)));
+        assert!(wall_candle_rest_needed(0, 180, None, "1m", now, true, Some(0)));
+        // Young coin short window: at most every 2m,
+        // not every 20s meta refresh.
+        assert!(!wall_candle_rest_needed(30, 60, Some(cur), "1m", now, true, Some(60_000)));
+        assert!(wall_candle_rest_needed(30, 60, Some(cur), "1m", now, true, Some(120_000)));
     }
 
     #[test]

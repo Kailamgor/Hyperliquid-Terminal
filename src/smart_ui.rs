@@ -221,7 +221,9 @@ impl App {
         if self.smart_addresses.is_empty() || self.smart_in_flight.is_some() {
             return;
         }
-        if !smart_poll_affordable(self.rate_tokens) {
+        if !smart_poll_affordable(self.rate_tokens) || !self.candle_queue.is_empty() {
+            // Screen first (2.10.48): no poll dispatch
+            // while visible candle work is queued.
             return;
         }
         if self

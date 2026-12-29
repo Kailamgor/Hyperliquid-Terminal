@@ -54,7 +54,6 @@ impl App {
         if self.focus_idx < self.markets.len() && !order.contains(&self.focus_idx) {
             order.push(self.focus_idx);
         }
-        let fresh_after = now_ms() - tf_millis(&self.tf);
         for i in order {
             let Some(m) = self.markets.get(i) else { continue };
             let coin = m.coin.clone();
@@ -64,18 +63,41 @@ impl App {
                     self.candles.insert(coin.clone(), cs);
                 }
             }
-            let fresh = self
+            // REST only seeds/heals (2.10.48): the WS
+            // candle lane covers the forming bar + rolls
+            // for the visible page, so a covered coin
+            // skips the periodic refresh (24x21 weight
+            // every bar roll before this, ~8.4/s at 1m
+            // TF) and REST returns at most every 10m to
+            // heal gaps. Uncovered/short/stale queues
+            // exactly as before.
+            let (len, last_ts) = self
                 .candles
                 .get(&coin)
-                .map(|cs| {
-                    cs.len() >= self.settings.points
-                        && cs.last().map(|c| c.ts > fresh_after).unwrap_or(false)
-                })
-                .unwrap_or(false);
-            if fresh {
-                self.candle_fetched_at.insert(coin, Instant::now());
-            } else {
+                .map(|cs| (cs.len(), cs.last().map(|c| c.ts)))
+                .unwrap_or((0, None));
+            let fetched_ago = self
+                .candle_fetched_at
+                .get(&coin)
+                .map(|t| t.elapsed().as_millis() as i64);
+            if wall_candle_rest_needed(
+                len,
+                self.settings.points,
+                last_ts,
+                &self.tf.clone(),
+                now_ms(),
+                self.ws_candle_live(&coin),
+                fetched_ago,
+            ) {
                 self.queue_candles(&coin, self.settings.points, false);
+            } else if fetched_ago.is_none() {
+                // Start the 10m heal clock for a trusted
+                // DB cache (2.10.48).
+                self.candle_fetched_at.insert(coin.clone(), Instant::now());
+            } else if fetched_ago.is_none() {
+                // Start the 10m heal clock for a trusted
+                // DB cache (2.10.48).
+                self.candle_fetched_at.insert(coin.clone(), Instant::now());
             }
         }
     }
@@ -91,7 +113,6 @@ impl App {
         items: &[TickerItem],
         range: std::ops::Range<usize>,
     ) {
-        let fresh_after = now_ms() - tf_millis(&self.tf);
         let mut coins = Vec::new();
         for item in items.get(range).unwrap_or(&[]) {
             let coin = item.market.coin.clone();
@@ -101,11 +122,27 @@ impl App {
                     self.candles.insert(coin.clone(), cs);
                 }
             }
-            let fresh = self.candles.get(&coin).map(|cs| {
-                cs.len() >= self.settings.points
-                    && cs.last().map(|c| c.ts > fresh_after).unwrap_or(false)
-            }).unwrap_or(false);
-            if !fresh {
+            // Same REST seed/heal rule as the Wall
+            // (2.10.48); List rows outside the WS candle
+            // set simply have no push cover.
+            let (len, last_ts) = self
+                .candles
+                .get(&coin)
+                .map(|cs| (cs.len(), cs.last().map(|c| c.ts)))
+                .unwrap_or((0, None));
+            let fetched_ago = self
+                .candle_fetched_at
+                .get(&coin)
+                .map(|t| t.elapsed().as_millis() as i64);
+            if wall_candle_rest_needed(
+                len,
+                self.settings.points,
+                last_ts,
+                &self.tf.clone(),
+                now_ms(),
+                self.ws_candle_live(&coin),
+                fetched_ago,
+            ) {
                 self.queue_candles(&coin, self.settings.points, false);
             }
             coins.push(coin);
@@ -565,38 +602,51 @@ impl App {
                 candle_priority(r.focus, &r.coin, &r.tf, &cur_tf, &visible, &pool)
             });
         }
+        // Start credit (2.10.48): spacing as a rate.
+        // The old gate reset on every dispatch and the
+        // pump runs once per frame, so visible starts
+        // were one per frame (~50ms at 60fps, 60ms on
+        // the queue wakeup) -- 24 starts took 1.2-1.44s
+        // before the last cell even began, whatever
+        // the 35ms spacing said. Credit earned since
+        // the last start is spent in one pump round:
+        // 12ms spacing puts 24 starts in ~0.28s of
+        // schedule, two round-trip waves at 12-wide.
+        let mut visible_credit = match self.last_visible_start {
+            None => VISIBLE_CANDLE_CONCURRENCY,
+            Some(t) => dispatch_start_allowance(
+                t.elapsed().as_millis() as u64,
+                VISIBLE_CANDLE_START_MS,
+                VISIBLE_CANDLE_CONCURRENCY,
+            ),
+        };
+        let mut history_credit = match self.last_history_start {
+            None => HISTORY_CANDLE_CONCURRENCY,
+            Some(t) => dispatch_start_allowance(
+                t.elapsed().as_millis() as u64,
+                HISTORY_CANDLE_START_MS,
+                HISTORY_CANDLE_CONCURRENCY,
+            ),
+        };
         loop {
-            // Concurrency (2.9.36, weight-budgeted): visible
-            // 12-wide at 35ms start spacing — a 24-coin wall
-            // (504 weight of the 1200/min IP budget) measured
-            // 1.81s vs 2.72s at 8-wide/50ms and ~3.2s for the
-            // old 3-wide/120ms. History flies
-            // 3-wide at 150ms spacing, interleaved whenever
-            // token surplus allows (2.9.48: requiring a fully
-            // idle visible lane starved prefetch at 0% under
-            // steady refresh), only down to the reserve.
-            // Shared-IP guarantee (2.10.45, "排隊到16"):
-            // every lane queues under 16 weight/sec total,
-            // leaving 240/min for HL web/app on the same PC.
-            // Priority inside that cap (2.10.47 tiered
-            // collection): visible focus/visible lane
-            // first -- including #101+ trigger fetches,
-            // so background work never blocks the screen
-            // -- then background 1m top-48, then
-            // background 5m top-100, then other history
-            // (1d daily). Visible work and background 1m
-            // may use the bounded 168 overdraft; other
-            // history spends surplus above the 84 reserve
-            // only. Sustained spend cannot pass 16/s:
-            // refill + deficit floor are unchanged.
-            let since_visible = self
-                .last_visible_start
-                .map(|t| t.elapsed())
-                .unwrap_or(Duration::from_secs(60));
-            let since_history = self
-                .last_history_start
-                .map(|t| t.elapsed())
-                .unwrap_or(Duration::from_secs(60));
+            // Concurrency (2.9.36, weight-budgeted):
+            // visible 12-wide, history 3-wide at 150ms
+            // spacing. Shared-IP guarantee (2.10.45,
+            // "排隊到16"): every lane queues under 16
+            // weight/sec total, leaving 240/min for HL
+            // web/app on the same PC. Priority inside
+            // that cap (2.10.48 first-page absolute):
+            // the visible lane dispatches first and
+            // background history does not dispatch at
+            // all while visible work is queued (it used
+            // to yield only per-round and still ate 3
+            // of 12 slots + the overdraft between
+            // visible starts); history tiers spend only
+            // surplus above the 336 reserve, so reserve
+            // + overdraft = one full Wall page burst is
+            // always intact. Sustained spend cannot
+            // pass 16/s: refill + deficit floor are
+            // unchanged.
             // Head-of-line (2.10.1): the queue is TF-major, so
             // a 1h block (92 weight each) at the head blocked
             // every cheap 21-weight item behind it while tokens
@@ -630,38 +680,33 @@ impl App {
                 )
             });
             let can_visible = visible_idx.is_some()
+                && visible_credit > 0
                 && self.visible_in_flight < VISIBLE_CANDLE_CONCURRENCY
-                && self.candle_in_flight < TOTAL_CANDLE_CONCURRENCY
-                && since_visible >= Duration::from_millis(VISIBLE_CANDLE_START_MS);
+                && self.candle_in_flight < TOTAL_CANDLE_CONCURRENCY;
+            // Absolute visible priority (2.10.48):
+            // background never takes a slot or a token
+            // while screen work is queued. The visible
+            // queue drains in seconds and WS push keeps
+            // it empty in steady state, so background
+            // tiers still progress between screen loads.
             let can_history = history_idx.is_some()
+                && history_credit > 0
+                && self.candle_queue.is_empty()
                 && self.history_in_flight < HISTORY_CANDLE_CONCURRENCY
-                && self.candle_in_flight < TOTAL_CANDLE_CONCURRENCY
-                && since_history >= Duration::from_millis(HISTORY_CANDLE_START_MS);
-            // Priority inside the 16/s cap (2.10.47):
-            // the visible lane -- focus, Wall page, List
-            // visible rows, Dock showing, and every
-            // #101+ trigger fetch -- always dispatches
-            // ahead of background tiers. A visible lane
-            // blocked only by start spacing/concurrency
-            // still yields to background that round.
-            let take_visible = can_visible;
-            let req = if take_visible {
+                && self.candle_in_flight < TOTAL_CANDLE_CONCURRENCY;
+            let req = if can_visible {
                 let req = self.candle_queue.remove(visible_idx.unwrap());
                 self.candle_queued.remove(&req.key());
                 self.last_visible_start = Some(Instant::now());
+                visible_credit -= 1;
                 self.visible_in_flight += 1;
                 req
             } else if can_history {
                 let req = self.history_queue.remove(history_idx.unwrap());
                 self.history_queued.remove(&req.key());
                 self.last_history_start = Some(Instant::now());
+                history_credit -= 1;
                 self.history_in_flight += 1;
-                req
-            } else if can_visible {
-                let req = self.candle_queue.remove(visible_idx.unwrap());
-                self.candle_queued.remove(&req.key());
-                self.last_visible_start = Some(Instant::now());
-                self.visible_in_flight += 1;
                 req
             } else {
                 break;

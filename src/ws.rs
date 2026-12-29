@@ -474,8 +474,10 @@ fn run_hl(
     let mut live_sent = false;
     let idle = if want_of { Some(Duration::from_secs(30)) } else { None };
     ws_loop(&mut tls, pending, gen, my_gen, None, idle, &mut |text| {
-        if let Some(c) = parse_candle(text) {
-            let _ = tx.send(Msg::WsCandle { coin: coin.to_string(), tf: tf.to_string(), candle: c });
+        if let Some((c_coin, c_tf, c)) = parse_candle_full(text) {
+            if c_coin == coin && c_tf == tf {
+                let _ = tx.send(Msg::WsCandle { coin: coin.to_string(), tf: tf.to_string(), candle: c });
+            }
         } else if want_of {
             if let Some((bids, asks, ts)) = parse_book(text) {
                 if !live_sent {
@@ -746,21 +748,29 @@ fn lit_order_books() -> Result<String, String> {
         .map_err(|e| format!("Lighter orderBooks body: {e}"))
 }
 
-fn parse_candle(text: &str) -> Option<Candle> {
+/// HL candle push: data carries s (coin) + i
+/// (interval) beside the bar, so one trunk connection
+/// can demultiplex the visible page's 24 candle
+/// subscriptions (2.10.48).
+fn parse_candle_full(text: &str) -> Option<(String, String, Candle)> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
     if v.get("channel")?.as_str()? != "candle" {
         return None;
     }
     let d = v.get("data")?;
     let f = |k: &str| d.get(k)?.as_str()?.parse::<f64>().ok();
-    Some(Candle {
-        ts: d.get("t")?.as_i64()?,
-        open: f("o")?,
-        high: f("h")?,
-        low: f("l")?,
-        close: f("c")?,
-        volume: f("v")?,
-    })
+    Some((
+        d.get("s")?.as_str()?.to_string(),
+        d.get("i")?.as_str()?.to_string(),
+        Candle {
+            ts: d.get("t")?.as_i64()?,
+            open: f("o")?,
+            high: f("h")?,
+            low: f("l")?,
+            close: f("c")?,
+            volume: f("v")?,
+        },
+    ))
 }
 
 fn parse_book(text: &str) -> Option<(Vec<BookLevel>, Vec<BookLevel>, i64)> {
@@ -896,26 +906,34 @@ fn run_liq(
     )
 }
 
-/// WS trunk (2.10.35): ONE always-on Hyperliquid
-/// connection for every render surface -- allMids (mid
-/// for every coin) + activeAssetCtx for the Wall Top-24
-/// (dynamic set via the control channel: subscribe /
-/// unsubscribe on the same connection when the ranking
-/// changes, never a connection per cell; 25 subs of the
-/// 1000/IP budget). Ticks coalesce here (latest per
-/// coin) and flush at most every 100ms, so the render
-/// thread sees <=10 batches/s. Reconnect backoff
-/// 1/2/4..30s (reset after a minute live); status is
-/// honest -- live only after first data, down with the
-/// reason, and the UI marks STALE after 15s of silence.
+/// WS trunk (2.10.35; candle lane 2.10.48): ONE
+/// always-on Hyperliquid connection for every render
+/// surface -- allMids (mid for every coin) +
+/// activeAssetCtx AND candle for the visible Wall
+/// page's 24 coins at the current TF (dynamic set via
+/// the control channel: subscribe / unsubscribe on
+/// the same connection when the page, ranking or TF
+/// changes, never a connection per cell and never
+/// the whole market; 1 + 24 + 24 = 49 subs of the
+/// 1000/IP budget). The candle lane is what lets the
+/// Wall skip periodic REST refreshes: push delivers
+/// the forming bar and every bar roll at zero REST
+/// weight, REST only seeds/heals the history window
+/// (WS never sends history). Ticks coalesce here
+/// (latest per coin) and flush at most every 100ms,
+/// so the render thread sees <=10 batches/s.
+/// Reconnect backoff 1/2/4..30s (reset after a minute
+/// live); status is honest -- live only after first
+/// data, down with the reason, and the UI marks
+/// STALE after 15s of silence.
 pub(crate) fn spawn_trunk(
     tx: Sender<Msg>,
     gen: Arc<AtomicU64>,
     my_gen: u64,
-    ctl: std::sync::mpsc::Receiver<Vec<String>>,
+    ctl: std::sync::mpsc::Receiver<(Vec<String>, String)>,
 ) {
     std::thread::spawn(move || {
-        let mut desired: Vec<String> = Vec::new();
+        let mut desired: (Vec<String>, String) = (Vec::new(), String::new());
         let mut attempt = 0u32;
         while gen.load(Ordering::Relaxed) == my_gen {
             while let Ok(coins) = ctl.try_recv() {
@@ -947,8 +965,8 @@ fn run_trunk(
     tx: &Sender<Msg>,
     gen: &Arc<AtomicU64>,
     my_gen: u64,
-    ctl: &std::sync::mpsc::Receiver<Vec<String>>,
-    desired: &mut Vec<String>,
+    ctl: &std::sync::mpsc::Receiver<(Vec<String>, String)>,
+    desired: &mut (Vec<String>, String),
 ) -> Result<(), String> {
     let (mut tls, pending) =
         ws_connect("api.hyperliquid.xyz:443", "api.hyperliquid.xyz", "/ws", gen, my_gen)?;
@@ -956,22 +974,36 @@ fn run_trunk(
     tls.get_mut()
         .set_read_timeout(Some(Duration::from_millis(100)))
         .ok();
-    let sub = |tls: &mut Tls, method: &str, coin: Option<&str>| -> Result<(), String> {
-        let body = match coin {
-            Some(c) => format!(
-                "{{\"method\":\"{method}\",\"subscription\":{{\"type\":\"activeAssetCtx\",\"coin\":\"{c}\"}}}}"
-            ),
-            None => format!(
-                "{{\"method\":\"{method}\",\"subscription\":{{\"type\":\"allMids\"}}}}"
-            ),
-        };
+    let sub_ctx = |tls: &mut Tls, method: &str, coin: &str| -> Result<(), String> {
+        let body = format!(
+            "{{\"method\":\"{method}\",\"subscription\":{{\"type\":\"activeAssetCtx\",\"coin\":\"{coin}\"}}}}"
+        );
         send_frame(tls, 1, body.as_bytes()).map_err(|e| e.to_string())
     };
-    sub(&mut tls, "subscribe", None)?;
+    let sub_candle = |tls: &mut Tls, method: &str, coin: &str, tf: &str| -> Result<(), String> {
+        let body = format!(
+            "{{\"method\":\"{method}\",\"subscription\":{{\"type\":\"candle\",\"coin\":\"{coin}\",\"interval\":\"{tf}\"}}}}"
+        );
+        send_frame(tls, 1, body.as_bytes()).map_err(|e| e.to_string())
+    };
+    send_frame(
+        &mut tls,
+        1,
+        b"{\"method\":\"subscribe\",\"subscription\":{\"type\":\"allMids\"}}",
+    )
+    .map_err(|e| e.to_string())?;
+    // Subscribed set as (coin, tf) candle pairs + ctx
+    // coins; a TF switch unsubscribes every old-TF
+    // candle and subscribes the new TF (2.10.48).
     let mut subscribed: Vec<String> = Vec::new();
-    for coin in desired.clone() {
-        sub(&mut tls, "subscribe", Some(&coin))?;
-        subscribed.push(coin);
+    let mut subscribed_candles: Vec<(String, String)> = Vec::new();
+    for coin in desired.0.clone() {
+        sub_ctx(&mut tls, "subscribe", &coin)?;
+        subscribed.push(coin.clone());
+        if !desired.1.is_empty() {
+            sub_candle(&mut tls, "subscribe", &coin, &desired.1)?;
+            subscribed_candles.push((coin, desired.1.clone()));
+        }
     }
     // Shared between the text and tick closures (same
     // thread, RefCell is enough).
@@ -979,7 +1011,11 @@ fn run_trunk(
         std::collections::HashMap::<String, f64>::new(),
     ));
     let ctx_buf = std::rc::Rc::new(std::cell::RefCell::new(Vec::<CtxTick>::new()));
-    let (mids_text, ctx_text) = (mids_buf.clone(), ctx_buf.clone());
+    let candle_buf = std::rc::Rc::new(std::cell::RefCell::new(
+        std::collections::HashMap::<String, (String, Candle)>::new(),
+    ));
+    let (mids_text, ctx_text, candle_text) =
+        (mids_buf.clone(), ctx_buf.clone(), candle_buf.clone());
     let mut last_flush = Instant::now();
     let mut live_sent = false;
     ws_loop_tick(
@@ -998,9 +1034,13 @@ fn run_trunk(
                 }
             } else if let Some(tick) = parse_active_ctx(text) {
                 ctx_text.borrow_mut().push(tick);
+            } else if let Some((coin, tf, candle)) = parse_candle_full(text) {
+                candle_text.borrow_mut().insert(coin, (tf, candle));
             }
             if !live_sent
-                && (!mids_text.borrow().is_empty() || !ctx_text.borrow().is_empty())
+                && (!mids_text.borrow().is_empty()
+                    || !ctx_text.borrow().is_empty()
+                    || !candle_text.borrow().is_empty())
             {
                 live_sent = true;
                 let _ = tx.send(Msg::WsTrunkStatus { live: true, note: String::new() });
@@ -1008,25 +1048,45 @@ fn run_trunk(
             Ok(())
         },
         &mut |tls| {
-            // Dynamic ctx set: diff desired vs subscribed.
-            while let Ok(coins) = ctl.try_recv() {
-                *desired = coins;
+            // Dynamic set: diff desired vs subscribed
+            // for ctx coins and (coin, tf) candles.
+            while let Ok(next) = ctl.try_recv() {
+                *desired = next;
             }
             for coin in subscribed.clone() {
-                if !desired.contains(&coin) {
-                    sub(tls, "unsubscribe", Some(&coin))?;
+                if !desired.0.contains(&coin) {
+                    sub_ctx(tls, "unsubscribe", &coin)?;
                     subscribed.retain(|c| c != &coin);
                 }
             }
-            for coin in desired.clone() {
+            for coin in desired.0.clone() {
                 if !subscribed.contains(&coin) {
-                    sub(tls, "subscribe", Some(&coin))?;
+                    sub_ctx(tls, "subscribe", &coin)?;
                     subscribed.push(coin);
+                }
+            }
+            let want_candles: Vec<(String, String)> = if desired.1.is_empty() {
+                Vec::new()
+            } else {
+                desired.0.iter().map(|c| (c.clone(), desired.1.clone())).collect()
+            };
+            for pair in subscribed_candles.clone() {
+                if !want_candles.contains(&pair) {
+                    sub_candle(tls, "unsubscribe", &pair.0, &pair.1)?;
+                    subscribed_candles.retain(|p| p != &pair);
+                }
+            }
+            for pair in want_candles {
+                if !subscribed_candles.contains(&pair) {
+                    sub_candle(tls, "subscribe", &pair.0, &pair.1)?;
+                    subscribed_candles.push(pair);
                 }
             }
             // Coalesced flush: at most 10 batches/s.
             if last_flush.elapsed() >= Duration::from_millis(100)
-                && (!mids_buf.borrow().is_empty() || !ctx_buf.borrow().is_empty())
+                && (!mids_buf.borrow().is_empty()
+                    || !ctx_buf.borrow().is_empty()
+                    || !candle_buf.borrow().is_empty())
             {
                 last_flush = Instant::now();
                 if !mids_buf.borrow().is_empty() {
@@ -1037,6 +1097,14 @@ fn run_trunk(
                 if !ctx_buf.borrow().is_empty() {
                     let batch = coalesce_ctx(std::mem::take(&mut *ctx_buf.borrow_mut()));
                     let _ = tx.send(Msg::WsCtx(batch));
+                }
+                if !candle_buf.borrow().is_empty() {
+                    let batch: Vec<(String, String, Candle)> = candle_buf
+                        .borrow_mut()
+                        .drain()
+                        .map(|(coin, (tf, candle))| (coin, tf, candle))
+                        .collect();
+                    let _ = tx.send(Msg::WsCandleBatch(batch));
                 }
             }
             Ok(())
@@ -1066,5 +1134,18 @@ mod tests {
             .map(|(i, b)| b ^ mask[i % 4])
             .collect();
         assert_eq!(decoded, b"hello");
+    }
+
+    #[test]
+    fn candle_push_demultiplexes_coin_and_interval() {
+        // Trunk candle lane (2.10.48): one connection,
+        // 24 subscriptions, demux by s/i.
+        let text = r#"{"channel":"candle","data":{"t":1700000000000,"T":1700000059999,"s":"xyz:ANT","i":"1m","o":"1.5","c":"1.6","h":"1.7","l":"1.4","v":"123.4","n":42}}"#;
+        let (coin, tf, c) = parse_candle_full(text).unwrap();
+        assert_eq!(coin, "xyz:ANT");
+        assert_eq!(tf, "1m");
+        assert_eq!(c.ts, 1700000000000);
+        assert!((c.close - 1.6).abs() < 1e-9);
+        assert!(parse_candle_full(r#"{"channel":"allMids","data":{}}"#).is_none());
     }
 }
