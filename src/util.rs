@@ -144,13 +144,27 @@ pub(crate) fn env_override(suffix: &str) -> Option<String> {
         .ok()
 }
 
+/// Process start instant for staged startup timing
+/// (2.10.49): every startup_log line carries
+/// +<elapsed>ms so a restart hang on the user's PC
+/// pinpoints the stage it died in (layout DB, App::new
+/// cache loads, first frame, first meta, backfill).
+pub(crate) fn process_start() -> std::time::Instant {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *START.get_or_init(std::time::Instant::now)
+}
+
+pub(crate) fn process_elapsed_ms() -> u128 {
+    process_start().elapsed().as_millis()
+}
+
 /// Startup log (2.9.5): the GUI subsystem has no console, so a
 /// panic or a failed run_native used to look like "double-click,
 /// nothing happens". Every stage appends to hyperliquid-terminal.log
 /// next to the exe (fallback: temp dir), and a panic hook records
 /// the crash before the process dies.
 pub(crate) fn startup_log(msg: &str) {
-    let line = format!("[{}] {}\n", now_ms(), msg);
+    let line = format!("[{} +{}ms] {}\n", now_ms(), process_elapsed_ms(), msg);
     let mut paths: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -173,6 +187,162 @@ pub(crate) fn install_panic_hook() {
         startup_log(&format!("PANIC: {info}"));
         prev(info);
     }));
+}
+
+/// Frame heartbeat + watchdog (2.10.49, "重開會失去
+/// 回應"): the UI thread stamps every frame; a watchdog
+/// thread logs (once per episode) when no first frame
+/// arrives within 20s of process start or frames stall
+/// >10s mid-session. It cannot unstick a wedged UI --
+/// its job is evidence: the log next to the exe shows
+/// whether the hang was before first paint (renderer /
+/// App::new stage), after it (frame stall, with the
+/// frame count), or not in this process at all.
+static LAST_FRAME_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRAME_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn note_frame(frames: u64) {
+    LAST_FRAME_MS.store(
+        process_elapsed_ms() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    FRAME_COUNT.store(frames, std::sync::atomic::Ordering::Relaxed);
+    if frames == 1 {
+        startup_log("first frame");
+        renderer_marker_ok();
+    }
+}
+
+pub(crate) fn spawn_watchdog() {
+    std::thread::spawn(|| {
+        let mut no_frame_logged = false;
+        let mut stall_logged = false;
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let elapsed = process_elapsed_ms() as u64;
+            let last = LAST_FRAME_MS.load(std::sync::atomic::Ordering::Relaxed);
+            if last == 0 {
+                if elapsed > 20_000 && !no_frame_logged {
+                    no_frame_logged = true;
+                    startup_log(
+                        "WATCHDOG: no first frame after 20s (renderer init or App::new stage above is where it is stuck)",
+                    );
+                }
+                continue;
+            }
+            if elapsed.saturating_sub(last) > 10_000 {
+                if !stall_logged {
+                    stall_logged = true;
+                    startup_log(&format!(
+                        "WATCHDOG: frame stall >10s at frame {} (last frame +{}ms)",
+                        FRAME_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+                        last
+                    ));
+                }
+            } else {
+                stall_logged = false;
+            }
+        }
+    });
+}
+
+/// Renderer pending-marker (2.10.49): main writes
+/// "<renderer>-pending" before run_native and the
+/// first frame rewrites it "<renderer>-ok". If a run
+/// dies or is killed before first paint (wgpu/driver
+/// init hang on restart presents exactly as a window
+/// that never responds), the next launch sees the
+/// pending marker and starts on the OTHER renderer
+/// instead of hanging the same way again. A crash
+/// after first paint leaves "-ok", so a proven
+/// renderer is kept. Env RENDERER override wins and
+/// skips the marker entirely.
+static RENDERER_NAME: std::sync::Mutex<Option<&'static str>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn set_renderer_name(name: &'static str) {
+    if let Ok(mut slot) = RENDERER_NAME.lock() {
+        *slot = Some(name);
+    }
+}
+
+fn renderer_marker_path() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("hyperliquid-terminal.renderer");
+        }
+    }
+    std::env::temp_dir().join("hyperliquid-terminal.renderer")
+}
+
+pub(crate) fn renderer_marker_read() -> Option<String> {
+    std::fs::read_to_string(renderer_marker_path())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn renderer_marker_write(state: &str) {
+    let _ = std::fs::write(renderer_marker_path(), state);
+}
+
+fn renderer_marker_ok() {
+    let name = RENDERER_NAME.lock().ok().and_then(|slot| *slot);
+    if let Some(name) = name {
+        renderer_marker_write(&format!("{name}-ok"));
+    }
+}
+
+/// Background DB writer trunk (2.10.49): every periodic
+/// DB write the UI thread used to do inline (layout
+/// save, markets snapshot, rank snapshot, rank
+/// triggers) now rides the writer thread with the
+/// candle upserts, so a contended DB can never stall
+/// a frame -- writes queue (busy_timeout 10s on the
+/// writer connection) instead of dropping or blocking.
+/// Cold-start prefetch bundle (2.10.49, 「冷機啟動如何
+/// 最快」): main spawns the first meta fetch and the WS
+/// trunk connection BEFORE run_native, so network RTT
+/// overlaps wgpu/driver init instead of serialising
+/// behind it (meta alone measured 0.7-1.4s from the VM;
+/// wgpu init 0.15-0.69s there, typically more on a cold
+/// Win11 driver). App::new adopts the channel; if the
+/// scope guessed in main (layout_scope/default_scope)
+/// differs from the app's, the meta reply is discarded
+/// by the usual gen/scope gate and re-requested -- the
+/// trunk is scope-independent and always adopted.
+/// Skipped for offline screenshot previews so shots
+/// stay frozen. Weight budget untouched: this is the
+/// same first meta request, just started earlier.
+/// Startup bundle handed from main to App::new
+/// (2.10.49): the already-open DB connection (reusing
+/// it avoids a second Db::open and, worse, the WAL
+/// checkpoint the layout connection's close triggered
+/// on the pre-window UI thread -- measured ~130ms with
+/// a 4.2MB WAL on a 194MB DB) plus the optional
+/// network prefetch.
+pub(crate) struct StartupBundle {
+    pub(crate) db: Option<hyperliquid_terminal::db::Db>,
+    pub(crate) prefetch: Option<Prefetch>,
+}
+
+pub(crate) struct Prefetch {
+    pub(crate) tx: Sender<Msg>,
+    pub(crate) rx: Receiver<Msg>,
+    pub(crate) scope: Scope,
+    pub(crate) ws_trunk_ctl: Sender<(Vec<String>, String)>,
+    pub(crate) ws_trunk_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+pub(crate) enum DbWrite {
+    Candles(String, String, Vec<Candle>),
+    Settings(Vec<(String, String)>),
+    Markets(Scope, Vec<Market>),
+    RankSnapshot {
+        ts: i64,
+        ranks: Vec<(String, usize)>,
+        keep_ms: i64,
+    },
 }
 
 pub(crate) enum Msg {
@@ -242,6 +412,13 @@ pub(crate) enum Msg {
     UpdateProgress(u64, u64),
     /// (is_exe, version, result path)
     UpdateDownloaded(bool, String, Result<std::path::PathBuf, String>),
+    /// Rank-history snapshots loaded off the startup
+    /// path (2.10.49): 26h x 5m x ~393 coins measured
+    /// ~112ms of UI-thread work in App::new on a warm
+    /// 194MB DB; now a background thread loads and the
+    /// bubble baseline merges in when it lands (first
+    /// paint never waits on it).
+    RankHistory(Vec<(i64, HashMap<String, usize>)>),
 }
 
 /// Self-update state (2.9.19), driven from the sidebar version

@@ -813,7 +813,7 @@ impl App {
                 // 1m persists (2.10.46); 3m never reaches
                 // DB. TF travels with the bar (2.10.48).
                 if db_stores_candle_tf(&tf) {
-                    let _ = self.db_writer.send((coin, tf, vec![candle]));
+                    let _ = self.db_writer.send(DbWrite::Candles(coin, tf, vec![candle]));
                 }
             }
         }
@@ -823,7 +823,7 @@ impl App {
             .unwrap_or(true);
         if save_due && self.ws_trunk_live && !self.markets.is_empty() {
             self.ws_markets_save_at = Some(Instant::now());
-            self.db.save_last_markets(self.scope, &self.markets);
+            let _ = self.db_writer.send(DbWrite::Markets(self.scope, self.markets.clone()));
         }
     }
 
@@ -1010,7 +1010,7 @@ impl App {
         if due {
             let ranks: Vec<(String, usize)> =
                 current.iter().map(|(c, r)| (c.clone(), *r)).collect();
-            self.db.save_rank_snapshot(now, &ranks, RANK_HISTORY_KEEP_MS);
+            let _ = self.db_writer.send(DbWrite::RankSnapshot { ts: now, ranks, keep_ms: RANK_HISTORY_KEEP_MS });
             self.rank_history.push_back((now, current.clone()));
             while self
                 .rank_history
@@ -1074,7 +1074,7 @@ impl App {
             || ((triggered || pruned) && since_save >= Duration::from_secs(60))
         {
             let text = rank_trigger_serialize(&self.rank_triggers, now);
-            self.db.set_setting("wall_rank_trigger_15m", &text);
+            let _ = self.db_writer.send(DbWrite::Settings(vec![("wall_rank_trigger_15m".to_string(), text)]));
             self.rank_trigger_saved_at = Some(Instant::now());
         }
         self.rank_prev = current;
@@ -1197,7 +1197,7 @@ impl App {
                                 self.update_rank_history(&all, now_ms());
                                 self.all_markets = all;
                             }
-                            self.db.save_last_markets(scope, &markets);
+                            let _ = self.db_writer.send(DbWrite::Markets(scope, markets.clone()));
                             // Focus/cursor follow their coin
                             // across the refresh (the pool
                             // reorders under them); the browse
@@ -1245,6 +1245,13 @@ impl App {
                             }
                             self.meta_fail_count = 0;
                             self.next_retry_at = None;
+                            if self.last_meta_ok.is_none() {
+                                startup_log(&format!(
+                                    "first meta ok: {} markets, {} universe",
+                                    self.markets.len(),
+                                    self.all_markets.len()
+                                ));
+                            }
                             self.last_meta_ok = Some(Instant::now());
                             self.queue_wall_candles();
                         }
@@ -1334,7 +1341,7 @@ impl App {
                         // Incremental rows merge into SQLite by PK.
                         if let Ok(cs) = result {
                             if db_stores_candle_tf(&tf) {
-                                let _ = self.db_writer.send((coin, tf, cs));
+                                let _ = self.db_writer.send(DbWrite::Candles(coin, tf, cs));
                             }
                         }
                         continue;
@@ -1346,7 +1353,7 @@ impl App {
                             // generation-gated); 1m reaches the
                             // writer (2.10.46), 3m never does.
                             if db_stores_candle_tf(&tf) {
-                                let _ = self.db_writer.send((coin.clone(), tf.clone(), cs.clone()));
+                                let _ = self.db_writer.send(DbWrite::Candles(coin.clone(), tf.clone(), cs.clone()));
                             }
                             if gen == self.gen && tf == self.tf {
                                 if focus {
@@ -1507,7 +1514,7 @@ impl App {
                                 if since_save >= Duration::from_secs(5) {
                                     let text = rank_trigger_serialize(
                                         &self.rank_triggers, now);
-                                    self.db.set_setting("wall_rank_trigger_15m", &text);
+                                    let _ = self.db_writer.send(DbWrite::Settings(vec![("wall_rank_trigger_15m".to_string(), text)]));
                                     self.rank_trigger_saved_at = Some(Instant::now());
                                 }
                             }
@@ -1627,6 +1634,40 @@ impl App {
                         }
                     }
                 }
+                Msg::RankHistory(loaded) => {
+                    // Async rank-history merge (2.10.49):
+                    // loaded snapshots are older than any
+                    // sampled since startup; prepend those
+                    // not already present, trim to the
+                    // keep window, recompute deltas if the
+                    // universe is already in.
+                    let existing: HashSet<i64> =
+                        self.rank_history.iter().map(|(ts, _)| *ts).collect();
+                    let mut merged: std::collections::VecDeque<_> = loaded
+                        .into_iter()
+                        .filter(|(ts, _)| !existing.contains(ts))
+                        .collect();
+                    let loaded_count = merged.len();
+                    merged.append(&mut self.rank_history);
+                    self.rank_history = merged;
+                    let now = now_ms();
+                    while self
+                        .rank_history
+                        .front()
+                        .map(|(ts, _)| now - ts > RANK_HISTORY_KEEP_MS)
+                        .unwrap_or(false)
+                    {
+                        self.rank_history.pop_front();
+                    }
+                    startup_log(&format!(
+                        "rank history merged: {loaded_count} snapshots ({} total)",
+                        self.rank_history.len()
+                    ));
+                    if !self.all_markets.is_empty() {
+                        let all = self.all_markets.clone();
+                        self.update_rank_history(&all, now);
+                    }
+                }
                 Msg::Smart { address, result } => {
                     self.apply_smart_result(address, result);
                 }
@@ -1659,9 +1700,28 @@ impl App {
                     };
                 }
             }
-            if poll_count > 4 && poll_start.elapsed() > Duration::from_millis(3) {
+            // Frame budget (2.10.49): break on elapsed
+            // time after any message, not only after 4 --
+            // a burst of individually-cheap messages (WS
+            // batches + candle arrivals on restart) must
+            // not stretch one frame toward the Windows
+            // "not responding" threshold. Backlog repaints
+            // immediately (frame_prelude), so nothing is
+            // delayed beyond a frame.
+            if poll_count >= 1 && poll_start.elapsed() > Duration::from_millis(6) {
                 self.poll_backlog = true;
                 break;
+            }
+        }
+        if !self.wall_complete_logged && self.markets.len() >= WALL_COUNT {
+            let range = self.wall_visible_range();
+            if !range.is_empty()
+                && self.markets[range]
+                    .iter()
+                    .all(|m| self.candles.get(&m.coin).map(|c| c.len() >= 2).unwrap_or(false))
+            {
+                self.wall_complete_logged = true;
+                startup_log("wall page complete: every visible cell has candles");
             }
         }
         self.pump_candle_queue();

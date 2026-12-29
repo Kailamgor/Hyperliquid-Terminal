@@ -388,6 +388,12 @@ impl App {
         for coin in &five_m {
             self.queue_history_if_stale(coin, DB_BACKGROUND_TF, points);
         }
+        startup_log(&format!(
+            "backfill queued: 1m tier {} coins, 5m tier {} coins, history queue {}",
+            one_m.len(),
+            five_m.len(),
+            self.history_queue.len()
+        ));
     }
 
     /// Predictive DB prefetch (2.9.4) + periodic tiered

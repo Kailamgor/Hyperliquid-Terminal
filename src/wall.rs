@@ -434,12 +434,36 @@ pub fn draw_cell(
             ui, chart_rect, candles, show_volume, pal, tf,
             tz_min, fx_pos, sync_ts, 11.0 * sc.max(0.85), false);
     } else {
-        ui.painter_at(chart_rect).text(
-            chart_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            texts.loading,
-            egui::FontId::proportional(12.0 * sc),
-            pal.muted,
+        // Silent skeleton (2.10.49, user: 「不想看見」
+        // 載入緊…): no loading text in Wall cells. The
+        // header already shows the real coin/price from
+        // meta or cache; the chart area stays a quiet
+        // empty frame -- faint grid lines only, no
+        // animation, no fake data -- until candles land
+        // (cache paints instantly when present).
+        let painter = ui.painter_at(chart_rect);
+        let grid = egui::Color32::from_rgba_unmultiplied(
+            pal.muted.r(), pal.muted.g(), pal.muted.b(), 36,
+        );
+        for frac in [0.25f32, 0.5, 0.75] {
+            let y = chart_rect.top() + chart_rect.height() * frac;
+            painter.line_segment(
+                [
+                    Pos2::new(chart_rect.left(), y),
+                    Pos2::new(chart_rect.right(), y),
+                ],
+                egui::Stroke::new(1.0_f32, grid),
+            );
+        }
+        let base = egui::Color32::from_rgba_unmultiplied(
+            pal.muted.r(), pal.muted.g(), pal.muted.b(), 64,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(chart_rect.left(), chart_rect.bottom() - 1.0),
+                Pos2::new(chart_rect.right(), chart_rect.bottom() - 1.0),
+            ],
+            egui::Stroke::new(1.0_f32, base),
         );
     }
 

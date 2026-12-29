@@ -1,11 +1,13 @@
-# Hyperliquid Terminal 2.10.48
+# Hyperliquid Terminal 2.10.49
 
 Hyperliquid 多圖牆桌面終端（Rust egui + wgpu，單一 exe，Windows 11 x64）。
 雙擊 `HyperliquidTerminal.exe` 就開，唔使安裝 runtime。未簽名，SmartScreen 彈提示時撳「其他資訊 → 仍要執行」。
 
-## 今版更新（2.10.48）
+## 今版更新（2.10.49）
 
-- **第一頁載入修復 + WS candle 推流**（「現在第一頁也 load 得慢，怎樣解決，ws 有幫助？」）：查證病根三個——(1) 派工一幀一個：pump 每幀行一次、間隔門每派一個就重置，24 格要 1.2–1.44 秒先派得晒（35ms 間隔從來冇達到）；(2) 背景食畫面透支：背景 1m 同畫面共用 168 透支，冷啟動後 bucket 俾背景抽到 -147，翻頁/刷新派工率跌到 refill 14/s÷21≈0.67 幣/秒，一頁幾十秒；(3) 周期 REST 刷新：每支蠟燭轉 bar 就 24×21 weight 重攞，1m TF 持續約 8.4 weight/秒，佔 refill 一大半。修法：派工改 start credit（間隔係速率唔係一幀上限，12ms 間隔 24 格約 0.28 秒派晒、12 併發兩波 round trip）；背景唔再掂畫面透支、只用 336 reserve 以上盈餘（reserve+透支=504=一整頁 Wall burst，翻頁永遠即刻派得晒），畫面有嘢排隊嗰陣背景完全唔派工（唔再食 3/12 併發位）；開機唔等 meta 落地先排第一頁蠟燭，同 meta 平行，DB 緩存照舊即刻出畫面。**WS 幫到邊度**：可見 24 格加訂 HL WS `candle`（跟翻頁/TF 走，連同 allMids+activeAssetCtx 共 49 個訂閱，唔全市場訂），形成中 bar 同轉 bar 即推、零 REST weight，周期 REST 刷新取消，REST 只做首次補歷史窗口＋每幣最多 10 分鐘一次修復缺口（1m TF 由約 8.4 weight/秒降到約 0.84/秒）；**幫唔到邊度**：歷史蠟燭 WS 俾唔到（訂閱只推當前/新 bar），冷啟動/翻去未緩存頁嘅 24×21=504 weight 歷史窗口照舊要 REST 一次，排名宇宙/meta 照舊 REST。16 weight/秒上限（960/分鐘、預留 240/分鐘俾同機 HL 網頁/app）完全不變，冇借爆發。
+- **修「重開會失去回應」**（2.10.48 push/release 後用戶回報）：VM 用暖 DB（細 DB 同 1.71M 行/194MB 大 DB、離線同 live）連續重開重現唔到卡死（frame 約 1.4–1.8ms），所以唔扮搵到單一真兇；但查證到一組重開路徑真缺陷，全部修好：(1) **SQLite busy_timeout 從來冇 set（預設 0）**——prune 每次開機用全表 ROW_NUMBER window scan（大 DB 實測 1m scan 0.26 秒、全表 scan 1.84 秒，仲要一次過刪最多約 1.5M 行，寫鎖持足全程），期間 writer 寫蠟燭、layout/settings/markets/rank 保存全部靜默失敗；重開撞正寫鎖連 `Db::open` 嘅 DDL 都失敗，app 跌去 temp DB、writer 線程成個 session 死咗。修法：每條連線 set busy_timeout（UI 250ms 上限、背景 writer/prune 10 秒排隊唔丟寫入）、暖 DB 撞鎖 open 照成功（schema 已存在就唔當失敗）、prune 改逐 series index 探針＋5,000 行分批刪（批與批之間放鎖）、延遲 15 秒先行兼每日最多一次（`last_prune_ms` gate，多數重開完全唔 prune）；(2) **UI 線程唔再 inline 寫 DB**：layout 保存、markets snapshot、rank snapshot/trigger 全部搬去背景 writer 線程（同蠟燭 upsert 一條 trunk），poll 訊息每幀預算改時間制（>6ms 即讓幀，唔再等夠 4 條訊息）；(3) **降級出畫面**：renderer pending-marker——上次運行未出到第一幀就死/被殺（wgpu/driver 初始化卡死正係咁嘅樣），今次自動改用另一 renderer（wgpu↔glow）開，唔重複卡同一處；layout 還原加 NaN 守衛；(4) **分段 startup log＋watchdog**：log 每行帶 +elapsed ms，逐段記錄 layout/App::new/cache/rank history/first frame/first meta/backfill/prune/writer，watchdog 喺 20 秒冇第一幀或幀停滯 >10 秒時寫入 log——下次真機再卡，一睇 log 就知卡喺邊段。行為不變：數據、排隊 16 weight/秒、WS 訂閱照舊。
+- **冷機啟動最快**（「一開始冷機啓動如何最快」＋「冷機啟動，失去回應最常見」）：分段 log 量度（VM、fresh DB、非 Win11 真機）顯示冷啟動最慢係網絡段——meta 落地約 0.7–1.4 秒、24 格歷史蠟燭 504 weight 兩波 RTT——本地段（DB 建立/設定/緩存）只係毫秒級，字體約 10–100ms，wgpu 初始化 0.15–0.69 秒。壓縮方法唔借爆發、唔破 16 weight/秒同預留 240/分鐘：(1) 第一 meta 請求同 WS trunk 連線喺開窗前已經 spawn，同 wgpu 初始化平行（同一請求、同一 weight，只係早啲開始）；(2) 可見格併發 12→24，一波 RTT 填滿第一頁（504 weight 不變，初始 token bucket 520 本來就夠，唔使等 refill）；(3) rank history（暖 DB 約 123k 行、UI 線程約 112ms）搬背景載入；(4) main 開嘅 DB 連線直接交俾 App 重用，唔再關閉觸發 WAL checkpoint 卡住開窗前 UI 線程（大 DB 實測約 130ms）；(5) 更新檢查延遲 15 秒、prune 延遲兼每日一次，冷啟動唔同第一頁爭資源。VM 實測冷啟動（fresh DB 到第一頁 24 格齊＋截圖就緒）：2.10.48 約 5.0–9.2 秒、2.10.49 約 3.2–3.4 秒；暖大 DB（194MB）第一幀約 238ms、緩存即出齊 24 格。硬下限：meta 一次 RTT＋歷史窗口 REST 504 weight 一波 RTT（WS 只推當前 bar，歷史俾唔到），呢段快慢由網絡決定，唔靠借 weight 壓縮。
+- **Wall 格唔再顯示「載入緊…」**（「不想看見」）：未有蠟燭嘅格只出靜默骨架——抬頭照出真幣名/價（meta 或緩存），圖表區淡色格線空框，唔出文字、唔閃爍、唔用假數據；有緩存即出緩存圖，數據到即刻換上。**未驗證**：Win11 真機重開要用戶實測；如果再出現失去回應，請保留 exe 旁邊 `hyperliquid-terminal.log` 最後幾行俾我哋定位。
 
 ## 功能
 

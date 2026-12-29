@@ -26,8 +26,13 @@ fn agent() -> &'static ureq::Agent {
 
 fn build_agent() -> ureq::Agent {
     let mut builder = ureq::AgentBuilder::new()
-        .max_idle_connections(16)
-        .max_idle_connections_per_host(14)
+        // Pool sized for the 24-wide visible lane
+        // (2.10.49 cold start): one full Wall page of
+        // keep-alive connections, so the second page /
+        // refresh reuses TLS sessions instead of
+        // re-handshaking.
+        .max_idle_connections(32)
+        .max_idle_connections_per_host(26)
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(20))
         .user_agent("HyperliquidTerminal/2.9");

@@ -314,13 +314,28 @@ impl App {
                         skel,
                     );
                 }
-                painter.text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    texts.loading,
-                    egui::FontId::proportional(13.0),
-                    pal.muted,
+                // No loading text (2.10.49, user:
+                // 「不想看見」載入緊…): shimmer skeleton
+                // bars above plus a faint empty-chart
+                // grid below; real cells replace this
+                // the moment meta/cache lands.
+                let grid = egui::Color32::from_rgba_unmultiplied(
+                    pal.muted.r(), pal.muted.g(), pal.muted.b(), 36,
                 );
+                let chart_top = inner.top() + 64.0;
+                let chart_bottom = inner.bottom() - 14.0;
+                if chart_bottom > chart_top + 12.0 {
+                    for frac in [0.25f32, 0.5, 0.75] {
+                        let y = chart_top + (chart_bottom - chart_top) * frac;
+                        painter.line_segment(
+                            [
+                                Pos2::new(inner.left(), y),
+                                Pos2::new(inner.right(), y),
+                            ],
+                            egui::Stroke::new(1.0_f32, grid),
+                        );
+                    }
+                }
             }
         }
         // Note strip (2.8.1) + Wall pager (2.10.40): the

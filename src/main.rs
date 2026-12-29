@@ -303,6 +303,10 @@ pub(crate) struct App {
     pub(crate) frame_ms_peak: f32,
     pub(crate) last_single_visible: usize,
     pub(crate) poll_backlog: bool,
+    /// Cold-start stage log latch (2.10.49): first
+    /// moment the visible Wall page has candles for
+    /// every cell (cache or REST), logged once.
+    pub(crate) wall_complete_logged: bool,
     pub(crate) saved_at: Option<Instant>,
     /// Settings-page draft (2.9.17): staged edits, applied
     /// only on Hold to confirm; leaving the page discards it.
@@ -401,8 +405,10 @@ pub(crate) struct App {
     pub(crate) rank_triggers: HashMap<String, i64>,
     pub(crate) rank_trigger_saved_at: Option<Instant>,
     /// Background SQLite writer: candle upserts (incl. 5000-row
-    /// history) never block the UI thread.
-    pub(crate) db_writer: Sender<(String, String, Vec<Candle>)>,
+    /// history) and every periodic UI write (layout,
+    /// markets snapshot, rank snapshot/triggers, 2.10.49)
+    /// never block the UI thread.
+    pub(crate) db_writer: Sender<DbWrite>,
     pub(crate) pending_focus_coin: Option<String>,
     // wall grid paging (G cycles 24 -> 1 -> 2x2 -> 2x4)
     pub(crate) grid_page: usize,
@@ -619,17 +625,35 @@ pub(crate) fn open_hl_page(coin: &str) {
 }
 
 pub(crate) fn main() -> eframe::Result<()> {
+    let _ = process_start();
     install_panic_hook();
     startup_log(&format!("start v{} pid={}", env!("CARGO_PKG_VERSION"), std::process::id()));
+    spawn_watchdog();
     update::cleanup_old(); // leftover .old exe from a self-update
     // Layout memory (2.8): restore last window rect from DB,
     // clamped into a visible range; env SIZE still wins.
+    // Bounded (2.10.49): Db::open busy_timeout caps this
+    // pre-window stage at ~2s even if a previous
+    // instance still holds the write lock, and failure
+    // just means the default rect -- never a hang.
     let (mut win_pos, mut win_size) = (None, [1440.0f32, 900.0f32]);
-    if env_override("SIZE").is_none() {
+    // Scope guess for the cold-start meta prefetch
+    // (2.10.49): same resolution App::new uses
+    // (layout_scope, else default_scope, else HL).
+    let mut scope_guess = Scope::Hl;
+    let mut startup_db: Option<Db> = None;
+    {
         let db_path = env_override("DB")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(default_db_path);
-        if let Ok(db) = Db::open(db_path) {
+        match Db::open(db_path.clone()) {
+            Ok(db) => {
+            scope_guess = db
+                .get_setting("layout_scope")
+                .or_else(|| db.get_setting("default_scope"))
+                .map(|v| Scope::from_key(&v))
+                .unwrap_or(Scope::Hl);
+            if env_override("SIZE").is_none() {
             let getf = |k: &str| {
                 db.get_setting(k)
                     .and_then(|v| v.parse::<f32>().ok())
@@ -641,8 +665,68 @@ pub(crate) fn main() -> eframe::Result<()> {
                 getf("layout_h"),
             ) {
                 let (x, y, w, h) = clamp_window(x, y, w, h);
-                win_pos = Some([x, y]);
-                win_size = [w, h];
+                // NaN guard (2.10.49): a corrupt layout
+                // value parses as NaN and clamp passes it
+                // through; a NaN viewport can wedge
+                // window creation. Finite or default.
+                if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() {
+                    win_pos = Some([x, y]);
+                    win_size = [w, h];
+                }
+            }
+            }
+            startup_log(&format!(
+                "layout stage done: pos={:?} size={:?} scope={}",
+                win_pos, win_size, scope_guess.key()
+            ));
+            // Keep the connection for App::new (2.10.49):
+            // closing it here checkpointed the WAL on
+            // the pre-window UI thread and App::new paid
+            // a second open.
+            startup_db = Some(db);
+            }
+            Err(e) => startup_log(&format!(
+                "layout db open FAILED ({e}) at {}; default rect",
+                db_path.display()
+            )),
+        }
+    }
+    // Cold-start prefetch (2.10.49): first meta fetch +
+    // WS trunk connect start NOW, overlapping wgpu init
+    // in run_native instead of serialising behind it.
+    // Same requests, same weight budget -- only earlier.
+    // Offline previews skip it so shots stay frozen.
+    let prefetch: std::sync::Arc<std::sync::Mutex<Option<StartupBundle>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Some(StartupBundle {
+            db: startup_db,
+            prefetch: None,
+        })));
+    if env_override("SHOT_OFFLINE").as_deref() != Some("1") {
+        let (tx, rx) = channel::<Msg>();
+        let (ctl_tx, ctl_rx) = channel::<(Vec<String>, String)>();
+        let trunk_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        ws::spawn_trunk(tx.clone(), trunk_gen.clone(), 1, ctl_rx);
+        {
+            let txm = tx.clone();
+            let scope = scope_guess;
+            std::thread::spawn(move || {
+                let result = api::fetch_ranking_and_ticker(scope, true);
+                let _ = txm.send(Msg::Meta { gen: 1, scope, result });
+            });
+        }
+        startup_log(&format!(
+            "cold prefetch spawned: meta scope={} + ws trunk",
+            scope_guess.key()
+        ));
+        if let Ok(mut slot) = prefetch.lock() {
+            if let Some(bundle) = slot.as_mut() {
+                bundle.prefetch = Some(Prefetch {
+                    tx,
+                    rx,
+                    scope: scope_guess,
+                    ws_trunk_ctl: ctl_tx,
+                    ws_trunk_gen: trunk_gen,
+                });
             }
         }
     }
@@ -678,8 +762,35 @@ pub(crate) fn main() -> eframe::Result<()> {
     if let Some(pos) = win_pos {
         viewport = viewport.with_position(pos);
     }
+    // Renderer choice (2.10.49): env override wins;
+    // otherwise the pending-marker decides -- if the
+    // previous run never reached first paint on wgpu
+    // (init hang/crash, killed as "not responding"),
+    // start on glow this time instead of repeating the
+    // hang, and vice versa. Proven "-ok" keeps wgpu.
+    let env_renderer = env_override("RENDERER");
+    let use_glow = match env_renderer.as_deref() {
+        Some("glow") => true,
+        Some(_) => false,
+        None => match renderer_marker_read().as_deref() {
+            Some("wgpu-pending") => {
+                startup_log("previous run never reached first frame on wgpu; starting on glow");
+                true
+            }
+            Some("glow-pending") => {
+                startup_log("previous run never reached first frame on glow; starting on wgpu");
+                false
+            }
+            _ => false,
+        },
+    };
+    let renderer_name: &'static str = if use_glow { "glow" } else { "wgpu" };
+    set_renderer_name(renderer_name);
+    if env_renderer.is_none() {
+        renderer_marker_write(&format!("{renderer_name}-pending"));
+    }
     let options = eframe::NativeOptions {
-        renderer: if env_override("RENDERER").as_deref() == Some("glow") {
+        renderer: if use_glow {
             eframe::Renderer::Glow
         } else {
             eframe::Renderer::Wgpu
@@ -687,26 +798,31 @@ pub(crate) fn main() -> eframe::Result<()> {
         viewport,
         ..Default::default()
     };
-    RENDERER_GLOW.store(
-        env_override("RENDERER").as_deref() == Some("glow"),
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    startup_log("run_native wgpu...");
+    RENDERER_GLOW.store(use_glow, std::sync::atomic::Ordering::Relaxed);
+    startup_log(&format!("run_native {renderer_name}..."));
+    let prefetch_first = prefetch.clone();
     let result = eframe::run_native(
         "Hyperliquid Terminal",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+        Box::new(move |cc| {
+            let bundle = prefetch_first.lock().ok().and_then(|mut slot| slot.take());
+            Ok(Box::new(App::new(cc, bundle)))
+        }),
     );
     match &result {
-        Ok(()) => startup_log("run_native exited ok"),
+        Ok(()) => startup_log(&format!("run_native {renderer_name} exited ok")),
         Err(e) => {
             RENDERER_GLOW.store(true, std::sync::atomic::Ordering::Relaxed);
-            startup_log(&format!("run_native wgpu FAILED: {e}; retrying with glow"))
+            startup_log(&format!(
+                "run_native {renderer_name} FAILED: {e}; retrying with glow"
+            ))
         }
     }
-    if result.is_err() && env_override("RENDERER").is_none() {
+    if result.is_err() && env_renderer.is_none() && !use_glow {
         // GPU/driver init failure must not be a silent no-start:
         // retry once on the OpenGL (glow) renderer.
+        set_renderer_name("glow");
+        renderer_marker_write("glow-pending");
         let mut viewport2 = egui::ViewportBuilder::default()
             .with_icon(app_icon.clone())
             .with_title("Hyperliquid Terminal")
@@ -721,10 +837,14 @@ pub(crate) fn main() -> eframe::Result<()> {
             viewport: viewport2,
             ..Default::default()
         };
+        let prefetch_retry = prefetch.clone();
         let result2 = eframe::run_native(
             "Hyperliquid Terminal",
             options2,
-            Box::new(|cc| Ok(Box::new(App::new(cc)))),
+            Box::new(move |cc| {
+                let bundle = prefetch_retry.lock().ok().and_then(|mut slot| slot.take());
+                Ok(Box::new(App::new(cc, bundle)))
+            }),
         );
         match &result2 {
             Ok(()) => startup_log("run_native glow exited ok"),

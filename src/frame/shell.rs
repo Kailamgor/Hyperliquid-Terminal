@@ -31,17 +31,23 @@ impl App {
                 );
                 if layout != self.last_layout {
                     self.last_layout = layout;
-                    self.db.set_setting("layout_x", &format!("{:.0}", rect.min.x));
-                    self.db.set_setting("layout_y", &format!("{:.0}", rect.min.y));
-                    self.db.set_setting("layout_w", &format!("{:.0}", rect.width()));
-                    self.db.set_setting("layout_h", &format!("{:.0}", rect.height()));
-                    self.db.set_setting("layout_view", view_key);
-                    self.db.set_setting("layout_scope", self.scope.key());
-                    self.db.set_setting("layout_tf", &self.tf.clone());
-                    self.db.set_setting(
-                        "layout_watch_tab",
-                        if self.list_watch_tab { "1" } else { "0" },
-                    );
+                    // Writer thread (2.10.49): 8 inline
+                    // set_setting writes on the UI thread
+                    // could each wait on a background
+                    // writer's lock; now they queue.
+                    let _ = self.db_writer.send(DbWrite::Settings(vec![
+                        ("layout_x".to_string(), format!("{:.0}", rect.min.x)),
+                        ("layout_y".to_string(), format!("{:.0}", rect.min.y)),
+                        ("layout_w".to_string(), format!("{:.0}", rect.width())),
+                        ("layout_h".to_string(), format!("{:.0}", rect.height())),
+                        ("layout_view".to_string(), view_key.to_string()),
+                        ("layout_scope".to_string(), self.scope.key().to_string()),
+                        ("layout_tf".to_string(), self.tf.clone()),
+                        (
+                            "layout_watch_tab".to_string(),
+                            if self.list_watch_tab { "1" } else { "0" }.to_string(),
+                        ),
+                    ]));
                 }
             }
         }
@@ -51,7 +57,10 @@ impl App {
         let vis = clamp_points(self.chart_view.visible);
         if self.last_single_visible != vis {
             if self.last_single_visible != 0 {
-                self.db.set_setting("single_visible", &vis.to_string());
+                let _ = self.db_writer.send(DbWrite::Settings(vec![(
+                    "single_visible".to_string(),
+                    vis.to_string(),
+                )]));
             }
             self.last_single_visible = vis;
         }

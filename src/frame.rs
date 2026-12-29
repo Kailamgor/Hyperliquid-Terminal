@@ -29,6 +29,10 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Heartbeat for the watchdog + renderer marker
+        // (2.10.49): first frame proves the renderer and
+        // App::new both completed.
+        note_frame(self.frames + 1);
         let (pal, texts, live, frame_start) = self.frame_prelude(ctx);
         self.frame_keyboard(ctx);
         self.frame_persist_layout(ctx);

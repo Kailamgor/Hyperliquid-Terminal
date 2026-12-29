@@ -114,12 +114,33 @@ pub fn default_db_path() -> PathBuf {
 impl Db {
     pub fn open(path: PathBuf) -> Result<Db, String> {
         let mut conn = Connection::open(&path).map_err(|e| e.to_string())?;
-        conn.execute_batch(
+        // Restart hardening (2.10.49, "重開會失去回應"):
+        // busy_timeout was never set, so it defaulted to
+        // 0 -- any write (or the DDL below) that met
+        // another connection's write lock failed
+        // instantly and silently. On restart that meant
+        // Db::open itself could fail under the previous
+        // instance's prune/writer lock (App fell back to
+        // a temp DB, the writer thread died for the
+        // whole session, candle/layout/settings writes
+        // were dropped). 2s covers the open/DDL phase;
+        // callers then set their own budget (UI 250ms
+        // so a frame can never stall long, writer/prune
+        // 10s so background writes queue instead of
+        // dropping).
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(2000));
+        // Pragmas best-effort: journal_mode=WAL on an
+        // already-WAL DB still wants a brief exclusive
+        // lock and can report busy under another writer;
+        // that must not fail the open.
+        let _ = conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA cache_size=-8000;
-             PRAGMA temp_store=MEMORY;
-             CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+             PRAGMA temp_store=MEMORY;",
+        );
+        let ddl = conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
              -- 2.2 slim-down: ranking history is gone. Dropping the old
              -- table (and its index) migrates pre-2.2 databases in place;
              -- candles/settings are untouched.
@@ -131,10 +152,42 @@ impl Db {
                  PRIMARY KEY(ts, coin));
              CREATE INDEX IF NOT EXISTS idx_rank_history_ts
                  ON rank_history(ts);",
-        )
-        .map_err(|e| e.to_string())?;
+        );
+        if let Err(e) = ddl {
+            // Warm DB under another writer's lock: the
+            // schema already exists, so the failed DDL
+            // changed nothing and the connection is
+            // fully usable (WAL reads never block, writes
+            // queue on busy_timeout). Only a genuinely
+            // missing schema is fatal.
+            let schema_ready = Self::object_exists(&conn, "table", "settings")
+                && Self::object_exists(&conn, "table", "candles");
+            if !schema_ready {
+                return Err(e.to_string());
+            }
+        }
         Self::migrate_candles_venue(&mut conn)?;
         Ok(Db { conn, path })
+    }
+
+    fn object_exists(conn: &Connection, kind: &str, name: &str) -> bool {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type=?1 AND name=?2",
+            params![kind, name],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    /// Per-connection busy budget after open (2.10.49):
+    /// UI connection short (a frame must never wait on
+    /// a background writer), background connections
+    /// long (their writes queue instead of dropping).
+    pub fn set_busy_timeout_ms(&self, ms: u64) {
+        let _ = self
+            .conn
+            .busy_timeout(std::time::Duration::from_millis(ms));
     }
 
     /// Candles venue migration (2.10.42): create the venue-keyed
@@ -172,10 +225,16 @@ impl Db {
             cols.flatten().collect::<Vec<_>>().iter().any(|c| c == "venue")
         };
         if has_venue {
-            conn.execute_batch(
+            // Same busy tolerance as Db::open (2.10.49):
+            // index already present + another writer
+            // holding the lock = usable connection.
+            if let Err(e) = conn.execute_batch(
                 "CREATE INDEX IF NOT EXISTS idx_candles_ts ON candles(ts);",
-            )
-            .map_err(|e| e.to_string())?;
+            ) {
+                if !Self::object_exists(conn, "index", "idx_candles_ts") {
+                    return Err(e.to_string());
+                }
+            }
             return Ok(());
         }
         let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -527,7 +586,8 @@ impl Db {
     /// Delete cached candles older than retention days, but always keep
     /// the newest 300 per (venue, coin, interval) so the Single Chart long
     /// window survives even at large TFs (300×1d is 300 days).
-    pub fn prune(&self, retention_days: i64, now_ms: i64) {
+    /// Returns rows deleted.
+    pub fn prune(&self, retention_days: i64, now_ms: i64) -> usize {
         // 3m is memory-only: drop any legacy rows even
         // under unlimited retention. Stored 1m (top-48
         // off-screen collection since 2.10.47, plus any
@@ -537,42 +597,131 @@ impl Db {
         // 1,440 bars/day/coin would grow the DB without
         // bound. Runs off the startup path (own
         // thread/connection in App::new).
-        let _ = self.conn.execute(
-            "DELETE FROM candles WHERE interval='3m'",
-            [],
-        );
+        //
+        // Restart hardening (2.10.49): the old prune ran
+        // ROW_NUMBER() window scans over every 1m row --
+        // and, once the DB matured past retention, over
+        // the WHOLE candles table -- inside single DELETE
+        // statements at every startup. Measured on a
+        // 1.71M-row / 194MB warm DB: 0.26s (1m scan) and
+        // 1.84s (full scan) just to count, with the write
+        // lock held for the scan plus the delete of up to
+        // ~1.5M rows in one transaction. With
+        // busy_timeout=0 every other connection's writes
+        // failed silently for that whole window (writer
+        // upserts, layout/settings/markets saves), and a
+        // reopen inside the window could fail Db::open
+        // outright. Now: per-series index probes find the
+        // keep-from ts (300th newest) and the oldest ts,
+        // deletes are PK range deletes in 5,000-row
+        // chunks with the lock released (and a short
+        // sleep) between chunks, so foreground writes
+        // interleave instead of dropping. Semantics are
+        // unchanged: delete ts < cutoff beyond the newest
+        // 300 per series; 1m cutoff is 24h, other TFs use
+        // retention (<=0 = unlimited, 2.9.19).
+        let mut deleted = 0usize;
+        // Legacy 3m rows, chunked like everything else.
+        loop {
+            let n = self
+                .conn
+                .execute(
+                    "DELETE FROM candles WHERE rowid IN (
+                         SELECT rowid FROM candles WHERE interval='3m' LIMIT 5000)",
+                    [],
+                )
+                .unwrap_or(0);
+            deleted += n;
+            if n < 5000 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let cutoff_1m = now_ms - ONE_MINUTE_KEEP_MS;
-        let _ = self.conn.execute(
-            "DELETE FROM candles WHERE interval='1m' AND ts<?1 AND rowid IN (
-                 SELECT rowid FROM (
-                     SELECT rowid, ROW_NUMBER() OVER (
-                         PARTITION BY venue, coin, interval ORDER BY ts DESC) AS rn
-                     FROM candles WHERE interval='1m')
-                 WHERE rn > 300)",
-            params![cutoff_1m],
-        );
-        if retention_days <= 0 {
-            return; // unlimited retention (2.9.19): keep the rest
+        let cutoff_ret = if retention_days > 0 {
+            now_ms - retention_days * 86_400_000
+        } else {
+            i64::MIN // unlimited: retention deletes nothing
+        };
+        // Series list via the PK prefix (skip-scan, no
+        // table scan), then two index probes per series.
+        let series: Vec<(String, String, String)> = {
+            let mut out = Vec::new();
+            if let Ok(mut stmt) = self.conn.prepare(
+                "SELECT venue, coin, interval FROM candles GROUP BY venue, coin, interval",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                }) {
+                    out.extend(rows.flatten());
+                }
+            }
+            out
+        };
+        for (venue, coin, interval) in series {
+            if interval == "3m" {
+                continue; // handled above
+            }
+            let cutoff = if interval == "1m" {
+                cutoff_1m.max(cutoff_ret)
+            } else {
+                cutoff_ret
+            };
+            if cutoff == i64::MIN {
+                continue;
+            }
+            // Oldest stored ts: nothing older than the
+            // cutoff = nothing to do for this series.
+            let oldest: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT MIN(ts) FROM candles
+                     WHERE venue=?1 AND coin=?2 AND interval=?3",
+                    params![venue, coin, interval],
+                    |r| r.get(0),
+                )
+                .unwrap_or(None);
+            if oldest.map(|o| o >= cutoff).unwrap_or(true) {
+                continue;
+            }
+            // Keep-from = ts of the 300th newest bar;
+            // rows strictly older are beyond the newest
+            // 300. Series with <=300 rows keep everything.
+            let keep_from: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT ts FROM candles
+                     WHERE venue=?1 AND coin=?2 AND interval=?3
+                     ORDER BY ts DESC LIMIT 1 OFFSET 299",
+                    params![venue, coin, interval],
+                    |r| r.get(0),
+                )
+                .ok();
+            let Some(keep_from) = keep_from else { continue };
+            let bound = cutoff.min(keep_from);
+            loop {
+                let n = self
+                    .conn
+                    .execute(
+                        "DELETE FROM candles WHERE rowid IN (
+                             SELECT rowid FROM candles
+                             WHERE venue=?1 AND coin=?2 AND interval=?3 AND ts<?4
+                             LIMIT 5000)",
+                        params![venue, coin, interval, bound],
+                    )
+                    .unwrap_or(0);
+                deleted += n;
+                if n < 5000 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         }
-        let cutoff = now_ms - retention_days * 86_400_000;
-        // Cheap early exit: nothing older than the cutoff (the common
-        // case) skips the full-table window-function scan entirely.
-        let oldest: Option<i64> = self
-            .conn
-            .query_row("SELECT MIN(ts) FROM candles", [], |r| r.get(0))
-            .unwrap_or(None);
-        if oldest.map(|o| o >= cutoff).unwrap_or(true) {
-            return;
-        }
-        let _ = self.conn.execute(
-            "DELETE FROM candles WHERE ts<?1 AND rowid IN (
-                 SELECT rowid FROM (
-                     SELECT rowid, ROW_NUMBER() OVER (
-                         PARTITION BY venue, coin, interval ORDER BY ts DESC) AS rn
-                     FROM candles)
-                 WHERE rn > 300)",
-            params![cutoff],
-        );
+        deleted
     }
 
     pub fn clear_market_data(&self) {
@@ -875,6 +1024,78 @@ mod tests {
         assert_eq!(db.load_rank_history(25 * hour).len(), 1);
         db.clear_market_data();
         assert!(db.load_rank_history(0).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.10.49 restart hardening: opening a warm DB
+    /// while another connection holds the write lock
+    /// (previous instance's prune/writer still active
+    /// during a reopen) must succeed and read fine --
+    /// before this, the DDL batch failed with
+    /// "database is locked" (busy_timeout defaulted to
+    /// 0), App fell back to a temp DB and the writer
+    /// thread died for the session.
+    #[test]
+    fn open_under_write_lock_succeeds_on_warm_db() {
+        let dir = temp_dir("lockopen");
+        let path = dir.join("t.db");
+        {
+            let mut db = Db::open(path.clone()).unwrap();
+            db.set_setting("lang", "en");
+            db.upsert_candles(
+                "BTC",
+                "15m",
+                &[Candle { ts: 1000, open: 1.0, high: 2.0, low: 0.5, close: 1.5, volume: 10.0 }],
+            );
+        }
+        // Holder connection: open write transaction.
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE; INSERT INTO settings VALUES('x','1')").unwrap();
+        let db = Db::open(path.clone()).expect("warm open under write lock");
+        assert_eq!(db.get_setting("lang").as_deref(), Some("en"));
+        assert_eq!(db.candle_count(), 1);
+        drop(db);
+        holder.execute_batch("ROLLBACK").unwrap();
+        drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.10.49 chunked prune: same semantics as the old
+    /// window-scan prune (newest 300 per series always
+    /// kept, 1m capped at 24h, 3m dropped, unlimited
+    /// retention keeps other TFs) across chunk
+    /// boundaries (>5,000 deletable rows in one series).
+    #[test]
+    fn prune_chunked_keeps_newest_300_across_chunks() {
+        let dir = temp_dir("prunechunk");
+        let mut db = Db::open(dir.join("t.db")).unwrap();
+        let day = 86_400_000i64;
+        let now = 400 * day;
+        // 6,000 old 15m bars: retention 180d deletes all
+        // but the newest 300, in two chunks.
+        let many: Vec<Candle> = (0..6000)
+            .map(|i| Candle {
+                ts: i * 900_000,
+                open: 1.0, high: 1.0, low: 1.0, close: 1.0, volume: 1.0,
+            })
+            .collect();
+        db.upsert_candles("BTC", "15m", &many);
+        // Fresh 15m series inside retention: untouched.
+        let fresh: Vec<Candle> = (0..400)
+            .map(|i| Candle {
+                ts: now - (400 - i) * 900_000,
+                open: 1.0, high: 1.0, low: 1.0, close: 1.0, volume: 1.0,
+            })
+            .collect();
+        db.upsert_candles("ETH", "15m", &fresh);
+        let deleted = db.prune(180, now);
+        assert_eq!(deleted, 5700);
+        assert_eq!(db.load_candles("BTC", "15m", 7000).len(), 300);
+        assert_eq!(db.load_candles("ETH", "15m", 7000).len(), 400);
+        // Unlimited retention: old 15m rows stay.
+        let deleted = db.prune(0, now + 400 * day);
+        assert_eq!(deleted, 0);
+        assert_eq!(db.load_candles("BTC", "15m", 7000).len(), 300);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

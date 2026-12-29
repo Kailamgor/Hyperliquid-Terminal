@@ -4,22 +4,46 @@
 use crate::*;
 
 impl App {
-    pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> App {
+    pub(crate) fn new(
+        cc: &eframe::CreationContext<'_>,
+        bundle: Option<StartupBundle>,
+    ) -> App {
+        startup_log("App::new begin");
         load_cjk_font(&cc.egui_ctx);
+        startup_log("font loaded");
+        let (bundle_db, prefetch) = match bundle {
+            Some(b) => (b.db, b.prefetch),
+            None => (None, None),
+        };
         let db_path = env_override("DB")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(default_db_path);
-        let mut db = match Db::open(db_path.clone()) {
-            Ok(db) => { startup_log(&format!("db open ok: {}", db_path.display())); db }
-            Err(e) => {
-                // Never die silently on a locked/corrupt DB: log it
-                // and fall back to a fresh DB in the temp dir.
-                startup_log(&format!("db open FAILED ({e}) at {}; falling back to temp db", db_path.display()));
-                let fallback = std::env::temp_dir().join("hyperliquid-terminal-fallback.db");
-                Db::open(fallback).expect("open fallback sqlite db")
+        // Reuse main's connection when present (2.10.49):
+        // no second open, no WAL checkpoint stall.
+        let mut db = match bundle_db {
+            Some(db) => {
+                startup_log(&format!("db reused from main: {}", db.path.display()));
+                db
             }
+            None => match Db::open(db_path.clone()) {
+                Ok(db) => { startup_log(&format!("db open ok: {}", db_path.display())); db }
+                Err(e) => {
+                    // Never die silently on a locked/corrupt DB: log it
+                    // and fall back to a fresh DB in the temp dir.
+                    startup_log(&format!("db open FAILED ({e}) at {}; falling back to temp db", db_path.display()));
+                    let fallback = std::env::temp_dir().join("hyperliquid-terminal-fallback.db");
+                    Db::open(fallback).expect("open fallback sqlite db")
+                }
+            },
         };
+        // UI connection busy budget (2.10.49): reads in
+        // WAL never block; the few remaining inline
+        // writes (settings save on user action) may wait
+        // at most 250ms on a background writer -- a frame
+        // can never stall into "not responding" on DB.
+        db.set_busy_timeout_ms(250);
         let mut settings = Settings::load(&db);
+        startup_log("settings loaded");
         // Dev/preview overrides (not persisted): HLTERMINAL_THEME=
         // light|dark, HLTERMINAL_CHART=candle|line (HLWALL_* legacy ok).
         match env_override("THEME").as_deref() {
@@ -48,14 +72,52 @@ impl App {
         if let Some(v) = env_override("GRID") {
             settings.grid_mode = GridMode::from_key(&v);
         }
-        // Prune off the startup path: own connection on a thread, so
-        // first paint never waits on a 180-day table scan.
+        // Prune off the startup path (2.10.49 restart
+        // hardening): own connection on a thread, delayed
+        // 15s so it never competes with first paint /
+        // first-page writes, gated to once per ~20h via
+        // the last_prune_ms setting (most restarts prune
+        // nothing at all), chunked deletes with the write
+        // lock released between chunks, and open retried
+        // instead of silently dying under a lock. First
+        // paint never waits on it; failure only means the
+        // next launch tries again.
         {
             let (path, days) = (db.path.clone(), settings.retention_days);
             std::thread::spawn(move || {
-                if let Ok(bg) = Db::open(path) {
-                    bg.prune(days, now_ms());
+                std::thread::sleep(Duration::from_secs(15));
+                let mut bg = None;
+                for attempt in 0..15 {
+                    match Db::open(path.clone()) {
+                        Ok(opened) => {
+                            bg = Some(opened);
+                            break;
+                        }
+                        Err(e) => {
+                            if attempt == 14 {
+                                startup_log(&format!("prune db open FAILED after retries: {e}"));
+                            }
+                            std::thread::sleep(Duration::from_secs(2));
+                        }
+                    }
                 }
+                let Some(bg) = bg else { return };
+                bg.set_busy_timeout_ms(10_000);
+                let last_prune = bg
+                    .get_setting("last_prune_ms")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(0);
+                if now_ms() - last_prune < 20 * 3_600_000 {
+                    startup_log("prune skipped (ran within 20h)");
+                    return;
+                }
+                let started = Instant::now();
+                let deleted = bg.prune(days, now_ms());
+                bg.set_setting("last_prune_ms", &now_ms().to_string());
+                startup_log(&format!(
+                    "prune done: {deleted} rows in {}ms",
+                    started.elapsed().as_millis()
+                ));
             });
         }
         // Layout memory (2.8): last scope/TF/view/tab restore;
@@ -90,25 +152,115 @@ impl App {
         let markets = db.load_last_markets(scope);
         let coins: Vec<String> = markets.iter().take(WALL_COUNT).map(|m| m.coin.clone()).collect();
         let candles = db.load_candles_batch(&coins, &tf, settings.points);
-        let (tx, rx) = channel();
-        // Self-update (2.9.19): one quiet check at startup so the
-        // version button can badge a new release, Tailscale-style.
-        // Any HLTERMINAL_UPDATE preview state suppresses the
+        startup_log(&format!(
+            "cache loaded: {} markets, {} candle series",
+            markets.len(),
+            candles.len()
+        ));
+        // Cold-start prefetch adoption (2.10.49): main
+        // already spawned the first meta fetch + WS
+        // trunk before run_native; adopt their channel.
+        // meta_in_flight only when the guessed scope
+        // matches -- a mismatch reply is discarded by
+        // the gen/scope gate and frame_prelude requests
+        // fresh immediately.
+        let (tx, rx, prefetch_meta_in_flight, prefetch_trunk) = match prefetch {
+            Some(p) => {
+                let in_flight = p.scope == scope;
+                startup_log(&format!(
+                    "prefetch adopted: meta_in_flight={in_flight} trunk=on"
+                ));
+                (p.tx, p.rx, in_flight, Some((p.ws_trunk_ctl, p.ws_trunk_gen)))
+            }
+            None => {
+                let (tx, rx) = channel();
+                (tx, rx, false, None)
+            }
+        };
+        // Self-update (2.9.19): one quiet check so the
+        // version button can badge a new release,
+        // Tailscale-style. Delayed 15s (2.10.49 cold
+        // start): GitHub DNS/TLS/JSON must not compete
+        // with the first meta/candle burst; the badge
+        // simply appears a few seconds later. Any
+        // HLTERMINAL_UPDATE preview state suppresses the
         // startup check so screenshots keep the faked state.
         if env_override("UPDATE").is_none() {
             let txu = tx.clone();
             std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(15));
                 let _ = txu.send(Msg::UpdateCheck(update::check_latest()));
             });
         }
-        let (db_writer, db_writer_rx) = channel::<(String, String, Vec<Candle>)>();
+        // Rank history off the startup path (2.10.49):
+        // background load, merged in poll_messages.
+        {
+            let path = db.path.clone();
+            let txr = tx.clone();
+            std::thread::spawn(move || {
+                if let Ok(rdb) = Db::open(path) {
+                    let hist = rdb.load_rank_history(
+                        now_ms()
+                            - hyperliquid_terminal::model::RANK_HISTORY_KEEP_MS,
+                    );
+                    let _ = txr.send(Msg::RankHistory(hist));
+                }
+            });
+        }
+        let (db_writer, db_writer_rx) = channel::<DbWrite>();
         {
             let path = db.path.clone();
             std::thread::spawn(move || {
-                if let Ok(mut wdb) = Db::open(path) {
-                    while let Ok((coin, tf, cs)) = db_writer_rx.recv() {
-                        if !cs.is_empty() {
-                            wdb.upsert_candles(&coin, &tf, &cs);
+                // Writer open retried (2.10.49): before
+                // this, one busy-lock failure at startup
+                // killed the writer for the whole session
+                // and every candle/settings write queued
+                // into a dead channel. Writes arriving
+                // during the retry wait in the channel.
+                let mut wdb = None;
+                for attempt in 0..30 {
+                    match Db::open(path.clone()) {
+                        Ok(opened) => {
+                            wdb = Some(opened);
+                            break;
+                        }
+                        Err(e) => {
+                            if attempt == 29 {
+                                startup_log(&format!(
+                                    "db writer open FAILED after retries: {e}; writes will queue undelivered"
+                                ));
+                            }
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                    }
+                }
+                let Some(mut wdb) = wdb else {
+                    // Drain forever so senders never block
+                    // or grow memory without bound... the
+                    // channel is unbounded, so just drop
+                    // messages as they arrive.
+                    while db_writer_rx.recv().is_ok() {}
+                    return;
+                };
+                wdb.set_busy_timeout_ms(10_000);
+                startup_log("db writer ready");
+                while let Ok(write) = db_writer_rx.recv() {
+                    match write {
+                        DbWrite::Candles(coin, tf, cs) => {
+                            if !cs.is_empty() {
+                                wdb.upsert_candles(&coin, &tf, &cs);
+                            }
+                        }
+                        DbWrite::Settings(pairs) => {
+                            for (k, v) in pairs {
+                                wdb.set_setting(&k, &v);
+                            }
+                        }
+                        DbWrite::Markets(scope, markets) => {
+                            wdb.save_last_markets(scope, &markets);
+                        }
+                        DbWrite::RankSnapshot { ts, ranks, keep_ms } => {
+                            wdb.save_rank_snapshot(ts, &ranks, keep_ms);
                         }
                     }
                 }
@@ -188,17 +340,14 @@ impl App {
             .get_setting("wall_rank_trigger_15m")
             .map(|text| hyperliquid_terminal::model::rank_trigger_parse(&text, now_ms()))
             .unwrap_or_default();
-        // Wall bubble rank history (2.10.43): restore the
-        // persisted full-market snapshots so the ~24h
-        // baseline survives restarts; first meta recomputes
-        // the deltas from them.
-        let rank_history: std::collections::VecDeque<_> = db
-            .load_rank_history(
-                now_ms()
-                    - hyperliquid_terminal::model::RANK_HISTORY_KEEP_MS,
-            )
-            .into_iter()
-            .collect();
+        // Wall bubble rank history (2.10.43): persisted
+        // snapshots restore the ~24h baseline across
+        // restarts. Loaded on a background thread since
+        // 2.10.49 (spawned above, merged in
+        // poll_messages) so first paint never waits on
+        // ~123k rows; starts empty here.
+        let rank_history: std::collections::VecDeque<(i64, HashMap<String, usize>)> =
+            std::collections::VecDeque::new();
         // Smart Money tracked addresses (2.10.42): DB-persisted,
         // empty by default -- no shipped/invented addresses.
         let smart_addresses = db
@@ -233,8 +382,13 @@ impl App {
             focus_candles: HashMap::new(),
             ws_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             ws_sub: None,
-            ws_trunk_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            ws_trunk_ctl: None,
+            ws_trunk_gen: prefetch_trunk
+                .as_ref()
+                .map(|(_, g)| g.clone())
+                .unwrap_or_else(|| {
+                    std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0))
+                }),
+            ws_trunk_ctl: prefetch_trunk.map(|(ctl, _)| ctl),
             ws_trunk_coins: Vec::new(),
             ws_trunk_tf: String::new(),
             ws_candle_at: HashMap::new(),
@@ -302,7 +456,7 @@ impl App {
             tx,
             rx,
             gen: 1,
-            meta_in_flight: false,
+            meta_in_flight: prefetch_meta_in_flight,
             candle_in_flight: 0,
             visible_in_flight: 0,
             history_in_flight: 0,
@@ -315,7 +469,11 @@ impl App {
             candle_queue: Vec::new(),
             candle_queued: HashSet::new(),
             candle_fetched_at: HashMap::new(),
-            last_meta_at: None,
+            last_meta_at: if prefetch_meta_in_flight {
+                Some(Instant::now())
+            } else {
+                None
+            },
             last_meta_ok: None,
             last_switch: Instant::now(),
             status_msg: String::new(),
@@ -325,6 +483,7 @@ impl App {
             frame_ms_peak: 0.0,
             last_single_visible: 0,
             poll_backlog: false,
+            wall_complete_logged: false,
             saved_at: None,
             settings_draft: None,
             settings_backup: None,
@@ -846,8 +1005,41 @@ impl App {
         if !app.markets.is_empty() {
             app.queue_wall_candles();
         }
+        startup_log(&format!(
+            "App::new done: view={:?} queued={} history_queued={}",
+            match app.view {
+                View::Wall => "wall",
+                View::Focus => "single",
+                View::List => "list",
+                View::Data => "data",
+                View::Smart => "smart",
+                View::Settings => "settings",
+            },
+            app.candle_queue.len(),
+            app.history_queue.len()
+        ));
         app
     }
 
+}
+
+/// Stop WS threads when the App goes away (2.10.49):
+/// on the wgpu->glow retry path the first App is
+/// dropped while its prefetch trunk thread would
+/// otherwise keep a connection (and reconnect loop)
+/// alive for the whole process, competing with the
+/// retry's trunk. Generation bumps end every WS loop
+/// at its next tick. Normal exit is unaffected
+/// (process ends right after).
+impl Drop for App {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.ws_trunk_gen.fetch_add(1, Relaxed);
+        self.ws_gen.fetch_add(1, Relaxed);
+        self.liq_gen.fetch_add(1, Relaxed);
+        for g in &self.of_ext_gen {
+            g.fetch_add(1, Relaxed);
+        }
+    }
 }
 

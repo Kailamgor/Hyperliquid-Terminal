@@ -358,15 +358,21 @@ pub fn rate_cooldown_secs(streak: u32) -> u64 {
 /// 20 + 1 per 60 returned candles and `metaAndAssetCtxs` costs
 /// 20. Concurrency therefore only hides round-trip latency: a
 /// 24-coin wall at 60 points costs 24*21 = 504 weight whether it
-/// flies 3-wide or 12-wide. Measured 2026-12-21 from this VM:
+/// flies 3-wide or 24-wide. Measured 2026-12-21 from this VM:
 /// 24x60-point wall at 8-wide/50ms took 2.72s, at 12-wide/35ms
 /// 1.81s, all 200s — latency, not weight, is what concurrency
-/// buys, and past ~12 the start ramp is already under one
-/// round trip. Background
+/// buys. Cold start (2.10.49, 「冷機啟動如何最快」): the
+/// visible lane flies the full 24-cell page in ONE
+/// round-trip wave instead of two at 12-wide -- same
+/// 504 weight, same token budget, same 16 weight/sec
+/// sustained guarantee (initial bucket 520 already
+/// covers the page; nothing is borrowed from the
+/// 240/min reserved for HL web/app). Start credit
+/// still paces starts at 12ms (~0.28s for 24). Background
 /// history may fly 3-wide silently behind it, spending
-/// only surplus above the reserve (2.10.45: 84 weight,
-/// inside the 16 weight/sec shared-IP guarantee).
-pub const VISIBLE_CANDLE_CONCURRENCY: usize = 12;
+/// only surplus above the reserve, inside the
+/// 16 weight/sec shared-IP guarantee.
+pub const VISIBLE_CANDLE_CONCURRENCY: usize = 24;
 /// Start spacing (2.10.48): 35ms was never achieved --
 /// the pump runs once per frame and the spacing gate
 /// reset on every dispatch, so starts were one per
@@ -380,7 +386,12 @@ pub const VISIBLE_CANDLE_CONCURRENCY: usize = 12;
 pub const VISIBLE_CANDLE_START_MS: u64 = 12;
 pub const HISTORY_CANDLE_CONCURRENCY: usize = 3;
 pub const HISTORY_CANDLE_START_MS: u64 = 150;
-pub const TOTAL_CANDLE_CONCURRENCY: usize = 12;
+/// Total in-flight cap = one full Wall page (2.10.49);
+/// background history only dispatches while the visible
+/// queue is empty, so this never lets background work
+/// crowd the screen -- it only stops unbounded socket
+/// growth across lanes.
+pub const TOTAL_CANDLE_CONCURRENCY: usize = 24;
 /// Shared-IP guarantee (2.10.45, Yip: "排隊到16 保障
 /// 電腦開 hl 可以不limited 就好"): the Terminal and the
 /// user's own Hyperliquid web/app on the same PC share
