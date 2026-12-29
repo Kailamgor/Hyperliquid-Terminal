@@ -90,8 +90,8 @@ impl App {
         }
         let zh = self.settings.lang == Lang::Zh;
         let rows: [(&str, &str, &str); 15] = [
-            ("↑↓←→", "多圖牆揀格（跨頁跟住）", "Wall: select cell (page follows)"),
-            ("PgUp/PgDn", "多圖牆翻頁（24格一頁）", "Wall: page 24 cells"),
+            ("↑↓←→", "多圖牆/漣漪格揀格（跨頁跟住）", "Wall/Ripple: select cell (page follows)"),
+            ("PgUp/PgDn", "多圖牆/漣漪格翻頁（24格一頁）", "Wall/Ripple: page 24 cells"),
             ("Enter", "入單圖", "Open Single"),
             ("T / Shift+T", "TF 轉換 / 反向（兩端停）", "TF step / back (ends stop)"),
             ("F", "單圖開關費率＋OI 卡", "Single: funding + OI card"),
@@ -99,8 +99,8 @@ impl App {
             ("打字母", "搜尋；功能鍵連打第二字搜尋", "Search; 2nd letter searches"),
             ("L / P", "多圖牆↔列表 / 自動滾動", "Wall/List / auto scroll"),
             ("Space / M", "Dock／Dashboard", "Dock / Dashboard"),
-            ("Tab / Shift+Tab", "切頁 Wall/List/Single/設定", "Cycle Wall/List/Single/Settings"),
-            ("F1–F4", "多圖牆/列表/單圖/設定", "Wall/List/Single/Settings"),
+            ("Tab / Shift+Tab", "切頁 多圖牆/漣漪格/列表/單圖/設定", "Cycle Wall/Grid Ripple/List/Single/Settings"),
+            ("F1–F5", "多圖牆/漣漪格/列表/單圖/設定", "Wall/Grid Ripple/List/Single/Settings"),
             ("+ / −", "折點 ±10（60–180）", "Points +/-10 (60-180)"),
             ("滾輪", "多圖牆折點上−10下+10 / 單圖縮放", "Wall points up-10/down+10 / zoom"),
             ("滾輪/側滾輪", "停留分區控制；單圖側鍵切幣", "Hover zone wheel; Single side-button coin"),

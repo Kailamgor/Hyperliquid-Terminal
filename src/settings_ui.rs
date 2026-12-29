@@ -775,7 +775,7 @@ fn hold_action_button(
 /// draft `s` and apply immediately (2.10.23); `confirmed`
 /// is always false (kept for the caller's shape). There is
 /// no bottom Back/Restore/Applied button row (2.10.26,
-/// Yip: 移除按鈕) -- leave via sidebar/Tab/F1-F4/Esc.
+/// Yip: 移除按鈕) -- leave via sidebar/Tab/F1-F5/Esc.
 pub fn draw(
     ui: &mut Ui,
     applied: &Settings,
@@ -833,7 +833,7 @@ fn draw_column(
     // Fixed title (not scrolled). No bottom button row
     // (2.10.26, Yip: 移除按鈕): immediate apply (2.10.23)
     // made Back/Restore/Applied-status redundant --
-    // edits save on edit, leaving is sidebar/Tab/F1-F4/Esc.
+    // edits save on edit, leaving is sidebar/Tab/F1-F5/Esc.
     // The cards scroll through the full remaining height.
     let confirmed = false;
     ui.heading(texts.settings);

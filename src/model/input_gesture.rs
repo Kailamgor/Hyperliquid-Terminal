@@ -93,14 +93,17 @@ pub fn esc_action(
 /// deliberately NOT in this list: it is pinned to the bottom of
 /// the sidebar (above language/theme) and never moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SidebarItem { Wall, List, Single, Mini }
+pub enum SidebarItem { Wall, Ripple, List, Single, Mini }
 impl SidebarItem {
-    pub const DEFAULT_ORDER: [SidebarItem; 4] = [
-        SidebarItem::Wall, SidebarItem::List, SidebarItem::Single,
-        SidebarItem::Mini,
+    // 2.10.51 (Yip: tab 2): Grid Ripple sits second --
+    // Wall / Grid Ripple / List / Single, Settings pinned
+    // bottom. F1..F5 follow this position order.
+    pub const DEFAULT_ORDER: [SidebarItem; 5] = [
+        SidebarItem::Wall, SidebarItem::Ripple, SidebarItem::List,
+        SidebarItem::Single, SidebarItem::Mini,
     ];
     pub fn key(self) -> &'static str {
-        match self { SidebarItem::Wall=>"wall", SidebarItem::List=>"list",
+        match self { SidebarItem::Wall=>"wall", SidebarItem::Ripple=>"ripple", SidebarItem::List=>"list",
             SidebarItem::Single=>"single", SidebarItem::Mini=>"mini" }
     }
     pub fn from_key(v:&str)->Option<SidebarItem>{
@@ -119,7 +122,16 @@ pub fn parse_sidebar_order(stored:&str)->Vec<SidebarItem>{
         }
     }
     for item in SidebarItem::DEFAULT_ORDER {
-        if !out.contains(&item) { out.push(item); }
+        if !out.contains(&item) {
+            // Grid Ripple (2.10.51) is tab 2 by the user's
+            // word: a stored pre-Ripple order gains it in
+            // second place, not appended after Single.
+            if item == SidebarItem::Ripple && !out.is_empty() {
+                out.insert(1.min(out.len()), item);
+            } else {
+                out.push(item);
+            }
+        }
     }
     out
 }
@@ -144,7 +156,7 @@ pub fn move_sidebar_item(order:&mut Vec<SidebarItem>, from:usize, to:usize){
 /// is pinned last). Shift+Tab walks backwards. Hold Tab
 /// shows the cheatsheet on every page, Settings included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TabPage { Wall, List, Single, Settings }
+pub enum TabPage { Wall, Ripple, List, Single, Settings }
 fn tab_pages(order: &[SidebarItem]) -> Vec<TabPage> {
     // Visual sidebar order: drag-ordered Wall/List/Single,
     // Settings last. Mini is not a page. Data / Smart
@@ -153,11 +165,12 @@ fn tab_pages(order: &[SidebarItem]) -> Vec<TabPage> {
     // nothing and never re-enter the cycle.
     let mut pages: Vec<TabPage> = order.iter().filter_map(|i| match i {
         SidebarItem::Wall => Some(TabPage::Wall),
+        SidebarItem::Ripple => Some(TabPage::Ripple),
         SidebarItem::List => Some(TabPage::List),
         SidebarItem::Single => Some(TabPage::Single),
         SidebarItem::Mini => None,
     }).collect();
-    for p in [TabPage::Wall, TabPage::List, TabPage::Single] {
+    for p in [TabPage::Wall, TabPage::Ripple, TabPage::List, TabPage::Single] {
         if !pages.contains(&p) { pages.push(p); }
     }
     pages.push(TabPage::Settings);
@@ -219,7 +232,7 @@ pub fn tab_step_page(order: &[SidebarItem], cur: TabPage, dir: i32) -> TabPage {
 /// Sidebar focus isolation (2.9.3): while sidebar focus is
 /// active only these keys act; every global shortcut (arrows
 /// left/right, 1-4, letters/search, function letters, Space,
-/// F1-F4) is swallowed so it cannot hit the page underneath.
+/// F1-F5) is swallowed so it cannot hit the page underneath.
 pub fn sidebar_focus_allows(key: &str) -> bool {
     matches!(key, "up" | "down" | "enter" | "tab" | "esc")
 }
@@ -439,10 +452,10 @@ mod tests {
     #[test]
     fn tab_cycles_sidebar_pages_directly() {
         let o = SidebarItem::DEFAULT_ORDER;
-        // Forward: Wall -> List -> Single -> Settings ->
-        // Wall (Ctrl+Esc cancelled 2.10.50; F4 / sidebar /
-        // hold Esc also open Settings).
-        assert_eq!(tab_cycle_page(&o, TabPage::Wall, 1), TabPage::List);
+        // Forward (2.10.51, tab 2): Wall -> Grid Ripple ->
+        // List -> Single -> Settings -> Wall.
+        assert_eq!(tab_cycle_page(&o, TabPage::Wall, 1), TabPage::Ripple);
+        assert_eq!(tab_cycle_page(&o, TabPage::Ripple, 1), TabPage::List);
         assert_eq!(tab_cycle_page(&o, TabPage::List, 1), TabPage::Single);
         assert_eq!(tab_cycle_page(&o, TabPage::Single, 1), TabPage::Settings);
         assert_eq!(tab_cycle_page(&o, TabPage::Settings, 1), TabPage::Wall);
@@ -450,15 +463,18 @@ mod tests {
         assert_eq!(tab_cycle_page(&o, TabPage::Wall, -1), TabPage::Settings);
         assert_eq!(tab_cycle_page(&o, TabPage::Settings, -1), TabPage::Single);
         assert_eq!(tab_cycle_page(&o, TabPage::Single, -1), TabPage::List);
+        assert_eq!(tab_cycle_page(&o, TabPage::List, -1), TabPage::Ripple);
+        assert_eq!(tab_cycle_page(&o, TabPage::Ripple, -1), TabPage::Wall);
         let mut p = TabPage::Wall;
-        for _ in 0..4 { p = tab_cycle_page(&o, p, 1); }
+        for _ in 0..5 { p = tab_cycle_page(&o, p, 1); }
         assert_eq!(p, TabPage::Wall);
         // User drag order is followed; Mini never enters the cycle.
         let custom = [SidebarItem::Single, SidebarItem::Mini,
-                      SidebarItem::Wall, SidebarItem::List];
+                      SidebarItem::Wall, SidebarItem::Ripple, SidebarItem::List];
         assert_eq!(tab_cycle_page(&custom, TabPage::Single, 1), TabPage::Wall);
         assert_eq!(tab_cycle_page(&custom, TabPage::List, 1), TabPage::Settings);
         assert_eq!(tab_cycle_page(&custom, TabPage::Wall, -1), TabPage::Single);
+        assert_eq!(tab_cycle_page(&custom, TabPage::Wall, 1), TabPage::Ripple);
     }
 
     #[test]
@@ -467,7 +483,9 @@ mod tests {
         let o = SidebarItem::DEFAULT_ORDER;
         assert_eq!(tab_step_page(&o, TabPage::Wall, -1), TabPage::Wall);
         assert_eq!(tab_step_page(&o, TabPage::Settings, 1), TabPage::Settings);
-        assert_eq!(tab_step_page(&o, TabPage::Wall, 1), TabPage::List);
+        assert_eq!(tab_step_page(&o, TabPage::Wall, 1), TabPage::Ripple);
+        assert_eq!(tab_step_page(&o, TabPage::Ripple, 1), TabPage::List);
+        assert_eq!(tab_step_page(&o, TabPage::Ripple, -1), TabPage::Wall);
         assert_eq!(tab_step_page(&o, TabPage::Settings, -1), TabPage::Single);
         // Grid stepped: 24 -> 1 -> 4 -> 8, both ends stop.
         assert_eq!(GridMode::Wall24.stepped(-1), GridMode::Wall24);
@@ -576,26 +594,28 @@ mod tests {
         assert_eq!(parse_sidebar_order(""), SidebarItem::DEFAULT_ORDER.to_vec());
         // legacy order with settings in the middle: settings drops
         // out (pinned bottom), the rest keeps the user's order
+        // Ripple (2.10.51) is inserted at tab 2 in a stored
+        // pre-Ripple order, the rest keeps the user's order.
         assert_eq!(parse_sidebar_order("list,wall,settings,shortcuts,mini"),
-            vec![SidebarItem::List,SidebarItem::Wall,SidebarItem::Mini,
-                 SidebarItem::Single]);
+            vec![SidebarItem::List,SidebarItem::Ripple,SidebarItem::Wall,
+                 SidebarItem::Mini,SidebarItem::Single]);
         // Removed pages (2.10.50): stored data/smart entries
         // drop out, never crash, never re-enter.
         assert_eq!(parse_sidebar_order("wall,data,smart,list"),
-            vec![SidebarItem::Wall,SidebarItem::List,
+            vec![SidebarItem::Wall,SidebarItem::Ripple,SidebarItem::List,
                  SidebarItem::Single,SidebarItem::Mini]);
         // junk + duplicates tolerated, nothing lost
         let o=parse_sidebar_order("junk,mini,mini,wall");
-        assert_eq!(o.len(),4);
+        assert_eq!(o.len(),5);
         assert_eq!(o[0],SidebarItem::Mini);
         assert_eq!(parse_sidebar_order(&sidebar_order_key(&o)),o);
         let mut o=SidebarItem::DEFAULT_ORDER.to_vec();
         move_sidebar_item(&mut o,0,2);
         assert_eq!(o[2],SidebarItem::Wall);
-        move_sidebar_item(&mut o,3,0);
+        move_sidebar_item(&mut o,4,0);
         assert_eq!(o[0],SidebarItem::Mini);
         move_sidebar_item(&mut o,99,0); // no panic
-        assert_eq!(o.len(),4);
+        assert_eq!(o.len(),5);
     }
     #[test]
     fn wall_cursor_arrows_wrap_and_cross_pages() {

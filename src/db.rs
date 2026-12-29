@@ -27,7 +27,7 @@
 //!       read flat). ~393 rows per snapshot, pruned on write.
 
 use crate::model::{
-    db_stores_candle_tf, tf_millis, Candle, Market, Scope, ONE_MINUTE_KEEP_MS,
+    db_stores_candle_tf, tf_millis, Candle, Market, Scope, Vol7, ONE_MINUTE_KEEP_MS,
 };
 use std::collections::HashMap;
 use rusqlite::{params, Connection};
@@ -437,6 +437,51 @@ impl Db {
             Err(_) => Vec::new(),
         };
         out.reverse();
+        out
+    }
+
+    /// Trailing-7-day notional volume per coin from the
+    /// DB 5m trunk (2.10.51 Grid Ripple pool): SUM of
+    /// volume x close over the last 7 days, plus coverage
+    /// in days (stored 5m bars / 288 per day, capped at
+    /// 7) so partial history is labelled, never dressed
+    /// up as a full week. One indexed range aggregate;
+    /// callers run it on a background thread, never per
+    /// frame. Zero REST -- this only reads what the
+    /// existing collection already stored.
+    pub fn vol7_from_5m(&self, now_ms: i64) -> HashMap<String, Vol7> {
+        let mut out = HashMap::new();
+        let since = now_ms - 7 * 86_400_000i64;
+        let mut stmt = match self.conn.prepare(
+            "SELECT coin, COALESCE(SUM(volume * close), 0), COUNT(*) \
+             FROM candles \
+             WHERE venue = ?1 AND interval = '5m' AND ts >= ?2 \
+             GROUP BY coin",
+        ) {
+            Ok(s) => s,
+            Err(_) => return out,
+        };
+        let rows = stmt.query_map(params![HL_VENUE, since], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        });
+        if let Ok(it) = rows {
+            for row in it.flatten() {
+                let (coin, usd, bars) = row;
+                if usd > 0.0 && bars > 0 {
+                    out.insert(
+                        coin,
+                        Vol7 {
+                            measured_usd: usd,
+                            coverage_days: (bars as f64 / 288.0).min(7.0),
+                        },
+                    );
+                }
+            }
+        }
         out
     }
 

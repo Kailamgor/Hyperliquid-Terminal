@@ -425,6 +425,17 @@ impl App {
         }
         match self.view {
             View::Wall if self.wall_watch => 3,
+            // Ripple top selector has no HL combined
+            // item (2.10.51): HL scope reads as Crypto.
+            View::Ripple => {
+                if self.wall_watch {
+                    3
+                } else if self.scope == Scope::Hl {
+                    Scope::Crypto.index()
+                } else {
+                    self.scope.index()
+                }
+            }
             View::List if self.list_watch_tab => 3,
             View::List => self.top48_scope.index(),
             _ => self.scope.index(),
@@ -492,7 +503,13 @@ impl App {
             return;
         }
         match self.view {
-            View::Wall => {
+            View::Wall | View::Ripple => {
+                // Ripple has no HL combined pool (2.10.51):
+                // a stray HL request there is ignored, the
+                // selector never shows a hidden scope.
+                if self.view == View::Ripple && next == 0 {
+                    return;
+                }
                 if next == 3 {
                     self.switch_wall_watch();
                 } else {
@@ -1678,7 +1695,7 @@ impl App {
     pub(crate) fn switch_view(&mut self, target: View) {
         // Settings (2.10.23): edits apply + save immediately,
         // so leaving is never blocked and never asks -- Tab,
-        // F1-F4, Esc-Esc, sidebar, Back all switch directly.
+        // F1-F5, Esc-Esc, sidebar, Back all switch directly.
         self.settings_return_popup = false;
         self.settings_popup_restore = false;
         if self.view != target {
@@ -1700,7 +1717,10 @@ impl App {
             // showing exactly the same window the cell drew.
             // Entering Single from List/Settings keeps the
             // user's own candle count (2.9.3).
-            let from_wall = self.view == View::Wall;
+            // Grid Ripple is Wall-configured (2.10.51):
+            // entering Single from it syncs the candle
+            // count to the points value, same as Wall.
+            let from_wall = matches!(self.view, View::Wall | View::Ripple);
             let from_focus = self.view == View::Focus;
             self.view = target;
             // Single -> Wall (2.10.9): reverse of 2.10.6 —

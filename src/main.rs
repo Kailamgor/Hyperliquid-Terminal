@@ -16,6 +16,7 @@ mod header;
 mod list_ui;
 mod overlays;
 mod picker;
+mod ripple_ui;
 mod settings_page;
 mod sidebar;
 mod single_ui;
@@ -66,6 +67,14 @@ use hyperliquid_terminal::model::{
     market_selector_counts, market_selector_index,
     funding_ranking, funding_payer, funding_rates, oi_notional,
     oi_session_change, push_oi_sample,
+    ripple_amplitude_ranks, ripple_change_pct, ripple_direction,
+    ripple_display_order, ripple_pool, ripple_raffle_pick,
+    ripple_raffle_weight, ripple_ref_close, ripple_resonance,
+    ripple_volatility, click_intent, fmt_vol_share, vol_share_pct,
+    shake_amplitudes, shake_strength, ripple_effective_scope,
+    ripple_ref_from_candles,
+    RippleDir, RippleSort, Vol7, Vol7Kind,
+    RIPPLE_HORIZONS_MIN,
 };
 use hyperliquid_terminal::settings::{
     CLOCK_FONT_PT, clamp_points, cycle_points, points_key_step, wall_wheel_points, wheel_points, AccentColor, FontSize, Lang, Settings, ThemeMode,
@@ -78,6 +87,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[derive(PartialEq, Clone, Copy)]
 pub(crate) enum View {
     Wall,
+    // Grid Ripple (2.10.51): tab 2, Wall-configured
+    // volatility-opportunity grid (7-day-volume top 100
+    // in scope, 5m/15m/1h/4h changes + amplitude ranks).
+    Ripple,
     Focus,
     List,
     // Data + Smart Money pages removed 2.10.50
@@ -221,7 +234,7 @@ pub(crate) struct App {
     /// Destination confirmed from the return popup (2.10.3):
     /// the page the leave attempt aimed at (sidebar item,
     /// Tab next page, F1-F3), or the entry page for Back /
-    /// Tab / F4 / wheel attempts with no other target.
+    /// Tab / F5 / wheel attempts with no other target.
     pub(crate) settings_return_target: View,
     /// Same popup, Restore flavour (2.10.3): confirming
     /// discards the draft instead of leaving the page.
@@ -484,6 +497,27 @@ pub(crate) struct App {
     /// the pointer has been inside the open picker;
     /// moving out then releases/closes it.
     pub(crate) picker_hover_armed: bool,
+    /// Grid Ripple (2.10.51) page state: pool rows from
+    /// the background DB job (7-day volume + horizon
+    /// reference closes), display sort, 24-per-page
+    /// paging like the Wall, keyboard cursor (pool
+    /// index), and the 5s volatility-weighted raffle.
+    pub(crate) ripple_rows: Vec<ripple_ui::RippleRow>,
+    pub(crate) ripple_sort: RippleSort,
+    pub(crate) ripple_page: usize,
+    pub(crate) ripple_cursor: usize,
+    pub(crate) ripple_cols: usize,
+    pub(crate) ripple_raffle: Option<(String, Instant)>,
+    pub(crate) ripple_loading: bool,
+    pub(crate) ripple_loaded_key: String,
+    pub(crate) ripple_refresh_at: Option<Instant>,
+    pub(crate) ripple_rx: Option<Receiver<(String, Vec<ripple_ui::RippleRow>)>>,
+    /// Ripple top scope selector hover dwell (2.10.51):
+    /// (market-state index hovered, since when). Hovering
+    /// a scope cell for 250ms switches to it -- hover to
+    /// control, with a dwell so sweeping across the row
+    /// never flicker-switches.
+    pub(crate) ripple_scope_hover: Option<(usize, Instant)>,
 }
 
 

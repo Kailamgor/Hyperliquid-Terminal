@@ -169,6 +169,12 @@ impl App {
                 // page follows the focus coin (2.10.40).
                 self.step_focus_full_rank(steps);
             }
+            26 => {
+                // Grid Ripple sort (2.10.51): hover wheel
+                // steps the sort key, ends stop.
+                self.ripple_sort = self.ripple_sort.stepped(steps);
+                self.ripple_page = 0;
+            }
             6 => {
                 // P button wheel (2.9.18): up = on, down = off.
                 if let Some(on) = auto_scroll_wheel_on(steps) {
@@ -243,6 +249,19 @@ impl App {
             4 => {
                 for (i, g) in [GridMode::Wall24, GridMode::Single1, GridMode::Grid2x2, GridMode::Grid2x4].iter().enumerate() {
                     options.push((format!("{} {}", if zh { "格數" } else { "Grid" }, g.label()), self.effective_grid() == *g, i as i32));
+                }
+            }
+            26 => {
+                // Grid Ripple sort (2.10.51): volatility
+                // first (the page's purpose), then 7d/24h
+                // volume, then horizon amplitude.
+                let zh = self.settings.lang == Lang::Zh;
+                for (i, s) in RippleSort::ALL.iter().enumerate() {
+                    options.push((
+                        ripple_ui::ripple_sort_label(*s, zh),
+                        self.ripple_sort == *s,
+                        i as i32,
+                    ));
                 }
             }
             25 => {
@@ -359,6 +378,10 @@ impl App {
                     self.grid_page = 0;
                     self.page_started = Instant::now();
                 }
+                26 => {
+                    self.ripple_sort = RippleSort::ALL[id as usize];
+                    self.ripple_page = 0;
+                }
                 25 => {
                     let modes: Vec<SortMode> = SortMode::ALL.iter().copied()
                         .filter(|m| *m != SortMode::Custom || self.list_watch_tab).collect();
@@ -422,11 +445,11 @@ impl App {
                         "#{} {} · {} ▼\n{} 24h {}",
                         self.focus_rank_label(),
                         m.coin,
-                        self.scope.label(),
+                        self.header_scope_label(),
                         fmt_price(m.price),
                         fmt_pct(m.change_24h_pct())
                     ),
-                    None => format!("— · {} ▼", self.scope.label()),
+                    None => format!("— · {} ▼", self.header_scope_label()),
                 };
                 let resp = ui
                     .add(
@@ -542,6 +565,35 @@ impl App {
                 let steps = self.zone_side_wheel(ui, box3.response.rect, 3, pal);
                 self.apply_zone_steps(3, steps);
             });
+            // Narrow Grid Ripple keeps its sort button as
+            // a compact second row (same rule as the
+            // funding chip below): never squeezed into the
+            // three boxes.
+            if self.view == View::Ripple {
+                let zh = self.settings.lang == Lang::Zh;
+                ui.add_space(4.0);
+                let sel_w = ui.available_width();
+                self.ui_ripple_scope_selector(ui, pal, texts, sel_w);
+                ui.add_space(4.0);
+                let resp = ui.add(
+                    egui::Button::new(
+                        RichText::new(format!(
+                            "{} {} ▾",
+                            if zh { "排序" } else { "Sort" },
+                            ripple_ui::ripple_sort_label(self.ripple_sort, zh)
+                        ))
+                        .size(12.5),
+                    )
+                    .min_size(Vec2::new(ui.available_width(), 28.0)),
+                );
+                if self.header_menu == Some(26) { self.header_menu_anchor = Some(resp.rect); }
+                let steps = self.zone_side_wheel(ui, resp.rect, 26, pal);
+                if steps != 0 {
+                    self.apply_zone_steps(26, steps);
+                } else if resp.clicked() {
+                    self.toggle_header_menu(26, resp.rect);
+                }
+            }
             // Narrow Single still gets the funding + OI
             // chip (2.10.50): compact second row, click
             // (or F) opens the same card; coin/price/TF
@@ -591,9 +643,9 @@ impl App {
                     "#{} {} · {} ▼",
                     self.focus_rank_label(),
                     m.coin,
-                    self.scope.label()
+                    self.header_scope_label()
                 ),
-                None => format!("— · {} ▼", self.scope.label()),
+                None => format!("— · {} ▼", self.header_scope_label()),
             };
             let resp = ui
                 .add(
@@ -846,6 +898,15 @@ impl App {
         // List and Single; 1/2/3/4, T and G keys unchanged. ----
         ui.horizontal(|ui| {
             let zh = self.settings.lang == Lang::Zh;
+            // Grid Ripple top selector (2.10.51, Yip:
+            // tab 2 頂部移除1 / 用Hover / 移除此欄): the
+            // "1 HL" combined cell is removed on this page
+            // only -- Crypto / xyz / watchlist remain as a
+            // hover segmented row. Every other page keeps
+            // the one-button market selector with 1 HL.
+            if self.view == View::Ripple {
+                self.ui_ripple_scope_selector(ui, pal, texts, 300.0);
+            } else {
             // Market: one button, face = current market.
             let mstate = self.market_state();
             let mlabel = match mstate {
@@ -873,6 +934,7 @@ impl App {
                 self.cycle_market_state(steps);
             } else if resp.clicked() {
                 self.toggle_header_menu(1, resp.rect);
+            }
             }
             ui.separator();
             // TF: one button, face = current timeframe.
@@ -948,6 +1010,40 @@ impl App {
                     self.apply_zone_steps(3, steps);
                 } else if resp.clicked() {
                     self.toggle_header_menu(3, resp.rect);
+                }
+            }
+            if self.view == View::Ripple {
+                // Grid Ripple sort (2.10.51): one more
+                // one-button function in the same row --
+                // face is the current sort, click opens the
+                // list, hover wheel steps with end stops.
+                // Sorting changes display order only; the
+                // true 7-day rank on each cell never moves.
+                ui.separator();
+                let resp = ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!(
+                                "{} {}",
+                                if zh { "排序" } else { "Sort" },
+                                ripple_ui::ripple_sort_label(self.ripple_sort, zh)
+                            ))
+                            .strong()
+                            .size(13.5),
+                        )
+                        .min_size(Vec2::new(128.0, 28.0)),
+                    )
+                    .hover_text(if zh {
+                        "撳開列表揀排序／滾輪轉排序（兩端停）"
+                    } else {
+                        "Click: pick sort / wheel: sort (ends stop)"
+                    });
+                if self.header_menu == Some(26) { self.header_menu_anchor = Some(resp.rect); }
+                let steps = self.zone_side_wheel(ui, resp.rect, 26, pal);
+                if steps != 0 {
+                    self.apply_zone_steps(26, steps);
+                } else if resp.clicked() {
+                    self.toggle_header_menu(26, resp.rect);
                 }
             }
         });
@@ -1170,4 +1266,141 @@ impl App {
         }
     }
 
+}
+
+impl App {
+    /// Grid Ripple top scope selector (2.10.51): three
+    /// segmented cells -- 2 Crypto / 3 xyz / 4 watchlist,
+    /// no 1 HL combined cell on this page. Hover to
+    /// control (Yip: 用Hover): resting on a cell for
+    /// 250ms switches to it, so sweeping across the row
+    /// never flicker-switches; click and 2/3/4 keys switch
+    /// immediately. Radius 8, hover frame on the cell
+    /// rect, exactly one active cell (active tint +
+    /// accent border/text, never a solid fill).
+    pub(crate) fn ui_ripple_scope_selector(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &theme::Palette,
+        texts: &i18n::T,
+        width: f32,
+    ) {
+        let zh = self.settings.lang == Lang::Zh;
+        let cur = self.market_state();
+        let labels = [
+            format!("2 {}", Scope::Crypto.label()),
+            format!("3 {}", Scope::Xyz.label()),
+            format!("4 {}", texts.watchlist),
+        ];
+        let (row, _) =
+            ui.allocate_exact_size(Vec2::new(width, 28.0), egui::Sense::hover());
+        let gap = 4.0;
+        let cell_w = (width - gap * 2.0) / 3.0;
+        let mut hovered_state: Option<usize> = None;
+        let mut clicked_state: Option<usize> = None;
+        for (i, state) in [1usize, 2, 3].into_iter().enumerate() {
+            let rect = Rect::from_min_size(
+                Pos2::new(row.left() + i as f32 * (cell_w + gap), row.top()),
+                Vec2::new(cell_w, 28.0),
+            );
+            let resp = ui.interact(
+                rect,
+                ui.id().with(("ripple-scope", state)),
+                egui::Sense::click(),
+            );
+            let active = cur == state;
+            let painter = ui.painter_at(rect);
+            painter.rect(
+                rect,
+                8.0,
+                if active {
+                    pal.active_bg
+                } else if resp.hovered() {
+                    pal.raised_bg
+                } else {
+                    pal.inset_bg
+                },
+                egui::Stroke::new(
+                    1.0_f32,
+                    if active || resp.hovered() {
+                        pal.accent
+                    } else {
+                        pal.border
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                &labels[i],
+                egui::FontId::proportional(13.0),
+                if active { pal.accent } else { pal.text },
+            );
+            if resp.hovered() {
+                hovered_state = Some(state);
+            }
+            if resp.clicked() {
+                clicked_state = Some(state);
+            }
+        }
+        // Wheel over the row steps scope, ends stop,
+        // never reaching the removed HL state.
+        let steps = self.zone_side_wheel(ui, row, 27, pal);
+        if steps != 0 {
+            let next = (cur as i32 + steps).clamp(1, 3) as usize;
+            if next != cur {
+                self.set_market_state(next);
+                self.ripple_scope_hover = None;
+            }
+            return;
+        }
+        if let Some(state) = clicked_state {
+            self.ripple_scope_hover = None;
+            if state != cur {
+                self.set_market_state(state);
+            }
+            return;
+        }
+        // Hover dwell: 250ms resting on a non-active cell
+        // switches; moving off or onto the active cell
+        // cancels, so a sweep across the row is inert.
+        match hovered_state {
+            Some(state) if state != cur => {
+                match self.ripple_scope_hover {
+                    Some((s, since)) if s == state => {
+                        if since.elapsed() >= Duration::from_millis(250) {
+                            self.ripple_scope_hover = None;
+                            self.set_market_state(state);
+                        } else {
+                            ui.ctx().request_repaint_after(
+                                Duration::from_millis(40),
+                            );
+                        }
+                    }
+                    _ => {
+                        self.ripple_scope_hover = Some((state, Instant::now()));
+                        ui.ctx().request_repaint_after(Duration::from_millis(40));
+                    }
+                }
+            }
+            _ => {
+                self.ripple_scope_hover = None;
+            }
+        }
+        let _ = zh;
+    }
+}
+
+impl App {
+    /// Scope label for the header coin button: on Grid
+    /// Ripple the effective scope (no HL combined cell
+    /// there), everywhere else the shared scope.
+    pub(crate) fn header_scope_label(&self) -> &'static str {
+        if self.view == View::Ripple {
+            ripple_effective_scope(self.scope, self.wall_watch).0.label()
+        } else {
+            self.scope.label()
+        }
+    }
 }

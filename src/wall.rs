@@ -161,6 +161,10 @@ pub fn draw_cell(
     // label while the cell has no candles yet; None
     // once data is in. Never the old big loading text.
     load_label: Option<&str>,
+    // Violent-move shake amplitude (2.10.51): 0 = still.
+    // Content inside the frame shakes; the frame, glow
+    // and hit rect stay exactly on the cell rect.
+    shake_amp: f32,
 ) -> (CellAction, Option<i64>, bool) {
     let resp = ui.allocate_rect(rect, Sense::click());
     let painter = ui.painter_at(rect);
@@ -188,7 +192,15 @@ pub fn draw_cell(
         Stroke::new(1.0_f32, pal.hairline),
         egui::StrokeKind::Inside,
     );
-    let inner = rect.shrink(8.0);
+    let shake = crate::anim::shake_offset(
+        ui.ctx().input(|i| i.time),
+        shake_amp,
+        slot as f32 * 1.37,
+    );
+    if shake_amp > 0.0 {
+        ui.ctx().request_repaint();
+    }
+    let inner = rect.shrink(8.0).translate(shake);
     // Text scales with the cell both ways: big-cell modes scale up,
     // narrow cells scale DOWN (to 0.62) so coin/window%/price/24h%
     // never overlap; secondary labels drop out when very narrow.

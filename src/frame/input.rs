@@ -9,7 +9,7 @@ impl App {
         //          T TF (Shift+T back), G grid (Shift+G back)
         //   Single Left/Right coin, Up/Down shown tier, T TF, P pause
         //   List   Up/Down row, Enter opens Single, T TF, L back
-        //   1/2/3/4 HL/Crypto/xyz/watch picker, F1-F4 modes,
+        //   1/2/3/4 HL/Crypto/xyz/watch picker, F1-F5 modes,
         //   L Wall/List, Space/M mini, Tab Wall/List/Single/Settings,
         //   hold Tab
         //   cheatsheet, Esc Esc Wall. Arrows never change TF;
@@ -47,10 +47,10 @@ impl App {
         // apply): no popup keys, leaving never asks.
         // Ctrl+Esc Settings shortcut cancelled
         // (2.10.50, Yip: 取消): Settings opens via
-        // sidebar / F4 / Tab cycle / hold Esc. Ctrl+Esc
+        // sidebar / F5 / Tab cycle / hold Esc. Ctrl+Esc
         // now does nothing in-app (and Windows keeps it
         // for the Start menu).
-        // Settings shortcuts (2.10.23): Tab / F1-F4 / Esc
+        // Settings shortcuts (2.10.23): Tab / F1-F5 / Esc
         // leave directly (edits already applied); letter
         // search and 1-4 picker stay off on this page so
         // typing cannot open panels over the controls.
@@ -259,12 +259,13 @@ impl App {
                             // Wall -> List -> Single -> Wall
                             // (sidebar drag order, Mini skipped);
                             // Shift+Tab backwards. Settings is
-                            // F4 / sidebar click.
+                            // F5 / sidebar click.
                             // One tap switches page at once —
                             // no sidebar-focus/Enter step.
                             if !self.mini {
                                 let cur = match self.view {
                                     View::Wall => TabPage::Wall,
+                                    View::Ripple => TabPage::Ripple,
                                     View::List => TabPage::List,
                                     View::Focus => TabPage::Single,
                                     View::Settings => TabPage::Settings,
@@ -285,13 +286,15 @@ impl App {
                                         .position(|i| *i == item).unwrap_or(0)
                                 };
                                 self.sidebar_sel = match next {
-                                    TabPage::Settings => 3,
+                                    TabPage::Settings => 4,
                                     TabPage::Wall => mode_pos(SidebarItem::Wall),
+                                    TabPage::Ripple => mode_pos(SidebarItem::Ripple),
                                     TabPage::List => mode_pos(SidebarItem::List),
                                     TabPage::Single => mode_pos(SidebarItem::Single),
                                 };
                                 self.switch_view(match next {
                                     TabPage::Wall => View::Wall,
+                                    TabPage::Ripple => View::Ripple,
                                     TabPage::List => View::List,
                                     TabPage::Single => View::Focus,
                                     TabPage::Settings => View::Settings,
@@ -323,13 +326,13 @@ impl App {
                     match zone {
                         FocusZone::Sidebar => {
                             if down {
-                                self.sidebar_sel = (self.sidebar_sel + 1) % 4;
+                                self.sidebar_sel = (self.sidebar_sel + 1) % 5;
                             } else if up {
-                                self.sidebar_sel = (self.sidebar_sel + 3) % 4;
+                                self.sidebar_sel = (self.sidebar_sel + 4) % 5;
                             } else if enter {
                                 // Rows: drag modes, Settings
                                 // pinned bottom (2.10.50).
-                                if self.sidebar_sel >= 3 {
+                                if self.sidebar_sel >= 4 {
                                     self.switch_view(View::Settings);
                                 } else {
                                     let modes: Vec<SidebarItem> = self.settings.sidebar_order.iter()
@@ -338,6 +341,7 @@ impl App {
                                         .collect();
                                     match modes.get(self.sidebar_sel) {
                                         Some(SidebarItem::Wall) => self.switch_view(View::Wall),
+                                        Some(SidebarItem::Ripple) => self.switch_view(View::Ripple),
                                         Some(SidebarItem::List) => self.switch_view(View::List),
                                         Some(SidebarItem::Single) => self.switch_view(View::Focus),
                                         _ => {}
@@ -423,6 +427,14 @@ impl App {
                                 self.grid_page = self.wall_cursor / mode.cells().max(1);
                                 self.page_started = Instant::now();
                             }
+                            View::Ripple => {
+                                let (dx, dy) = if right { (1, 0) }
+                                    else if left { (-1, 0) }
+                                    else if down { (0, 1) }
+                                    else if up { (0, -1) }
+                                    else { (0, 0) };
+                                self.ripple_key_move(dx, dy, enter);
+                            }
                             View::List => {
                                 let scope = if self.list_watch_tab {
                                     None
@@ -468,7 +480,7 @@ impl App {
             }
             // Sidebar focus isolation (2.9.3): only Up/Down,
             // Enter, Tab, Esc (and hold-Tab cheatsheet) act;
-            // 1-4, F1-F4, Space, letters never leak through.
+            // 1-4, F1-F5, Space, letters never leak through.
             debug_assert!(!sidebar_focus || sidebar_focus_allows("tab"));
             if !sidebar_focus {
                 // 1/2/3/4 per view (2.9.7, user-set):
@@ -478,14 +490,30 @@ impl App {
                 //   Single open the coin picker list (as before)
                 //   Settings: picker as before
                 let in_list = self.view == View::List && self.picker_open.is_none();
-                let in_wall = self.view == View::Wall && self.picker_open.is_none();
+                // Grid Ripple is Wall-configured (2.10.51):
+                // 1/2/3/4 switch scope/watchlist directly,
+                // the pool re-ranks inside the new scope.
+                let in_wall = matches!(self.view, View::Wall | View::Ripple)
+                    && self.picker_open.is_none();
                 for (key, scope) in [
                     (egui::Key::Num1, Scope::Hl),
                     (egui::Key::Num2, Scope::Crypto),
                     (egui::Key::Num3, Scope::Xyz),
                 ] {
                     if pressed(key) {
-                        if in_list {
+                        if self.view == View::Ripple && scope == Scope::Hl {
+                            // No HL combined pool on Grid
+                            // Ripple (2.10.51): 1 does not
+                            // silently jump to a scope the
+                            // top selector does not show.
+                            self.status_msg =
+                                if self.settings.lang == Lang::Zh {
+                                    "漣漪格冇 HL 合併池，用 2/3/4".to_string()
+                                } else {
+                                    "Grid Ripple has no HL combined pool - use 2/3/4"
+                                        .to_string()
+                                };
+                        } else if in_list {
                             self.top48_scope = scope;
                             self.list_watch_tab = false;
                             self.list_sel = 0;
@@ -507,17 +535,26 @@ impl App {
                         self.toggle_watch_picker();
                     }
                 }
+                // F keys follow tab position (2.10.51,
+                // Grid Ripple is tab 2): F1 Wall, F2 Grid
+                // Ripple, F3 List, F4 Single, F5 Settings.
+                // This moves List/Single/Settings one key
+                // right from 2.10.50 -- stated in the
+                // cheatsheet, bottom bar and README so the
+                // change is never silent.
                 if pressed(egui::Key::F1) {
                     self.switch_view(View::Wall);
                 } else if pressed(egui::Key::F2) {
-                    self.switch_view(View::List);
+                    self.switch_view(View::Ripple);
                 } else if pressed(egui::Key::F3) {
-                    self.switch_view(View::Focus);
+                    self.switch_view(View::List);
                 } else if pressed(egui::Key::F4) {
+                    self.switch_view(View::Focus);
+                } else if pressed(egui::Key::F5) {
                     self.switch_view(View::Settings);
                 }
-                // F5/F6: no page since 2.10.50 (Data /
-                // Smart Money removed) -- keys do nothing.
+                // F6: no page (Data / Smart Money removed
+                // in 2.10.50) -- the key does nothing.
             }
             if short_esc && self.funding_card_open {
                 // Esc closes the funding card first
@@ -590,6 +627,25 @@ impl App {
                             self.chart_view.offset = 0; // keep user candle count (2.9.3)
                         }
                     }
+                    View::Ripple => {
+                        if pressed(egui::Key::PageDown) {
+                            let next = wall_page_step(
+                                self.ripple_page, self.ripple_rows.len(), 1);
+                            self.ripple_page = next;
+                        } else if pressed(egui::Key::PageUp) {
+                            let next = wall_page_step(
+                                self.ripple_page, self.ripple_rows.len(), -1);
+                            self.ripple_page = next;
+                        }
+                        let (dx, dy) = if right { (1, 0) }
+                            else if left { (-1, 0) }
+                            else if down { (0, 1) }
+                            else if up { (0, -1) }
+                            else { (0, 0) };
+                        if dx != 0 || dy != 0 || enter {
+                            self.ripple_key_move(dx, dy, enter);
+                        }
+                    }
                     View::Focus => {
                         if left || right {
                             let n = self.markets.len().max(1);
@@ -650,7 +706,7 @@ impl App {
             // List only (points shown there); '+' is Shift+= on
             // the main row or numpad +, '=' alone also counts.
             if !sidebar_focus && !self.mini
-                && matches!(self.view, View::Wall | View::List)
+                && matches!(self.view, View::Wall | View::Ripple | View::List)
             {
                 let dir = if pressed(egui::Key::Plus) || pressed(egui::Key::Equals) {
                     1

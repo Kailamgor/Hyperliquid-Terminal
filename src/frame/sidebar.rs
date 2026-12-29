@@ -52,6 +52,7 @@ impl App {
                             for _ in 0..steps.abs() {
                                 let cur = match self.view {
                                     View::Wall => TabPage::Wall,
+                                    View::Ripple => TabPage::Ripple,
                                     View::List => TabPage::List,
                                     View::Focus => TabPage::Single,
                                     View::Settings => TabPage::Settings,
@@ -64,6 +65,7 @@ impl App {
                                 self.focus_zone = None;
                                 self.switch_view(match next {
                                     TabPage::Wall => View::Wall,
+                                    TabPage::Ripple => View::Ripple,
                                     TabPage::List => View::List,
                                     TabPage::Single => View::Focus,
                                     TabPage::Settings => View::Settings,
@@ -127,6 +129,7 @@ impl App {
                     }
                     let (icon, label, sub, active): (theme::NavIcon, &str, Option<String>, bool) = match item {
                         SidebarItem::Wall => (theme::NavIcon::Wall, texts.wall, None, self.view == View::Wall),
+                        SidebarItem::Ripple => (theme::NavIcon::Ripple, texts.ripple, None, self.view == View::Ripple),
                         SidebarItem::List => (theme::NavIcon::List, texts.list_mode, None, self.view == View::List),
                         SidebarItem::Single => (theme::NavIcon::Single, texts.single_chart, Some(current_coin.clone()), self.view == View::Focus),
                         SidebarItem::Mini => (theme::NavIcon::Mini, texts.mini_mode, None, false),
@@ -143,7 +146,7 @@ impl App {
                             // rects; settings rect excluded).
                             let rects = &self.sidebar_item_rects;
                             let mut target = idx;
-                            for (j, rr) in rects.iter().take(3).enumerate() {
+                            for (j, rr) in rects.iter().take(modes.len()).enumerate() {
                                 if pos.y > rr.center().y {
                                     target = modes[j].0;
                                 }
@@ -159,6 +162,7 @@ impl App {
                     if c && self.sidebar_drag.is_none() {
                         match item {
                             SidebarItem::Wall => self.switch_view(View::Wall),
+                            SidebarItem::Ripple => self.switch_view(View::Ripple),
                             SidebarItem::List => self.switch_view(View::List),
                             SidebarItem::Single => self.switch_view(View::Focus),
                             SidebarItem::Mini => self.toggle_mini(ctx),

@@ -22,7 +22,7 @@
 
 use crate::theme::Palette;
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, Vec2};
-use hyperliquid_terminal::model::{beam_tail_len, ease_out_cubic, firework_fade, OrbMotion};
+use hyperliquid_terminal::model::{beam_tail_len, ease_out_cubic, firework_fade, ripple_rings, OrbMotion};
 
 fn rgba(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a.clamp(0.0, 255.0) as u8)
@@ -772,4 +772,54 @@ mod spring_tests {
         assert!((spring_pop(0.6) - 1.0).abs() < 0.001);
         assert!((spring_pop(2.0) - 1.0).abs() < 0.001);
     }
+}
+
+/// Grid Ripple rings (2.10.51): concentric arcs expanding
+/// from the strongest-volatility cell across its
+/// neighbours, deterministic phase from model::ripple_rings
+/// (no particle state). Drawn under the cell text layer by
+/// the caller with a grid-sized clip; alpha caps low so
+/// numbers stay readable in both themes, and the caller
+/// only repaints while the page is on screen.
+pub fn ripple_wave(
+    painter: &egui::Painter,
+    center: Pos2,
+    max_radius: f32,
+    time: f64,
+    color: Color32,
+    strength: f32,
+) {
+    let strength = strength.clamp(0.15, 1.0);
+    for (radius_frac, alpha) in ripple_rings(time, 3) {
+        let r = 14.0 + radius_frac * max_radius;
+        let a = alpha * 90.0 * strength;
+        if a < 2.0 {
+            continue;
+        }
+        // Soft double stroke: wide faint halo + thin core,
+        // the same falloff language as the border beam.
+        painter.circle_stroke(center, r, Stroke::new(5.0_f32, rgba(color, a * 0.35)));
+        painter.circle_stroke(center, r, Stroke::new(1.6_f32, rgba(color, a)));
+    }
+    // Source marker: steady dot + short ring on the
+    // strongest cell itself.
+    painter.circle_filled(center, 3.0, rgba(color, 200.0 * strength));
+    painter.circle_stroke(center, 8.0, Stroke::new(1.4_f32, rgba(color, 150.0 * strength)));
+}
+
+/// Violent-move shake offset (2.10.51): deterministic
+/// high-frequency jitter, amplitude capped by
+/// model::shake_amplitude. One drawing point shared by
+/// the Wall and Grid Ripple cells; the cell frame and
+/// hit rect never move -- only the content inside shakes,
+/// so frames stay aligned and neighbours never collide.
+pub fn shake_offset(time: f64, amplitude: f32, seed: f32) -> Vec2 {
+    if amplitude <= 0.0 {
+        return Vec2::ZERO;
+    }
+    let t = time as f32;
+    Vec2::new(
+        amplitude * (t * 47.0 + seed).sin(),
+        amplitude * 0.6 * (t * 59.0 + seed * 1.7).sin(),
+    )
 }

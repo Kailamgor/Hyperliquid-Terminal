@@ -80,9 +80,10 @@ impl App {
                 } else {
                     match self.view {
                         View::Wall => vec![("↑↓←→", if zh {"揀格"} else {"cell"}), ("PgUp/PgDn", if zh {"翻頁24格"} else {"page 24"}), ("Enter", ""), ("T", "TF"), ("+/−", if zh {"折點"} else {"points"}), ("Tab", if zh {"切頁"} else {"page"})],
+                        View::Ripple => vec![("↑↓←→", if zh {"揀格"} else {"cell"}), ("PgUp/PgDn", if zh {"翻頁24格"} else {"page 24"}), ("Enter", ""), ("F2", if zh {"漣漪格"} else {"Grid Ripple"}), ("Tab", if zh {"切頁"} else {"page"})],
                         View::Focus => vec![("←→", if zh {"換幣"} else {"coin"}), (if zh {"滾輪"} else {"Wheel"}, if zh {"縮放"} else {"zoom"}), ("T", "TF"), ("Tab", if zh {"切頁"} else {"page"})],
                         View::List => vec![("↑↓", if zh {"揀行"} else {"row"}), ("Enter", ""), ("+/−", if zh {"折點"} else {"points"}), ("Tab", if zh {"切頁"} else {"page"}), ("L", if zh {"多圖牆"} else {"Wall"})],
-                        View::Settings => vec![("Tab", if zh {"切頁"} else {"page"}), ("F1–F4", if zh {"切頁"} else {"page"}), ("", if zh {"改動即時套用"} else {"Changes apply instantly"})],
+                        View::Settings => vec![("Tab", if zh {"切頁"} else {"page"}), ("F1–F5", if zh {"切頁"} else {"page"}), ("", if zh {"改動即時套用"} else {"Changes apply instantly"})],
                     }
                 };
                 let seg_w = |ui: &egui::Ui, segs: &[(&str, &str)], labels: bool| -> f32 {
@@ -255,7 +256,7 @@ impl App {
                 {
                     let now = ctx.input(|i| i.time);
                     let key = match self.view {
-                        View::Wall => 0u8, View::Focus => 1,
+                        View::Wall => 0u8, View::Ripple => 4, View::Focus => 1,
                         View::List => 2, View::Settings => 3,
                     };
                     let started: f64 = ctx.data_mut(|d| {
@@ -272,6 +273,7 @@ impl App {
                 }
                 match self.view {
                     View::Wall => self.ui_wall(ui, pal, texts),
+                    View::Ripple => self.ui_ripple(ui, pal, texts),
                     View::Focus => self.ui_focus(ui, pal, texts, live),
                     View::List => self.ui_list(ui, pal, texts),
                     View::Settings => self.ui_settings(ui, ctx, texts),

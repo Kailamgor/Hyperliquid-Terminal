@@ -14,6 +14,7 @@ pub mod candles;
 pub mod dock_geometry;
 pub mod input_gesture;
 pub mod market;
+pub mod ripple;
 pub mod ws_trunk;
 
 pub use anim_math::*;
@@ -21,4 +22,5 @@ pub use candles::*;
 pub use dock_geometry::*;
 pub use input_gesture::*;
 pub use market::*;
+pub use ripple::*;
 pub use ws_trunk::*;

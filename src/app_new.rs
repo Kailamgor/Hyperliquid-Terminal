@@ -434,11 +434,13 @@ impl App {
             settings,
             view: match env_override("VIEW").as_deref() {
                 Some("settings") => View::Settings,
+                Some("ripple") => View::Ripple,
                 Some("focus") | Some("single") => View::Focus,
                 Some("top48") | Some("list") | Some("watchlist") => View::List,
                 Some(_) => View::Wall,
                 None => match layout_view.as_deref() {
                     Some("list") => View::List,
+                    Some("ripple") => View::Ripple,
                     Some("single") => View::Focus,
                     // legacy "data"/"smart" layout falls back to Wall (2.10.50)
                     Some("settings") => View::Settings,
@@ -693,6 +695,19 @@ impl App {
             header_menu_anchor: None,
             header_bottom_y: 0.0,
             picker_hover_armed: false,
+            ripple_rows: Vec::new(),
+            // Default sort = volatility: the page exists to
+            // find volatile opportunities (2.10.51).
+            ripple_sort: RippleSort::Volatility,
+            ripple_page: 0,
+            ripple_cursor: 0,
+            ripple_cols: 6,
+            ripple_raffle: None,
+            ripple_loading: false,
+            ripple_loaded_key: String::new(),
+            ripple_refresh_at: None,
+            ripple_rx: None,
+            ripple_scope_hover: None,
         };
         // Offline preview seed (2.9.45, env-gated): with no
         // network the ticker/list/dock pools never arrive, so
@@ -709,6 +724,57 @@ impl App {
             Some("volume-asc") => app.settings.sort_mode = SortMode::VolumeAsc,
             Some("price") => app.settings.sort_mode = SortMode::Price,
             _ => {}
+        }
+
+        // Grid Ripple preview seed (2.10.51, env-gated
+        // SYNTHETIC universe for offline shots):
+        // HLTERMINAL_RIPPLE_SEED=1 with an empty cache
+        // builds 130 clearly-labelled synthetic markets
+        // (90 Crypto + 40 xyz) so the top-100 pool, scope
+        // filter and paging can be photographed. Never
+        // persisted, never live data.
+        if env_override("RIPPLE_SEED").as_deref() == Some("1")
+            && app.markets.is_empty()
+        {
+            let mut synth: Vec<Market> = Vec::new();
+            for i in 0..130usize {
+                let xyz = i >= 90;
+                let price = 0.5 + ((i * 37) % 400) as f64 * 0.731;
+                let ch24 = (((i as f64 * 0.618_034).fract()) - 0.46) * 14.0;
+                synth.push(Market {
+                    coin: if xyz {
+                        format!("xyz:SYN{}", i - 89)
+                    } else {
+                        format!("SYN{}", i + 1)
+                    },
+                    price,
+                    prev_day_px: price / (1.0 + ch24 / 100.0),
+                    day_volume: 2.4e9 * 0.965f64.powi(i as i32),
+                    funding: 0.0001,
+                    open_interest: 1.0e6,
+                    day_high: price * 1.05,
+                    day_low: price * 0.95,
+                });
+            }
+            // Synthetic candles so header window % paints.
+            let now = now_ms();
+            for m in &synth {
+                let cs: Vec<Candle> = (0..90i64)
+                    .map(|j| {
+                        let p = m.price * (1.0 + ((j as f64) * 0.11).sin() * 0.01);
+                        Candle {
+                            ts: now - (90 - j) * 900_000,
+                            open: p,
+                            high: p * 1.002,
+                            low: p * 0.998,
+                            close: p,
+                            volume: 1000.0,
+                        }
+                    })
+                    .collect();
+                app.candles.insert(m.coin.clone(), cs);
+            }
+            app.markets = synth;
         }
 
         if env_override("SHOT_OFFLINE").as_deref() == Some("1")
@@ -838,6 +904,7 @@ impl App {
             "App::new done: view={:?} queued={} history_queued={}",
             match app.view {
                 View::Wall => "wall",
+                View::Ripple => "ripple",
                 View::Focus => "single",
                 View::List => "list",
                 View::Settings => "settings",

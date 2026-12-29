@@ -3,6 +3,7 @@ use hyperliquid_terminal::settings::Lang;
 /// All UI strings, Chinese / English. Coin names and numbers are not translated.
 pub struct T {
     pub wall: &'static str,
+    pub ripple: &'static str,
     pub single_chart: &'static str,
     pub settings: &'static str,
     pub pause: &'static str,
@@ -134,6 +135,7 @@ pub fn t(lang: Lang) -> T {
     match lang {
         Lang::Zh => T {
             wall: "多圖牆",
+            ripple: "漣漪格",
             single_chart: "單圖",
             settings: "設定",
             pause: "⏸ 暫停",
@@ -261,6 +263,7 @@ pub fn t(lang: Lang) -> T {
         },
         Lang::En => T {
             wall: "Wall",
+            ripple: "Grid Ripple",
             single_chart: "Single",
             settings: "Settings",
             pause: "⏸ Pause",

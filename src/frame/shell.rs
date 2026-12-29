@@ -12,6 +12,7 @@ impl App {
             if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
                 let view_key = match self.view {
                     View::Wall => "wall",
+                    View::Ripple => "ripple",
                     View::List => "list",
                     View::Focus => "single",
                     View::Settings => "settings",
