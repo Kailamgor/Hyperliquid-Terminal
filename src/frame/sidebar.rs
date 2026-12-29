@@ -54,8 +54,6 @@ impl App {
                                     View::Wall => TabPage::Wall,
                                     View::List => TabPage::List,
                                     View::Focus => TabPage::Single,
-                                    View::Data => TabPage::Data,
-                                    View::Smart => TabPage::Smart,
                                     View::Settings => TabPage::Settings,
                                 };
                                 let next = tab_step_page(
@@ -68,8 +66,6 @@ impl App {
                                     TabPage::Wall => View::Wall,
                                     TabPage::List => View::List,
                                     TabPage::Single => View::Focus,
-                                    TabPage::Data => View::Data,
-                                    TabPage::Smart => View::Smart,
                                     TabPage::Settings => View::Settings,
                                 });
                             }
@@ -120,7 +116,7 @@ impl App {
                 // modes, not part of the drag-reorder group and
                 // never in the Tab page cycle.
                 let modes: Vec<(usize, SidebarItem)> = order.iter().copied().enumerate()
-                    .filter(|(_, i)| !matches!(i, SidebarItem::Mini | SidebarItem::Data | SidebarItem::Smart)).collect();
+                    .filter(|(_, i)| !matches!(i, SidebarItem::Mini)).collect();
                 let mut drag_move: Option<(usize, usize)> = None;
                 let mut fx_active_rect: Option<Rect> = None;
                 let mut drag_end = false;
@@ -133,8 +129,6 @@ impl App {
                         SidebarItem::Wall => (theme::NavIcon::Wall, texts.wall, None, self.view == View::Wall),
                         SidebarItem::List => (theme::NavIcon::List, texts.list_mode, None, self.view == View::List),
                         SidebarItem::Single => (theme::NavIcon::Single, texts.single_chart, Some(current_coin.clone()), self.view == View::Focus),
-                        SidebarItem::Data => (theme::NavIcon::Data, texts.data_page, Some(current_coin.clone()), self.view == View::Data),
-                        SidebarItem::Smart => (theme::NavIcon::Smart, texts.smart_money, None, self.view == View::Smart),
                         SidebarItem::Mini => (theme::NavIcon::Mini, texts.mini_mode, None, false),
                     };
                     let (c, r, dragged, stopped, pointer) =
@@ -167,8 +161,6 @@ impl App {
                             SidebarItem::Wall => self.switch_view(View::Wall),
                             SidebarItem::List => self.switch_view(View::List),
                             SidebarItem::Single => self.switch_view(View::Focus),
-                            SidebarItem::Data => self.switch_view(View::Data),
-                            SidebarItem::Smart => self.switch_view(View::Smart),
                             SidebarItem::Mini => self.toggle_mini(ctx),
                         }
                     }
@@ -186,45 +178,6 @@ impl App {
                 }
 
 
-                // Data page row (2.10.28): pinned between
-                // the Single group and Settings, self-drawn
-                // footprint icon, focus coin as sub-label.
-                ui.add_space(4.0);
-                {
-                    let (c, r, _, _, _) = nav_item(
-                        ui, theme::NavIcon::Data, texts.data_page,
-                        Some(current_coin.as_str()), self.view == View::Data, pal, false,
-                    );
-                    if self.view == View::Data { fx_active_rect = Some(r); }
-                    self.sidebar_item_rects.push(r);
-                    if c {
-                        self.switch_view(View::Data);
-                    }
-                }
-
-                // Smart Money row (2.10.42): pinned under Data,
-                // unread badge as sub-label (● n) or tracked count.
-                ui.add_space(4.0);
-                {
-                    let sub = if self.smart_unread > 0 {
-                        format!("● {}", self.smart_unread)
-                    } else if !self.smart_addresses.is_empty() {
-                        format!("{}", self.smart_addresses.len())
-                    } else {
-                        String::new()
-                    };
-                    let (c, r, _, _, _) = nav_item(
-                        ui, theme::NavIcon::Smart, texts.smart_money,
-                        if sub.is_empty() { None } else { Some(sub.as_str()) },
-                        self.view == View::Smart, pal, false,
-                    );
-                    if self.view == View::Smart { fx_active_rect = Some(r); }
-                    self.sidebar_item_rects.push(r);
-                    if c {
-                        self.switch_view(View::Smart);
-                    }
-                }
-
                 // Bottom: language + theme quick toggles, version
                 // Settings pinned to the bottom (2.9.1): the last
                 // function button, above language/theme, fixed.
@@ -240,6 +193,26 @@ impl App {
                     let pending = self.history_queue.len()
                         + self.candle_queue.len();
                     let zh = self.settings.lang == Lang::Zh;
+                    // 429 cooldown is shown truthfully
+                    // (2.10.50): the HL保障 line must not
+                    // read "ready" while dispatch is
+                    // parked in a rate-limit cooldown.
+                    if let Some(until) = self.rate_cooldown_until
+                        .filter(|u| Instant::now() < *u)
+                    {
+                        let secs = until.duration_since(Instant::now()).as_secs() + 1;
+                        ui.label(RichText::new(
+                            if zh {
+                                format!("限流冷卻 {secs}s · HL保障 16/s")
+                            } else {
+                                format!("rate-limit cooldown {secs}s · HL cap 16/s")
+                            },
+                        ).color(pal.down).size(11.0));
+                        ui.add(egui::ProgressBar::new(0.0)
+                            .desired_width(ui.available_width())
+                            .desired_height(6.0));
+                        ui.add_space(4.0);
+                    }
                     if pending > 0 || self.prefetch_total > self.prefetch_done {
                         let frac = prefetch_frac(
                             self.prefetch_done, self.prefetch_total, pending);

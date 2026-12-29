@@ -738,8 +738,43 @@ pub enum PillTier {
 /// (cursor cell while its selection frame is visible,
 /// see wall_badge_selected), or inside the 15-minute
 /// rank-change trigger window. Every other cell is clean.
-pub fn wall_badge_visible(hovered: bool, selected: bool, triggered: bool) -> bool {
-    hovered || selected || triggered
+/// Bubble visibility (2.10.50, Yip: "排名永遠按滾動24算
+/// 怎麼變動了沒有正確顯示"): ranking is ALWAYS the
+/// rolling-24h-volume combined rank (HL dayNtlVlm,
+/// Crypto+xyz merged), and the bubble delta is that
+/// rank now vs the rank ~24h ago. A real non-flat move
+/// is therefore always on screen -- before this, the
+/// bubble only appeared on hover / selection / a
+/// 15-minute trigger, so genuine 24h moves sat hidden
+/// at rest and the Wall looked like nothing ever moved.
+/// Flat / unknown stays hover-or-selected only (flat
+/// never camps on the Wall, 2.10.43 rule kept).
+pub fn wall_badge_visible(
+    hovered: bool,
+    selected: bool,
+    triggered: bool,
+    delta: Option<i32>,
+) -> bool {
+    hovered || selected || triggered || matches!(delta, Some(d) if d != 0)
+}
+
+/// Rank deltas vs a baseline snapshot (2.10.50):
+/// delta = baseline_rank - current_rank, so positive
+/// means the coin climbed (rank number fell). Coins
+/// absent from the baseline get no delta (unknown,
+/// never a fake flat); coins absent now are dropped.
+pub fn rank_deltas_vs_baseline(
+    current: &std::collections::HashMap<String, usize>,
+    baseline: &std::collections::HashMap<String, usize>,
+) -> std::collections::HashMap<String, i32> {
+    current
+        .iter()
+        .filter_map(|(coin, rank)| {
+            baseline
+                .get(coin)
+                .map(|old| (coin.clone(), rank_delta(*old, *rank)))
+        })
+        .collect()
 }
 
 /// Whether the cursor cell counts as "selected" for the
@@ -1474,10 +1509,15 @@ mod tests {
     fn wall_rank_bubble_gate_trigger_and_label() {
         // Gate: hover / selected / triggered, any one shows
         // it; none keeps the Wall clean.
-        assert!(wall_badge_visible(true, false, false));
-        assert!(wall_badge_visible(false, true, false));
-        assert!(wall_badge_visible(false, false, true));
-        assert!(!wall_badge_visible(false, false, false));
+        assert!(wall_badge_visible(true, false, false, None));
+        assert!(wall_badge_visible(false, true, false, Some(0)));
+        assert!(wall_badge_visible(false, false, true, Some(2)));
+        assert!(!wall_badge_visible(false, false, false, None));
+        // 2.10.50: a real 24h move shows at rest; flat
+        // and unknown do not camp on the Wall.
+        assert!(wall_badge_visible(false, false, false, Some(3)));
+        assert!(wall_badge_visible(false, false, false, Some(-3)));
+        assert!(!wall_badge_visible(false, false, false, Some(0)));
         // Selected only while the selection frame is up.
         assert!(wall_badge_selected(true, 1.0));
         assert!(!wall_badge_selected(true, 0.0));
@@ -1597,6 +1637,55 @@ mod tests {
         assert_eq!(rank_baseline_label(6 * 3_600_000), "6h");
         assert_eq!(rank_baseline_label(24 * 3_600_000), "24h");
         assert_eq!(rank_baseline_label(25 * 3_600_000), "25h");
+    }
+
+    /// 2.10.50 synthetic rank-history fixture: ranks
+    /// are rolling-24h-volume combined ranks; the
+    /// bubble delta is now vs the snapshot closest to
+    /// 24h ago (up green / down red / flat --), and a
+    /// young history labels its true window.
+    #[test]
+    fn rank_delta_24h_fixture_up_down_flat_and_young_label() {
+        use std::collections::HashMap;
+        let hour = 3_600_000i64;
+        let now = 200 * hour;
+        // Snapshots every 5m for 26h; only the baseline
+        // pick + the two endpoint maps matter here.
+        let times: Vec<i64> = (0..=26 * 12).map(|i| now - 26 * hour + i * 300_000).collect();
+        let base_ts = rank_baseline_pick(&times, now).unwrap();
+        assert_eq!(base_ts, now - 24 * hour, "closest to 24h ago");
+        assert_eq!(rank_baseline_label(now - base_ts), "24h");
+        let baseline: HashMap<String, usize> = [
+            ("BTC".into(), 1), ("ETH".into(), 2), ("SOL".into(), 5),
+            ("DOGE".into(), 9), ("NEW".into(), 50),
+        ].into_iter().collect();
+        let current: HashMap<String, usize> = [
+            ("BTC".into(), 1),   // flat
+            ("ETH".into(), 4),   // fell 2
+            ("SOL".into(), 2),   // climbed 3
+            ("DOGE".into(), 9),  // flat
+            ("FRESH".into(), 7), // no baseline -> unknown
+        ].into_iter().collect();
+        let deltas = rank_deltas_vs_baseline(&current, &baseline);
+        assert_eq!(deltas["BTC"], 0);
+        assert_eq!(deltas["ETH"], -2);
+        assert_eq!(deltas["SOL"], 3);
+        assert_eq!(deltas["DOGE"], 0);
+        assert!(!deltas.contains_key("FRESH"));
+        assert!(!deltas.contains_key("NEW"));
+        // Bubble rendering of the same numbers.
+        assert_eq!(rank_bubble(Some(deltas["SOL"]), false, "24h").0, Some(true));
+        assert_eq!(rank_bubble(Some(deltas["ETH"]), false, "24h").0, Some(false));
+        assert_eq!(rank_bubble(Some(deltas["BTC"]), false, "24h").2, "--");
+        // Young history (6h): baseline is the oldest
+        // eligible snapshot and the label says 6h --
+        // never dressed up as 24h.
+        let young: Vec<i64> = (0..=72).map(|i| now - 6 * hour + i * 300_000).collect();
+        let young_base = rank_baseline_pick(&young, now).unwrap();
+        assert_eq!(young_base, now - 6 * hour);
+        assert_eq!(rank_baseline_label(now - young_base), "6h");
+        // Under 10 minutes of history: no baseline.
+        assert_eq!(rank_baseline_pick(&[now - 5 * 60_000, now], now), None);
     }
 
     #[test]

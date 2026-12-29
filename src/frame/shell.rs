@@ -14,8 +14,6 @@ impl App {
                     View::Wall => "wall",
                     View::List => "list",
                     View::Focus => "single",
-                    View::Data => "data",
-                    View::Smart => "smart",
                     View::Settings => "settings",
                 };
                 let layout = format!(

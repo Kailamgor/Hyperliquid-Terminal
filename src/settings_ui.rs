@@ -11,7 +11,7 @@
 use crate::i18n::T;
 use crate::anim;
 use crate::theme;
-use crate::util::{set_settings_dropdown_open, HoverTextGate};
+use crate::util::{set_settings_dropdown_open, DbMaintState, DbMaintStatus, HoverTextGate};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Ui, Vec2};
 use hyperliquid_terminal::model::{Scope, TIMEFRAMES};
 use hyperliquid_terminal::settings::{
@@ -784,6 +784,7 @@ pub fn draw(
     db_path: &str,
     db_rows: i64,
     db_size: u64,
+    maint: &DbMaintStatus,
     monitors: &[(String, String)],
 ) -> (bool, bool, SettingsAction) {
     // Hermes-style centred narrow column (2.9.39, layout
@@ -808,7 +809,7 @@ pub fn draw(
     ui.allocate_ui_at_rect(col_rect, |ui| {
         ui.set_width(col_w);
         ui.set_max_width(col_w);
-        out = draw_column(ui, applied, s, texts, db_path, db_rows, db_size, monitors);
+        out = draw_column(ui, applied, s, texts, db_path, db_rows, db_size, maint, monitors);
     });
     out
 }
@@ -821,6 +822,7 @@ fn draw_column(
     db_path: &str,
     db_rows: i64,
     db_size: u64,
+    maint: &DbMaintStatus,
     monitors: &[(String, String)],
 ) -> (bool, bool, SettingsAction) {
     let mut changed = false;
@@ -845,9 +847,16 @@ fn draw_column(
     );
     ui.add_space(8.0);
     let scroll_h = ui.available_height().max(120.0);
+    // Preview hook (2.10.50): HLTERMINAL_SETTINGS_SCROLL=px
+    // pins the initial scroll offset so the Data section
+    // can be photographed; unset in normal use.
+    let scroll_offset = crate::util::env_override("SETTINGS_SCROLL")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.0);
     egui::ScrollArea::vertical()
         .max_height(scroll_h)
         .auto_shrink([false, false])
+        .vertical_scroll_offset(scroll_offset)
         .show(ui, |ui| {
         // Full content width minus scrollbar + safety margin
         // (2.9.6): raw available width put cards/toggles under
@@ -1052,6 +1061,19 @@ fn draw_column(
                     changed = true;
                 }
             });
+            row(ui, texts.db_cap, texts.desc_db_cap, |ui, w| {
+                // Discrete choices -> dropdown (2.10.50,
+                // Yip: 300mb / 500mb / 1gb), immediate
+                // apply like every settings edit; the
+                // caller wakes background slimming.
+                let opts: Vec<(i32, &str)> =
+                    vec![(300, "300 MB"), (500, "500 MB"), (1024, "1 GB")];
+                let mut cap = hyperliquid_terminal::settings::normalize_db_cap_mb(s.db_cap_mb) as i32;
+                if dropdown(ui, &pal, "db_cap", &mut cap, &opts, w) {
+                    s.db_cap_mb = cap as i64;
+                    changed = true;
+                }
+            });
             ui.separator();
             ui.add_space(6.0);
             ui.label(RichText::new(texts.db_note).small().weak());
@@ -1061,7 +1083,9 @@ fn draw_column(
             )
             .hover_text(db_path);
             // DB usage (2.9.19): rows + on-disk size (incl. WAL).
-            let rows_fmt = {
+            let rows_fmt = if db_rows < 0 {
+                "\u{2026}".to_string() // background count pending
+            } else {
                 let raw = db_rows.to_string();
                 let mut out = String::new();
                 for (i, c) in raw.chars().enumerate() {
@@ -1078,7 +1102,109 @@ fn draw_column(
                 format!("{:.0} KB", db_size as f64 / 1024.0)
             };
             ui.label(format!("{}: {}", texts.db_rows, rows_fmt));
-            ui.label(format!("{}: {}", texts.db_size, size_fmt));
+            // Size vs cap (2.10.50): never silent about
+            // an over-cap file -- the line itself shows
+            // both numbers, and a status line below says
+            // what the background thread is doing.
+            let cap_mb = hyperliquid_terminal::settings::normalize_db_cap_mb(s.db_cap_mb);
+            let cap_fmt = if cap_mb >= 1024 { "1 GB".to_string() } else { format!("{cap_mb} MB") };
+            let cap_bytes = (cap_mb as u64) * 1024 * 1024;
+            let over = db_size > cap_bytes || maint.over_cap;
+            let size_line = format!(
+                "{}: {} / {} {}",
+                texts.db_size, size_fmt, texts.db_cap_label, cap_fmt
+            );
+            if over {
+                ui.label(RichText::new(size_line).color(pal.down));
+            } else {
+                ui.label(size_line);
+            }
+            let fmt_rows = |n: usize| {
+                let raw = n.to_string();
+                let mut out = String::new();
+                for (i, c) in raw.chars().enumerate() {
+                    if i > 0 && (raw.len() - i) % 3 == 0 { out.push(','); }
+                    out.push(c);
+                }
+                out
+            };
+            match maint.state {
+                DbMaintState::Slimming => {
+                    let msg = if s.lang == Lang::Zh {
+                        format!("{}（已刪 {} 支最舊蠟燭）", texts.db_over, fmt_rows(maint.done_rows))
+                    } else {
+                        format!("{} ({} oldest candles deleted)", texts.db_over, fmt_rows(maint.done_rows))
+                    };
+                    ui.label(RichText::new(msg).small().color(pal.accent));
+                }
+                DbMaintState::Clearing => {
+                    let msg = if maint.total_rows > 0 {
+                        if s.lang == Lang::Zh {
+                            format!("{}：已刪 {} / {} 支蠟燭，畫面照常", texts.db_clearing, fmt_rows(maint.done_rows), fmt_rows(maint.total_rows))
+                        } else {
+                            format!("{}: {} / {} candles deleted, UI stays live", texts.db_clearing, fmt_rows(maint.done_rows), fmt_rows(maint.total_rows))
+                        }
+                    } else if s.lang == Lang::Zh {
+                        format!("{}：回收空間中，畫面照常", texts.db_clearing)
+                    } else {
+                        format!("{}: reclaiming space, UI stays live", texts.db_clearing)
+                    };
+                    ui.label(RichText::new(msg).small().color(pal.accent));
+                }
+                DbMaintState::Idle if over => {
+                    let msg = if maint.floor_reached {
+                        if s.lang == Lang::Zh {
+                            "超過上限：已刪至保護下限（每系列最新 300 支保留），揀大啲上限先再瘦".to_string()
+                        } else {
+                            "Over cap: protected floor reached (newest 300 per series kept); pick a larger cap to slim further".to_string()
+                        }
+                    } else {
+                        texts.db_over.to_string()
+                    };
+                    ui.label(RichText::new(msg).small().color(pal.down));
+                }
+                DbMaintState::Idle => {}
+            }
+            // Maintenance progress bar (2.10.50): slim/
+            // clear are >3s background jobs, so they get
+            // a real progress surface (Libraries.dev
+            // placement: >3s = progress, not decoration).
+            // Width eases toward the true fraction --
+            // never a fake number: clearing is done/total
+            // rows, slimming is cap/current size closing
+            // on 1. No beam/orb stacked on top.
+            if maint.state != DbMaintState::Idle {
+                let frac = match maint.state {
+                    DbMaintState::Clearing if maint.total_rows > 0 => {
+                        maint.done_rows as f32 / maint.total_rows as f32
+                    }
+                    DbMaintState::Slimming if db_size > 0 => {
+                        cap_bytes as f32 / db_size as f32
+                    }
+                    _ => 0.0,
+                }
+                .clamp(0.0, 1.0);
+                let shown = ui.ctx().animate_value_with_time(
+                    egui::Id::new("db_maint_progress"),
+                    frac,
+                    0.35,
+                );
+                let (bar, _) = ui.allocate_exact_size(
+                    egui::Vec2::new(ui.available_width().min(420.0), 6.0),
+                    egui::Sense::hover(),
+                );
+                let painter = ui.painter_at(bar);
+                painter.rect_filled(bar, 3.0, pal.cell_bg);
+                if shown > 0.005 {
+                    let fill = egui::Rect::from_min_size(
+                        bar.min,
+                        egui::Vec2::new(bar.width() * shown, bar.height()),
+                    );
+                    painter.rect_filled(fill, 3.0, pal.accent);
+                }
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                ui.add_space(4.0);
+            }
             ui.add_space(10.0);
             row(ui, texts.clear_data, texts.desc_clear, |ui, w| {
                 // Hold to confirm (2.9.29): destructive action

@@ -242,6 +242,35 @@ impl App {
         if self.candle_in_flight_set.contains(&req.key()) {
             return;
         }
+        // Coalesce same coin+TF+window across lanes
+        // (2.10.50): the dedup key carries fetch size /
+        // focus / history, so a visible 60-point fetch
+        // and a background 5m 60-point fetch for the
+        // same coin both flew (21 weight twice). Now:
+        // history never duplicates a queued/in-flight
+        // visible fetch; a visible fetch supersedes a
+        // queued history twin (its arrival fills memory
+        // + DB, the history twin would only fill DB and
+        // leave the cell a skeleton). Focus 300-point
+        // vs Wall 60-point are different windows and
+        // still both fly -- merging those would starve
+        // Single's long window.
+        let same_window = |r: &CandleReq| {
+            r.coin == req.coin && r.tf == req.tf && r.points == req.points
+        };
+        if history {
+            if self.candle_queue.iter().any(&same_window)
+                || self.candle_in_flight_set.iter().any(|k| {
+                    k.starts_with(&format!("{}|{}|{}|", req.coin, req.tf, req.points))
+                })
+            {
+                return;
+            }
+        } else if let Some(pos) = self.history_queue.iter().position(&same_window) {
+            let dropped = self.history_queue.remove(pos);
+            self.history_queued.remove(&dropped.key());
+            self.prefetch_total = self.prefetch_total.saturating_sub(1);
+        }
         if history {
             if self.history_queued.insert(req.key()) {
                 self.history_queue.push(req);
@@ -844,12 +873,7 @@ impl App {
             || self.all_markets.iter().any(|t| t.market.coin == coin)
         {
             self.apply_pinned_focus();
-            // Picking a coin on the Data page stays on
-            // Data (2.10.28): coin state is shared with
-            // Single either way, one trunk.
-            if self.view != View::Data {
-                self.switch_view(View::Focus);
-            }
+            self.switch_view(View::Focus);
             self.chart_view.offset = 0; // keep user candle count (2.9.3)
         } else {
             // Not loaded yet: resolve when the next ranking lands.

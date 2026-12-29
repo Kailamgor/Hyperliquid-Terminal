@@ -734,3 +734,42 @@ pub fn shimmer_bar(painter: &egui::Painter, rect: Rect, time: f64, phase: f32, b
         );
     }
 }
+
+/// Spring pop 0..~1.03 (2.10.50, Motion rule): hand-written
+/// damped spring step response for interaction feedback --
+/// funding/OI card opening, rank bubble arrival. Stiffness
+/// 320, damping 26 (damping >= 18 rule; zeta ~0.73, ~3%
+/// overshoot, settles ~0.35s). Pure function of elapsed
+/// time, no state, no allocation; callers scale/offset by
+/// it and request repaints only while it is still moving.
+/// Never used on numbers/data itself -- only the surface
+/// arriving -- so nothing readable is distorted.
+pub fn spring_pop(elapsed_secs: f32) -> f32 {
+    if elapsed_secs <= 0.0 { return 0.0; }
+    if elapsed_secs >= 0.6 { return 1.0; }
+    let (k, c) = (320.0f32, 26.0f32);
+    let w = k.sqrt();
+    let zeta = c / (2.0 * w);
+    let wd = w * (1.0 - zeta * zeta).sqrt();
+    let t = elapsed_secs;
+    1.0 - (-zeta * w * t).exp() * ((wd * t).cos() + (zeta * w / wd) * (wd * t).sin())
+}
+
+#[cfg(test)]
+mod spring_tests {
+    use super::spring_pop;
+    #[test]
+    fn spring_pop_bounds_and_settle() {
+        assert_eq!(spring_pop(0.0), 0.0);
+        assert_eq!(spring_pop(-1.0), 0.0);
+        let mut peak = 0.0f32;
+        for i in 0..=120 {
+            let v = spring_pop(i as f32 * 0.005);
+            assert!(v >= -0.001 && v <= 1.06, "t={} v={v}", i as f32 * 0.005);
+            peak = peak.max(v);
+        }
+        assert!(peak > 1.005 && peak < 1.06, "slight overshoot, peak={peak}");
+        assert!((spring_pop(0.6) - 1.0).abs() < 0.001);
+        assert!((spring_pop(2.0) - 1.0).abs() < 0.001);
+    }
+}

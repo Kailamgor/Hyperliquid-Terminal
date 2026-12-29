@@ -343,6 +343,21 @@ pub fn candle_priority(
 /// Global 429 cooldown seconds by consecutive rate-limit streak
 /// (2.9.7): 5 -> 10 -> 20 -> 30 cap. During cooldown the pump
 /// dispatches nothing, so a burst cannot keep hammering HL.
+/// One 429 wave, one penalty (2.10.50): returns the new
+/// (streak, cooldown_secs) only when no cooldown is already
+/// running. A 24-wide page returning 24x 429 -- or meta and
+/// candles 429ing together -- penalises once; the rest just
+/// requeue. Before this a single burst drove the streak to
+/// the 30s cap and recovery crawled behind drained tokens.
+pub fn rate_429_penalty(streak: u32, cooling: bool) -> Option<(u32, u64)> {
+    if cooling {
+        None
+    } else {
+        let next = streak + 1;
+        Some((next, rate_cooldown_secs(next)))
+    }
+}
+
 pub fn rate_cooldown_secs(streak: u32) -> u64 {
     match streak {
         0 => 0,
@@ -446,14 +461,6 @@ pub const CANDLE_BUDGET_INITIAL: f64 = 520.0;
 /// 16/s cap -- the 240/min HL-web guarantee is
 /// untouched).
 pub const CANDLE_BUDGET_HISTORY_RESERVE: f64 = 336.0;
-/// Smart Money polls keep the old small surplus gate
-/// (2.10.48): at the 336 history reserve a cold
-/// backfill would starve address polls for minutes;
-/// one poll is 40 weight and user-triggered tracking,
-/// so it may spend down to 84 like before. It can
-/// nibble the page-flip burst by at most a poll or
-/// two, never drain it like background history did.
-pub const CANDLE_BUDGET_SMART_RESERVE: f64 = 84.0;
 /// Visible overdraft (2.10.45): a page flip may borrow
 /// 168 weight (eight cheap requests) past an empty
 /// bucket so the first cells refresh immediately, then
@@ -465,15 +472,12 @@ pub const CANDLE_BUDGET_SMART_RESERVE: f64 = 84.0;
 /// sustained average never exceeds 16 weight/sec.
 pub const CANDLE_BUDGET_VISIBLE_OVERDRAFT: f64 = 168.0;
 pub const CANDLE_BUDGET_DEFICIT_FLOOR: f64 = -168.0;
-/// Non-candle REST charges against the same bucket
-/// (2.10.45): one Smart Money poll is two info calls
-/// (userFills + clearinghouseState, charged a
-/// conservative 20 + 20); the Data-page recentTrades
-/// seed is one info call. Before this they were
-/// unbudgeted -- 20 tracked addresses polled ~7
-/// weight/sec on top of the candle budget.
-pub const SMART_POLL_WEIGHT: f64 = 40.0;
-pub const RECENT_TRADES_WEIGHT: f64 = 20.0;
+/// (2.10.50: Smart Money polling and the Data-page
+/// recentTrades seed were removed with their pages;
+/// their weight charges and the smart reserve are
+/// gone -- no phantom deduction. Remaining lanes keep
+/// the same numbers: 16 weight/s cap, 336 history
+/// reserve, 168 visible overdraft.)
 
 /// Whether a visible candle request may dispatch now
 /// under the 16/s guarantee: tokens plus the bounded
@@ -580,11 +584,6 @@ pub fn wall_candle_rest_needed(
     }
 }
 
-/// Whether a Smart Money poll may dispatch now: same
-/// surplus rule as history, charged SMART_POLL_WEIGHT.
-pub fn smart_poll_affordable(tokens: f64) -> bool {
-    tokens >= CANDLE_BUDGET_SMART_RESERVE + SMART_POLL_WEIGHT
-}
 /// History freshness window (2.10.1): max(2 TF bars, 10 min).
 /// At 1m/3m the old 2-bar window made predictive targets go
 /// stale again ~2 minutes after filling, requeueing forever
@@ -1053,8 +1052,6 @@ mod tests {
         // visible terms.
         assert!(history_dispatch_affordable("1d", 0.0, w));
         assert!(!history_dispatch_affordable("1d", -148.0, w));
-        assert!(smart_poll_affordable(124.0));
-        assert!(!smart_poll_affordable(123.0));
         // Simulated worst case: bucket full, visible
         // spends capacity + overdraft, background lanes
         // are parked long before that.
@@ -1066,7 +1063,6 @@ mod tests {
         }
         assert!(spent <= CANDLE_BUDGET_CAPACITY + CANDLE_BUDGET_VISIBLE_OVERDRAFT);
         assert!(!history_dispatch_affordable("5m", tokens, w));
-        assert!(!smart_poll_affordable(tokens));
     }
 
     #[test]
@@ -1139,4 +1135,38 @@ mod tests {
         assert!(m.is_xyz());
     }
 
+}
+
+#[cfg(test)]
+mod rate_429_tests {
+    use super::rate_429_penalty;
+    #[test]
+    fn wave_of_24_429s_penalises_once() {
+        // Simulate a 24-wide page all returning 429, then
+        // meta 429ing into the same cooldown.
+        let mut streak = 0u32;
+        let mut cooling = false;
+        let mut penalties = 0;
+        for _ in 0..25 {
+            if let Some((next, secs)) = rate_429_penalty(streak, cooling) {
+                streak = next;
+                assert_eq!(secs, 5);
+                cooling = true;
+                penalties += 1;
+            }
+        }
+        assert_eq!(penalties, 1);
+        assert_eq!(streak, 1);
+        // Cooldown expires, still limited: second penalty
+        // escalates to 10s, third 20s, then 30s cap.
+        cooling = false;
+        let (s2, secs2) = rate_429_penalty(streak, cooling).unwrap();
+        assert_eq!((s2, secs2), (2, 10));
+        let (s3, secs3) = rate_429_penalty(s2, false).unwrap();
+        assert_eq!((s3, secs3), (3, 20));
+        let (s4, secs4) = rate_429_penalty(s3, false).unwrap();
+        assert_eq!((s4, secs4), (4, 30));
+        let (_, secs5) = rate_429_penalty(s4, false).unwrap();
+        assert_eq!(secs5, 30);
+    }
 }

@@ -22,7 +22,6 @@ pub enum CellAction {
     CopyCoin,
     ToggleWatch,
     OpenHl,
-    OpenData,
 }
 
 
@@ -158,6 +157,10 @@ pub fn draw_cell(
     // baseline (~24h, 2.10.43; None = no baseline yet)
     badge_selected: bool,
     badge_triggered: bool,
+    // Skeleton status (2.10.50): faint queue / 429
+    // label while the cell has no candles yet; None
+    // once data is in. Never the old big loading text.
+    load_label: Option<&str>,
 ) -> (CellAction, Option<i64>, bool) {
     let resp = ui.allocate_rect(rect, Sense::click());
     let painter = ui.painter_at(rect);
@@ -465,6 +468,15 @@ pub fn draw_cell(
             ],
             egui::Stroke::new(1.0_f32, base),
         );
+        if let Some(label) = load_label {
+            painter.text(
+                chart_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(10.5 * sc.max(0.85)),
+                pal.faint,
+            );
+        }
     }
 
     // Footer time axis (2.9.37): three points under the chart
@@ -575,14 +587,6 @@ pub fn draw_cell(
             action = CellAction::ToggleWatch;
             ui.close();
         }
-        // Item 3 = Open Data (2.10.31, Yip "3open data
-        // del pin"): focus this coin on the Data page.
-        // K-line opens by double click / Enter; the Pin
-        // item is deleted.
-        if menu_item(ui, pal, 5, texts.open_data, false, false) {
-            action = CellAction::OpenData;
-            ui.close();
-        }
         if menu_item(ui, pal, 4, texts.copy_coin, false, false) {
             action = CellAction::CopyCoin;
             ui.close();
@@ -602,6 +606,7 @@ pub fn draw_cell(
         resp.hovered() || preview_pin,
         badge_selected,
         badge_triggered,
+        badge_delta,
     );
     (action, hover_ts, show_bubble)
 }
@@ -623,7 +628,7 @@ pub fn draw_cell(
 /// never an emoji or font glyph. Widths are measured
 /// with real font metrics; the tier is chosen by
 /// model::wall_bubble_compact, never truncated.
-pub fn draw_rank_bubble(ui: &Ui, rect: Rect, delta: Option<i32>, window_label: &str, pal: &Palette) {
+pub fn draw_rank_bubble(ui: &Ui, rect: Rect, delta: Option<i32>, window_label: &str, age_secs: f32, pal: &Palette) {
     let compact_font = rect.width() < 170.0;
     let font = if compact_font { 9.5 } else { 10.5 };
     let pad = if compact_font { 5.5 } else { 7.0 };
@@ -655,7 +660,15 @@ pub fn draw_rank_bubble(ui: &Ui, rect: Rect, delta: Option<i32>, window_label: &
         rect.width(),
         width,
     );
-    let bubble = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
+    // Spring arrival (2.10.50): a freshly triggered
+    // bubble pops from 85% on anim::spring_pop (damping
+    // 26, ~3% overshoot); settled bubbles (age large)
+    // are exactly full size, geometry unchanged.
+    let pop = 0.85 + 0.15 * crate::anim::spring_pop(age_secs);
+    let bubble = Rect::from_center_size(
+        Pos2::new(x + w / 2.0, y + h / 2.0),
+        Vec2::new(w * pop, h * pop),
+    );
     // Painter clipped to the bubble's neighbourhood (the
     // bubble straddles the frame, so the cell clip would
     // cut the floating half off).

@@ -72,20 +72,40 @@ impl App {
         if let Some(v) = env_override("GRID") {
             settings.grid_mode = GridMode::from_key(&v);
         }
-        // Prune off the startup path (2.10.49 restart
-        // hardening): own connection on a thread, delayed
-        // 15s so it never competes with first paint /
-        // first-page writes, gated to once per ~20h via
-        // the last_prune_ms setting (most restarts prune
-        // nothing at all), chunked deletes with the write
-        // lock released between chunks, and open retried
-        // instead of silently dying under a lock. First
-        // paint never waits on it; failure only means the
-        // next launch tries again.
+        // Background DB maintenance (2.10.50; prune
+        // rules from 2.10.49 unchanged): ONE thread owns
+        // retention prune (delayed 15s, once per ~20h
+        // via last_prune_ms, chunked deletes), size-cap
+        // slimming (stat check every 60s + on cap change;
+        // freelist reclaim first, then oldest-candle
+        // batches, newest 300/series protected) and
+        // clear-data (batched, progress in shared
+        // status). Startup itself only stats the file:
+        // an over-cap DB (the reported 1.70 GB) is
+        // flagged in the shared status immediately and
+        // slimmed in the background after the same 15s
+        // first-page grace -- first paint never waits,
+        // first-page load never competes. Open retried
+        // instead of silently dying under a lock.
+        let db_maint = std::sync::Arc::new(DbMaintShared::new(settings.db_cap_mb));
+        let (db_maint_tx, db_maint_rx) = channel::<DbMaintCmd>();
+        {
+            let size = db.file_size();
+            let cap = db_maint.cap_bytes.load(std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut st) = db_maint.status.lock() {
+                st.size_bytes = size;
+                st.over_cap = size > cap;
+            }
+            startup_log(&format!(
+                "db size {size} bytes, cap {cap} bytes{}",
+                if size > cap { " (over cap, background slim queued)" } else { "" }
+            ));
+        }
         {
             let (path, days) = (db.path.clone(), settings.retention_days);
+            let shared = db_maint.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(15));
+                use std::sync::atomic::Ordering;
                 let mut bg = None;
                 for attempt in 0..15 {
                     match Db::open(path.clone()) {
@@ -95,7 +115,7 @@ impl App {
                         }
                         Err(e) => {
                             if attempt == 14 {
-                                startup_log(&format!("prune db open FAILED after retries: {e}"));
+                                startup_log(&format!("db maintenance open FAILED after retries: {e}"));
                             }
                             std::thread::sleep(Duration::from_secs(2));
                         }
@@ -103,21 +123,124 @@ impl App {
                 }
                 let Some(bg) = bg else { return };
                 bg.set_busy_timeout_ms(10_000);
-                let last_prune = bg
-                    .get_setting("last_prune_ms")
-                    .and_then(|v| v.parse::<i64>().ok())
-                    .unwrap_or(0);
-                if now_ms() - last_prune < 20 * 3_600_000 {
-                    startup_log("prune skipped (ran within 20h)");
-                    return;
+                // Row count for the settings page, counted
+                // here so the UI never scans a large index.
+                if let Ok(mut st) = shared.status.lock() {
+                    st.rows = bg.candle_count();
+                    st.size_bytes = bg.file_size();
                 }
-                let started = Instant::now();
-                let deleted = bg.prune(days, now_ms());
-                bg.set_setting("last_prune_ms", &now_ms().to_string());
-                startup_log(&format!(
-                    "prune done: {deleted} rows in {}ms",
-                    started.elapsed().as_millis()
-                ));
+                startup_log("db maintenance ready");
+                // First-page grace before prune/slim work.
+                std::thread::sleep(Duration::from_secs(15));
+                let mut prune_checked = false;
+                let mut last_cap_check = Instant::now() - Duration::from_secs(61);
+                loop {
+                    // Clear requests first: user-initiated,
+                    // progress visible in settings.
+                    while let Ok(cmd) = db_maint_rx.try_recv() {
+                        match cmd {
+                            DbMaintCmd::ClearData => {
+                                shared.clearing.store(true, Ordering::Relaxed);
+                                if let Ok(mut st) = shared.status.lock() {
+                                    st.state = DbMaintState::Clearing;
+                                    st.done_rows = 0;
+                                    st.total_rows = 0;
+                                }
+                                let started = Instant::now();
+                                let shared_cb = shared.clone();
+                                let report = bg.clear_market_data_batched(&mut |p| {
+                                    if let Ok(mut st) = shared_cb.status.lock() {
+                                        st.done_rows = p.done_rows;
+                                        st.total_rows = p.total_rows;
+                                    }
+                                });
+                                shared.clearing.store(false, Ordering::Relaxed);
+                                let cap = shared.cap_bytes.load(Ordering::Relaxed);
+                                if let Ok(mut st) = shared.status.lock() {
+                                    st.state = DbMaintState::Idle;
+                                    st.size_bytes = report.after_bytes;
+                                    st.rows = bg.candle_count();
+                                    st.over_cap = report.after_bytes > cap;
+                                    st.floor_reached = false;
+                                    st.clear_done_seq += 1;
+                                }
+                                startup_log(&format!(
+                                    "clear done: {} rows, {} -> {} bytes in {}ms{}",
+                                    report.deleted_rows,
+                                    report.before_bytes,
+                                    report.after_bytes,
+                                    started.elapsed().as_millis(),
+                                    report.error.as_deref().map(|e| format!(" ({e})")).unwrap_or_default()
+                                ));
+                            }
+                        }
+                    }
+                    if !prune_checked {
+                        prune_checked = true;
+                        let last_prune = bg
+                            .get_setting("last_prune_ms")
+                            .and_then(|v| v.parse::<i64>().ok())
+                            .unwrap_or(0);
+                        if now_ms() - last_prune < 20 * 3_600_000 {
+                            startup_log("prune skipped (ran within 20h)");
+                        } else {
+                            let started = Instant::now();
+                            let deleted = bg.prune(days, now_ms());
+                            bg.set_setting("last_prune_ms", &now_ms().to_string());
+                            startup_log(&format!(
+                                "prune done: {deleted} rows in {}ms",
+                                started.elapsed().as_millis()
+                            ));
+                        }
+                    }
+                    let check_now = shared.check_now.swap(false, Ordering::Relaxed);
+                    if check_now || last_cap_check.elapsed() >= Duration::from_secs(60) {
+                        last_cap_check = Instant::now();
+                        let cap = shared.cap_bytes.load(Ordering::Relaxed);
+                        let size = bg.file_size();
+                        if let Ok(mut st) = shared.status.lock() {
+                            st.size_bytes = size;
+                            st.rows = bg.candle_count();
+                            st.over_cap = size > cap;
+                            if size <= cap {
+                                st.floor_reached = false;
+                            }
+                        }
+                        if size > cap {
+                            if let Ok(mut st) = shared.status.lock() {
+                                st.state = DbMaintState::Slimming;
+                                st.done_rows = 0;
+                                st.total_rows = 0;
+                            }
+                            let started = Instant::now();
+                            let shared_cb = shared.clone();
+                            let report = bg.slim_to_cap(cap, &mut |p| {
+                                if let Ok(mut st) = shared_cb.status.lock() {
+                                    st.done_rows = p.done_rows;
+                                }
+                            });
+                            if let Ok(mut st) = shared.status.lock() {
+                                st.state = DbMaintState::Idle;
+                                st.size_bytes = report.after_bytes;
+                                st.rows = bg.candle_count();
+                                st.over_cap = report.after_bytes > cap;
+                                st.floor_reached = report.floor_reached;
+                                st.slim_done_seq += 1;
+                            }
+                            startup_log(&format!(
+                                "slim done: {} -> {} bytes (cap {}), deleted {} rows{} in {}ms{}",
+                                report.before_bytes,
+                                report.after_bytes,
+                                cap,
+                                report.deleted_rows,
+                                if report.converted { ", legacy db converted" } else { "" },
+                                started.elapsed().as_millis(),
+                                report.error.as_deref().map(|e| format!(" ({e})")).unwrap_or_default()
+                            ));
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
             });
         }
         // Layout memory (2.8): last scope/TF/view/tab restore;
@@ -210,6 +333,7 @@ impl App {
         let (db_writer, db_writer_rx) = channel::<DbWrite>();
         {
             let path = db.path.clone();
+            let maint_shared = db_maint.clone();
             std::thread::spawn(move || {
                 // Writer open retried (2.10.49): before
                 // this, one busy-lock failure at startup
@@ -245,9 +369,17 @@ impl App {
                 wdb.set_busy_timeout_ms(10_000);
                 startup_log("db writer ready");
                 while let Ok(write) = db_writer_rx.recv() {
+                    // Clear in progress (2.10.50): drop
+                    // candle writes so fresh rows
+                    // cannot resurrect behind the delete
+                    // cursor; they refetch after the
+                    // clear. Settings/markets always land.
+                    let clearing = maint_shared
+                        .clearing
+                        .load(std::sync::atomic::Ordering::Relaxed);
                     match write {
                         DbWrite::Candles(coin, tf, cs) => {
-                            if !cs.is_empty() {
+                            if !clearing && !cs.is_empty() {
                                 wdb.upsert_candles(&coin, &tf, &cs);
                             }
                         }
@@ -260,6 +392,9 @@ impl App {
                             wdb.save_last_markets(scope, &markets);
                         }
                         DbWrite::RankSnapshot { ts, ranks, keep_ms } => {
+                            // Rank history survives clear
+                            // (2.10.50), so snapshots keep
+                            // landing during one.
                             wdb.save_rank_snapshot(ts, &ranks, keep_ms);
                         }
                     }
@@ -278,61 +413,6 @@ impl App {
             .and_then(|v| v.parse::<usize>().ok())
             .map(clamp_points)
             .unwrap_or(chart::FOCUS_DEFAULT_VISIBLE);
-        // Data-page sources + opacity (2.10.28), DB-backed;
-        // default HYPE only, 85%. Env OF_SOURCES=bn,okx,lit,
-        // hype overrides for preview screenshots only.
-        let mut of_mask = [false, false, false, true];
-        if let Some(v) = db.get_setting("of_sources") {
-            let parts: Vec<&str> = v.split(',').collect();
-            if parts.len() == 4 {
-                for (i, part) in parts.iter().enumerate() {
-                    of_mask[i] = *part == "1";
-                }
-                if of_mask.iter().all(|on| !*on) {
-                    of_mask = [false, false, false, true];
-                }
-            }
-        }
-        if let Some(v) = env_override("OF_SOURCES") {
-            let mut m = [false; 4];
-            for part in v.split(',') {
-                match part.trim().to_ascii_lowercase().as_str() {
-                    "bn" => m[0] = true,
-                    "okx" => m[1] = true,
-                    "lit" => m[2] = true,
-                    "hype" | "hl" => m[3] = true,
-                    _ => {}
-                }
-            }
-            if m.iter().any(|on| *on) {
-                of_mask = m;
-            }
-        }
-        // Data-page card strip (2.10.32): only the cell
-        // order persists (data_card_order); all six
-        // cards are always in the bottom strip and the
-        // trio keeps full height. The 2.10.31 keys
-        // data_cards / data_card_density are not read
-        // any more -- stale mask/density values can
-        // neither hide a cell nor break the strip. Bad
-        // order values fall back to the default order.
-        // Env DATA_CARD_ORDER overrides for screenshots;
-        // DATA_HOVER=liq|cvd|oi|trades|screener|funding
-        // pins that card's float open for preview shots.
-        let mut data_cards = hyperliquid_terminal::model::DataCardLayout::from_db(
-            db.get_setting("data_card_order").as_deref(),
-        );
-        if let Some(v) = env_override("DATA_CARD_ORDER") {
-            data_cards.order =
-                hyperliquid_terminal::model::DataCardLayout::parse_order(Some(&v));
-        }
-        let data_hover_pin = env_override("DATA_HOVER")
-            .and_then(|v| hyperliquid_terminal::model::DataCard::from_key(&v));
-        let of_alpha_pct = env_override("OF_ALPHA")
-            .and_then(|v| v.parse::<i64>().ok())
-            .or_else(|| db.get_setting("of_alpha_pct").and_then(|v| v.parse::<i64>().ok()))
-            .map(hyperliquid_terminal::model::clamp_of_alpha_pct)
-            .unwrap_or(85);
         // Wall rank-bubble triggers (2.10.40): restore the
         // unexpired 15-minute windows; stale/corrupt values
         // parse to empty (old DB residual never crashes).
@@ -348,13 +428,6 @@ impl App {
         // ~123k rows; starts empty here.
         let rank_history: std::collections::VecDeque<(i64, HashMap<String, usize>)> =
             std::collections::VecDeque::new();
-        // Smart Money tracked addresses (2.10.42): DB-persisted,
-        // empty by default -- no shipped/invented addresses.
-        let smart_addresses = db
-            .get_setting("smart_addresses")
-            .map(|j| hyperliquid_terminal::model::smart_addresses_from_json(&j))
-            .unwrap_or_default();
-        let smart_selected = smart_addresses.first().map(|a| a.address.clone());
         let start_maximized = settings.start_maximized;
         let mut app = App {
             db,
@@ -362,15 +435,12 @@ impl App {
             view: match env_override("VIEW").as_deref() {
                 Some("settings") => View::Settings,
                 Some("focus") | Some("single") => View::Focus,
-                Some("data") => View::Data,
-                Some("smart") => View::Smart,
                 Some("top48") | Some("list") | Some("watchlist") => View::List,
                 Some(_) => View::Wall,
                 None => match layout_view.as_deref() {
                     Some("list") => View::List,
                     Some("single") => View::Focus,
-                    Some("data") => View::Data,
-                    Some("smart") => View::Smart,
+                    // legacy "data"/"smart" layout falls back to Wall (2.10.50)
                     Some("settings") => View::Settings,
                     _ => View::Wall,
                 },
@@ -399,51 +469,9 @@ impl App {
             ws_db_flush_at: None,
             ws_rerank_at: None,
             ws_markets_save_at: None,
-            of_coin: String::new(),
-            of_sources: [
-                OfSourceState::new(of_mask[0]),
-                OfSourceState::new(of_mask[1]),
-                OfSourceState::new(of_mask[2]),
-                OfSourceState::new(of_mask[3]),
-            ],
-            of_heat: std::collections::VecDeque::new(),
-            of_alpha_pct,
-            of_notice: String::new(),
-            of_ext_gen: [
-                std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            ],
-            of_ext_sub: [None, None, None],
-            data_cards,
-            data_hover: hyperliquid_terminal::model::CardHover::default(),
-            data_hover_pin,
-            oi_coin: String::new(),
-            oi_hist: std::collections::VecDeque::new(),
-            oi_last_sample: None,
-            liq_prints: std::collections::VecDeque::new(),
-            liq_status: 3,
-            liq_note: String::new(),
-            liq_last_at: None,
-            liq_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            liq_sub: None,
-            smart_addresses,
-            smart_input: String::new(),
-            smart_label_input: String::new(),
-            smart_selected,
-            smart_accounts: HashMap::new(),
-            smart_fills: HashMap::new(),
-            smart_seen: HashMap::new(),
-            smart_baseline: HashSet::new(),
-            smart_unread: 0,
-            smart_toasts: Vec::new(),
-            smart_events: std::collections::VecDeque::new(),
-            smart_poll_next: None,
-            smart_poll_idx: 0,
-            smart_in_flight: None,
-            smart_last_poll: HashMap::new(),
-            smart_error: String::new(),
-            smart_delete_hold: None,
+            funding_card_open: env_override("FUNDING_CARD").as_deref() == Some("1"),
+            funding_card_anchor: None,
+            oi_samples: HashMap::new(),
             focus_fetched_at: HashMap::new(),
             focus_attempt_at: HashMap::new(),
             daily_hl: HashMap::new(),
@@ -518,6 +546,10 @@ impl App {
             rank_triggers,
             rank_trigger_saved_at: None,
             db_writer,
+            db_maint,
+            db_maint_tx,
+            db_clear_seen_seq: 0,
+            db_stats_cache: None,
             pending_focus_coin: None,
             grid_capacity_mode: GridMode::Wall24,
             wall_watch: false,
@@ -679,61 +711,6 @@ impl App {
             _ => {}
         }
 
-        // Smart Money preview seed (2.10.42, env-gated SYNTHETIC):
-        // HLTERMINAL_SMART_DEMO=1 shows a populated page for
-        // screenshots. Clearly labelled DEMO, never persisted,
-        // address is the zero-ish placeholder, fills invented
-        // for layout only -- never presented as live data.
-        if env_override("SMART_DEMO").as_deref() == Some("1") {
-            use hyperliquid_terminal::model::{SmartAccount, SmartAddress, SmartFill, SmartPosition};
-            let addr = "0x0000000000000000000000000000000000000001".to_string();
-            app.smart_addresses = vec![
-                SmartAddress { address: addr.clone(), label: "DEMO whale".into() },
-                SmartAddress {
-                    address: "0x0000000000000000000000000000000000000002".into(),
-                    label: "DEMO second".into(),
-                },
-            ];
-            app.smart_selected = Some(addr.clone());
-            app.smart_accounts.insert(addr.clone(), SmartAccount {
-                account_value: 1_234_567.0,
-                withdrawable: 456_789.0,
-                positions: vec![
-                    SmartPosition { coin: "BTC".into(), szi: 2.5, entry_px: 97_500.0,
-                        position_value: 246_250.0, unrealized_pnl: 6_250.0,
-                        liquidation_px: Some(78_000.0), leverage: 5.0 },
-                    SmartPosition { coin: "ETH".into(), szi: -40.0, entry_px: 3_420.0,
-                        position_value: 134_800.0, unrealized_pnl: -2_000.0,
-                        liquidation_px: Some(4_100.0), leverage: 3.0 },
-                ],
-            });
-            let now = now_ms();
-            app.smart_fills.insert(addr.clone(), vec![
-                SmartFill { coin: "BTC".into(), px: 98_500.0, sz: 1.2, side: "B".into(),
-                    time_ms: now - 120_000, start_position: 1.3, dir: "Open Long".into(),
-                    closed_pnl: 0.0, hash: "0xdemo1".into(), oid: 1, tid: 1,
-                    crossed: true, fee: 42.0 },
-                SmartFill { coin: "ETH".into(), px: 3_370.0, sz: 40.0, side: "A".into(),
-                    time_ms: now - 900_000, start_position: 0.0, dir: "Open Short".into(),
-                    closed_pnl: 0.0, hash: "0xdemo2".into(), oid: 2, tid: 2,
-                    crossed: true, fee: 48.0 },
-                SmartFill { coin: "SOL".into(), px: 212.5, sz: 300.0, side: "A".into(),
-                    time_ms: now - 3_600_000, start_position: 300.0, dir: "Close Long".into(),
-                    closed_pnl: 8_400.0, hash: "0xdemo3".into(), oid: 3, tid: 3,
-                    crossed: false, fee: 22.0 },
-            ]);
-            app.smart_baseline.insert(addr.clone());
-            // Preview only: keep synthetic data from being
-            // overwritten by a live poll of the placeholder.
-            app.smart_poll_next = Some(Instant::now() + Duration::from_secs(3600));
-            app.smart_last_poll.insert(addr, Instant::now());
-            app.smart_events.push_front((now - 120_000,
-                "【大額】聰明錢 DEMO whale：Open Long BTC 1.2 @ 98500（約 $118200）".into()));
-            app.smart_toasts.push((
-                "【大額】聰明錢 DEMO whale：Open Long BTC 1.2 @ 98500（約 $118200）".into(),
-                Instant::now(),
-            ));
-        }
         if env_override("SHOT_OFFLINE").as_deref() == Some("1")
             && !app.markets.is_empty()
         {
@@ -745,6 +722,25 @@ impl App {
                 }).collect();
             app.ticker = items.clone();
             app.all_markets = items.clone();
+            // Funding/OI card preview seed (2.10.50,
+            // env-gated SYNTHETIC OI history for shots):
+            // HLTERMINAL_FUNDING_CARD=1 opens the card and
+            // seeds a 42m session OI baseline so the
+            // change + true-window label are visible
+            // offline. Never persisted, never live data.
+            if env_override("FUNDING_CARD").as_deref() == Some("1") {
+                let now = now_ms();
+                for item in &items {
+                    let notional = oi_notional(
+                        item.market.open_interest, item.market.price);
+                    if notional > 0.0 {
+                        let ring = app.oi_samples
+                            .entry(item.market.coin.clone()).or_default();
+                        push_oi_sample(ring, now - 42 * 60_000, notional * 0.968);
+                        push_oi_sample(ring, now, notional);
+                    }
+                }
+            }
             for list in app.top48_lists.iter_mut() {
                 *list = items.clone();
             }
@@ -826,173 +822,6 @@ impl App {
                 app.all_markets = all;
             }
         }
-        // Orderflow preview seed (2.10.27, env-gated;
-        // multi-source 2.10.28 via HLTERMINAL_OF_SOURCES):
-        // HLTERMINAL_OF_SEED=1 synthesises per-source
-        // book/trades/heat around the focus price so
-        // offline screenshots can verify the Data panels
-        // and source chips. Preview data only; the live
-        // path never fabricates prints or statuses.
-        if env_override("OF_SEED").as_deref() == Some("1") && !app.markets.is_empty() {
-            let m = app.markets[app.focus_idx.min(app.markets.len() - 1)].clone();
-            let mid = if m.price > 0.0 { m.price } else { 49_371.0 };
-            app.of_coin = m.coin.clone();
-            let tick = orderflow::heat_bucket(mid) / 5.0;
-            let mut bids = Vec::new();
-            let mut asks = Vec::new();
-            let mut rng: u64 = 0x2_10_27;
-            let mut rnd = move || {
-                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
-                ((rng >> 33) % 1000) as f64 / 1000.0
-            };
-            for i in 0..20 {
-                bids.push(hyperliquid_terminal::model::BookLevel {
-                    px: mid - tick * (i as f64 + 1.0),
-                    sz: 0.2 + rnd() * 2.4,
-                    n: 1 + (rnd() * 9.0) as u32,
-                });
-                asks.push(hyperliquid_terminal::model::BookLevel {
-                    px: mid + tick * (i as f64 + 1.0),
-                    sz: 0.2 + rnd() * 2.4,
-                    n: 1 + (rnd() * 9.0) as u32,
-                });
-            }
-            let now = now_ms();
-            // Per enabled source: own book (OKX 5 levels,
-            // others 20, slight price offset per venue),
-            // live status for the chip preview.
-            let enabled: Vec<usize> = (0..4).filter(|i| app.of_sources[*i].enabled).collect();
-            for (k, i) in enabled.iter().enumerate() {
-                let off = (k as f64 - 1.0) * tick * 0.6;
-                let take = if *i == 1 { 5 } else { 20 };
-                let b: Vec<_> = bids.iter().take(take)
-                    .map(|l| hyperliquid_terminal::model::BookLevel { px: l.px + off, ..*l }).collect();
-                let a: Vec<_> = asks.iter().take(take)
-                    .map(|l| hyperliquid_terminal::model::BookLevel { px: l.px + off, ..*l }).collect();
-                app.of_sources[*i].book = Some((b, a, now));
-                app.of_sources[*i].status = 1;
-                app.of_sources[*i].last_at = Some(Instant::now() + Duration::from_secs(3600));
-            }
-            let bucket = orderflow::heat_bucket(mid);
-            for k in 0..300i64 {
-                let drift = ((k as f64 / 300.0) - 0.5) * bucket * 2.0;
-                let b: Vec<_> = bids.iter().map(|l| hyperliquid_terminal::model::BookLevel { px: l.px + drift, ..*l }).collect();
-                let a: Vec<_> = asks.iter().map(|l| hyperliquid_terminal::model::BookLevel { px: l.px + drift, ..*l }).collect();
-                app.of_heat.push_back(orderflow::make_heat_col(now - (300 - k) * 100, &b, &a, bucket));
-            }
-            // Trades across the last 14 TF candles,
-            // round-robin across enabled sources.
-            let tf_ms = tf_millis(&app.tf);
-            let base = now - now.rem_euclid(tf_ms);
-            let mut seq = 0usize;
-            for c in 0..14i64 {
-                for j in 0..90 {
-                    let px = mid + (rnd() - 0.5) * bucket * 36.0 + (c as f64 - 7.0) * bucket * 6.0;
-                    let src = enabled[seq % enabled.len().max(1)];
-                    seq += 1;
-                    app.of_sources[src].trades.push_back(hyperliquid_terminal::model::TradePrint {
-                        ts: base - (13 - c) * tf_ms + (j as i64 * tf_ms / 90),
-                        px,
-                        sz: 0.05 + rnd() * rnd() * 6.0,
-                        buy: rnd() > 0.48,
-                        src: src as u8,
-                    });
-                    app.of_sources[src].trade_count += 1;
-                }
-            }
-            // Preview-only big cluster (2.10.29): two
-            // adjacent candles with an outsized print in
-            // the same bucket (~11M notional at BTC scale)
-            // so the purple big-block + label can be
-            // verified offline. Synthetic seed only; the
-            // live path never fabricates prints.
-            {
-                let src = enabled[0];
-                let big_sz = 11_000_000.0 / mid.max(1.0);
-                for c in [10i64, 11] {
-                    app.of_sources[src].trades.push_back(hyperliquid_terminal::model::TradePrint {
-                        ts: base - (13 - c) * tf_ms + tf_ms / 2,
-                        px: mid + bucket * 2.0,
-                        sz: big_sz,
-                        buy: true,
-                        src: src as u8,
-                    });
-                    app.of_sources[src].trade_count += 1;
-                }
-                // One outsized recent print for the
-                // heatmap purple-edge bubble.
-                app.of_sources[src].trades.push_back(hyperliquid_terminal::model::TradePrint {
-                    ts: now - 8_000,
-                    px: mid + bucket * 0.5,
-                    sz: big_sz * 0.6,
-                    buy: true,
-                    src: src as u8,
-                });
-                app.of_sources[src].trade_count += 1;
-            }
-            // Recent prints inside the heatmap window so
-            // source-edge bubbles show in the preview.
-            for j in 0..56i64 {
-                let src = enabled[(j as usize) % enabled.len().max(1)];
-                app.of_sources[src].trades.push_back(hyperliquid_terminal::model::TradePrint {
-                    ts: now - 29_000 + j * 500,
-                    px: mid + (rnd() - 0.5) * bucket * 8.0,
-                    sz: 0.05 + rnd() * rnd() * 2.0,
-                    buy: rnd() > 0.48,
-                    src: src as u8,
-                });
-                app.of_sources[src].trade_count += 1;
-            }
-            // Seed focus candles if DB cache is empty so the
-            // footprint columns exist in the preview.
-            if app.focus_candles.get(&m.coin).map(|c| c.is_empty()).unwrap_or(true) {
-                let mut cs = Vec::new();
-                let mut px = mid - bucket * 5.0;
-                for c in 0..120i64 {
-                    let open = px;
-                    let close = open + (rnd() - 0.46) * bucket * 3.0;
-                    cs.push(Candle {
-                        ts: base - (119 - c) * tf_ms,
-                        open,
-                        high: open.max(close) + rnd() * bucket,
-                        low: open.min(close) - rnd() * bucket,
-                        close,
-                        volume: 40.0 + rnd() * 160.0,
-                    });
-                    px = close;
-                }
-                app.focus_candles.insert(m.coin.clone(), cs);
-            }
-            // Card preview seed (2.10.31): synthetic
-            // liquidation prints + OI session samples so
-            // the six-card screenshot shows every card
-            // populated. Cards label this 合成預覽 /
-            // synthetic preview while OF_SEED is on; the
-            // live path only ever shows real forceOrder
-            // prints and real HL meta samples.
-            app.liq_status = 1;
-            app.liq_last_at = Some(Instant::now());
-            for j in 0..9i64 {
-                app.liq_prints.push_back(hyperliquid_terminal::model::LiqPrint {
-                    ts: now - 240_000 + j * 27_000,
-                    px: mid + (rnd() - 0.5) * bucket * 10.0,
-                    sz: 0.4 + rnd() * rnd() * 14.0,
-                    long_liquidated: rnd() > 0.42,
-                });
-            }
-            {
-                let base_oi = if m.open_interest > 0.0 { m.open_interest } else { 12_000.0 };
-                app.oi_coin = m.coin.clone();
-                for j in 0..60i64 {
-                    let drift = 1.0 + (j as f64 / 60.0) * 0.018 + (rnd() - 0.5) * 0.004;
-                    let oi = base_oi * drift;
-                    app.oi_hist.push_back((now - (59 - j) * 5_000, oi * mid, oi));
-                }
-                app.oi_last_sample = Some(Instant::now());
-            }
-        }
-        // First page absolute priority (2.10.48): queue
-        // the cached first page's candle seed/heal NOW,
         // in parallel with the first meta fetch, instead
         // of waiting for meta to land before queueing
         // (the old order serialised meta RTT + candle
@@ -1011,8 +840,6 @@ impl App {
                 View::Wall => "wall",
                 View::Focus => "single",
                 View::List => "list",
-                View::Data => "data",
-                View::Smart => "smart",
                 View::Settings => "settings",
             },
             app.candle_queue.len(),
@@ -1036,10 +863,6 @@ impl Drop for App {
         use std::sync::atomic::Ordering::Relaxed;
         self.ws_trunk_gen.fetch_add(1, Relaxed);
         self.ws_gen.fetch_add(1, Relaxed);
-        self.liq_gen.fetch_add(1, Relaxed);
-        for g in &self.of_ext_gen {
-            g.fetch_add(1, Relaxed);
-        }
     }
 }
 

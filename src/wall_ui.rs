@@ -149,7 +149,7 @@ impl App {
         let mut pill_hover: Option<i64> = None;
         // Rank bubbles (2.10.40) draw after the whole grid
         // + selection cursor so they float over the frame.
-        let mut corner_bubbles: Vec<(Rect, Option<i32>, String)> = Vec::new();
+        let mut corner_bubbles: Vec<(Rect, Option<i32>, String, f32)> = Vec::new();
         for slot in 0..mode.cells() {
             let i = range.start + slot;
             let (r, c) = (slot / cols, slot % cols);
@@ -212,6 +212,36 @@ impl App {
                         ),
                     )
                 };
+                // Skeleton status (2.10.50): say why the
+                // cell is empty -- 429 cooldown, fetch in
+                // flight, or queued for weight -- in
+                // faint small text, no fake data.
+                let load_label: Option<String> = if slice.len() >= 2 {
+                    None
+                } else if let Some(until) = self.rate_cooldown_until
+                    .filter(|u| Instant::now() < *u)
+                {
+                    let secs = until.duration_since(Instant::now()).as_secs() + 1;
+                    Some(if self.settings.lang == Lang::Zh {
+                        format!("限流等候 {secs}s")
+                    } else {
+                        format!("rate limited {secs}s")
+                    })
+                } else if self.candle_in_flight_set.iter().any(|k| {
+                    k.starts_with(&format!("{}|{}|", m.coin, self.tf))
+                }) {
+                    Some(if self.settings.lang == Lang::Zh {
+                        "攞緊數據".to_string()
+                    } else {
+                        "fetching".to_string()
+                    })
+                } else {
+                    Some(if self.settings.lang == Lang::Zh {
+                        "排隊中".to_string()
+                    } else {
+                        "queued".to_string()
+                    })
+                };
                 let (cell_action, cell_hover_ts, show_bubble) = wall::draw_cell(
                     ui,
                     rect,
@@ -240,12 +270,26 @@ impl App {
                     badge_delta,
                     badge_selected,
                     badge_triggered,
+                    load_label.as_deref(),
                 );
                 if show_bubble {
+                    // Bubble spring age (2.10.50): time
+                    // since this coin's rank trigger;
+                    // synthetic slots sit mid-pop so the
+                    // preview frame shows the effect.
+                    let age = if synthetic {
+                        0.12
+                    } else {
+                        self.rank_triggers
+                            .get(&m.coin)
+                            .map(|t| (now_ms() - *t).max(0) as f32 / 1000.0)
+                            .unwrap_or(9.9)
+                    };
                     corner_bubbles.push((
                         rect,
                         badge_delta,
                         self.rank_baseline_label.clone(),
+                        age,
                     ));
                 }
                 if cell_hover_ts.is_some() {
@@ -264,13 +308,6 @@ impl App {
                         ui.ctx().request_repaint();
                     }
                     wall::CellAction::Open => clicked = Some(i),
-                    wall::CellAction::OpenData => {
-                        self.focus_idx = i;
-                        self.wall_cursor = i;
-                        self.pinned_focus_coin = None;
-                        self.switch_view(View::Data);
-                        self.chart_view.offset = 0;
-                    }
                     wall::CellAction::CopyCoin => copy_coin = Some(m.coin.clone()),
                     wall::CellAction::ToggleWatch => {
                         let coin = m.coin.clone();
@@ -492,8 +529,11 @@ impl App {
         }
         // Floating rank bubbles last (2.10.40): over the
         // cell frames, anomaly glow and selection cursor.
-        for (rect, delta, label) in &corner_bubbles {
-            wall::draw_rank_bubble(ui, *rect, *delta, label, pal);
+        for (rect, delta, label, age) in &corner_bubbles {
+            if *age < 0.6 {
+                ui.ctx().request_repaint();
+            }
+            wall::draw_rank_bubble(ui, *rect, *delta, label, *age, pal);
         }
         // Pill sync (2.10.8): the hovered cell's candle
         // time drives every other chart next frame; leaving

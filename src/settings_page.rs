@@ -6,8 +6,31 @@ use crate::*;
 impl App {
     pub(crate) fn ui_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, texts: &i18n::T) {
         let db_path = self.db.path.display().to_string();
-        let rows = self.db.candle_count();
-        let db_size = self.db.file_size();
+        // DB stats at most once a second (2.10.50):
+        // candle_count() is a full index scan on a
+        // mature DB and used to run every settings
+        // frame; file_size is a stat but rides along.
+        let maint = self.db_maint.snapshot();
+        let (rows, db_size) = match self.db_stats_cache {
+            Some((at, rows, size)) if at.elapsed() < Duration::from_secs(1) => (rows, size),
+            _ => {
+                let size = self.db.file_size();
+                // Row count: maintenance thread owns it
+                // for large DBs (COUNT(*) cold-cache scan
+                // stalls frames); small DBs count inline
+                // so the number is there instantly.
+                let rows = if maint.rows >= 0 {
+                    maint.rows
+                } else if size < 64 * 1024 * 1024 {
+                    self.db.candle_count()
+                } else {
+                    -1 // counted in background, shows as …
+                };
+                self.db_stats_cache = Some((Instant::now(), rows, size));
+                (rows, size)
+            }
+        };
+        let old_db_cap_mb = self.settings.db_cap_mb;
         let old_points = self.settings.points;
         let old_scope = self.settings.default_scope;
         let old_tf = self.settings.default_tf.clone();
@@ -47,7 +70,7 @@ impl App {
             .collect();
         let draft = self.settings_draft.as_mut().unwrap();
         let (edited, _confirmed, action) =
-            settings_ui::draw(ui, &applied, draft, texts, &db_path, rows, db_size, &monitors);
+            settings_ui::draw(ui, &applied, draft, texts, &db_path, rows, db_size, &maint, &monitors);
         if edited {
             // Apply + save now (2.10.23). Side effects that
             // used to wait for Hold-to-confirm run here too:
@@ -73,17 +96,32 @@ impl App {
                 self.tf = self.settings.default_tf.clone();
                 self.on_scope_or_tf_changed();
             }
+            if self.settings.db_cap_mb != old_db_cap_mb {
+                // Immediate apply (2.10.50): publish the
+                // new cap and wake maintenance now; if
+                // the file is over the new cap, slimming
+                // starts in the background within ~1s.
+                self.db_maint.cap_bytes.store(
+                    (self.settings.db_cap_mb.max(1) as u64) * 1024 * 1024,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                self.db_maint
+                    .check_now
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         match action {
             SettingsAction::ClearData => {
-                self.db.clear_market_data();
-                self.candles.clear();
-                self.focus_candles.clear();
-                self.focus_fetched_at.clear();
-                self.focus_attempt_at.clear();
-                self.candle_fetched_at.clear();
-                self.status_msg = texts.cleared.to_string();
-                self.last_meta_at = None;
+                // Background batched clear (2.10.50):
+                // the old inline full-table DELETE froze
+                // the UI on a large DB ("清除後會卡死").
+                // Screen data stays truthful while it
+                // runs; poll_messages drops the in-memory
+                // caches + refetches when it finishes.
+                if maint.state != DbMaintState::Clearing {
+                    let _ = self.db_maint_tx.send(DbMaintCmd::ClearData);
+                    self.status_msg = texts.db_clearing.to_string();
+                }
             }
             SettingsAction::ExportCsv => self.export_csv(),
             SettingsAction::None => {}

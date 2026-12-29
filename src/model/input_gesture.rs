@@ -93,16 +93,15 @@ pub fn esc_action(
 /// deliberately NOT in this list: it is pinned to the bottom of
 /// the sidebar (above language/theme) and never moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SidebarItem { Wall, List, Single, Data, Smart, Mini }
+pub enum SidebarItem { Wall, List, Single, Mini }
 impl SidebarItem {
-    pub const DEFAULT_ORDER: [SidebarItem; 6] = [
+    pub const DEFAULT_ORDER: [SidebarItem; 4] = [
         SidebarItem::Wall, SidebarItem::List, SidebarItem::Single,
-        SidebarItem::Data, SidebarItem::Smart, SidebarItem::Mini,
+        SidebarItem::Mini,
     ];
     pub fn key(self) -> &'static str {
         match self { SidebarItem::Wall=>"wall", SidebarItem::List=>"list",
-            SidebarItem::Single=>"single", SidebarItem::Data=>"data", SidebarItem::Smart=>"smart",
-            SidebarItem::Mini=>"mini" }
+            SidebarItem::Single=>"single", SidebarItem::Mini=>"mini" }
     }
     pub fn from_key(v:&str)->Option<SidebarItem>{
         SidebarItem::DEFAULT_ORDER.iter().copied().find(|i|i.key()==v)
@@ -145,22 +144,22 @@ pub fn move_sidebar_item(order:&mut Vec<SidebarItem>, from:usize, to:usize){
 /// is pinned last). Shift+Tab walks backwards. Hold Tab
 /// shows the cheatsheet on every page, Settings included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TabPage { Wall, List, Single, Data, Smart, Settings }
+pub enum TabPage { Wall, List, Single, Settings }
 fn tab_pages(order: &[SidebarItem]) -> Vec<TabPage> {
-    // Visual sidebar order (2.10.28): drag-ordered Wall/List/
-    // Single, then Data pinned between Single group and
-    // Settings, Settings last. Mini is not a page.
+    // Visual sidebar order: drag-ordered Wall/List/Single,
+    // Settings last. Mini is not a page. Data / Smart
+    // Money pages removed in 2.10.50 (Yip: 數據 聰明錢 移除);
+    // stored "data"/"smart" sidebar entries parse to
+    // nothing and never re-enter the cycle.
     let mut pages: Vec<TabPage> = order.iter().filter_map(|i| match i {
         SidebarItem::Wall => Some(TabPage::Wall),
         SidebarItem::List => Some(TabPage::List),
         SidebarItem::Single => Some(TabPage::Single),
-        SidebarItem::Data | SidebarItem::Smart | SidebarItem::Mini => None,
+        SidebarItem::Mini => None,
     }).collect();
     for p in [TabPage::Wall, TabPage::List, TabPage::Single] {
         if !pages.contains(&p) { pages.push(p); }
     }
-    pages.push(TabPage::Data);
-    pages.push(TabPage::Smart);
     pages.push(TabPage::Settings);
     pages
 }
@@ -393,7 +392,7 @@ pub fn move_wall_cursor(cursor: usize, pool: usize, cols: usize, dx: i32, dy: i3
 /// stuck when pressed alone.
 pub const LETTER_SEARCH_WINDOW_MS: u64 = 280;
 pub fn is_function_letter(c: char) -> bool {
-    matches!(c.to_ascii_lowercase(), 'l' | 'm' | 'p' | 't' | 'g')
+    matches!(c.to_ascii_lowercase(), 'l' | 'm' | 'p' | 't' | 'g' | 'f')
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LetterKeyOutcome {
@@ -440,28 +439,25 @@ mod tests {
     #[test]
     fn tab_cycles_sidebar_pages_directly() {
         let o = SidebarItem::DEFAULT_ORDER;
-        // Forward: Wall -> List -> Single -> Wall (2.10.22:
-        // Settings is NOT in the Tab loop; Ctrl+Esc opens it).
+        // Forward: Wall -> List -> Single -> Settings ->
+        // Wall (Ctrl+Esc cancelled 2.10.50; F4 / sidebar /
+        // hold Esc also open Settings).
         assert_eq!(tab_cycle_page(&o, TabPage::Wall, 1), TabPage::List);
         assert_eq!(tab_cycle_page(&o, TabPage::List, 1), TabPage::Single);
-        assert_eq!(tab_cycle_page(&o, TabPage::Single, 1), TabPage::Data);
-        assert_eq!(tab_cycle_page(&o, TabPage::Data, 1), TabPage::Smart);
-        assert_eq!(tab_cycle_page(&o, TabPage::Smart, 1), TabPage::Settings);
+        assert_eq!(tab_cycle_page(&o, TabPage::Single, 1), TabPage::Settings);
         assert_eq!(tab_cycle_page(&o, TabPage::Settings, 1), TabPage::Wall);
         // Shift+Tab backwards, closed loop both ways.
         assert_eq!(tab_cycle_page(&o, TabPage::Wall, -1), TabPage::Settings);
-        assert_eq!(tab_cycle_page(&o, TabPage::Settings, -1), TabPage::Smart);
-        assert_eq!(tab_cycle_page(&o, TabPage::Smart, -1), TabPage::Data);
-        assert_eq!(tab_cycle_page(&o, TabPage::Data, -1), TabPage::Single);
+        assert_eq!(tab_cycle_page(&o, TabPage::Settings, -1), TabPage::Single);
         assert_eq!(tab_cycle_page(&o, TabPage::Single, -1), TabPage::List);
         let mut p = TabPage::Wall;
-        for _ in 0..6 { p = tab_cycle_page(&o, p, 1); }
+        for _ in 0..4 { p = tab_cycle_page(&o, p, 1); }
         assert_eq!(p, TabPage::Wall);
         // User drag order is followed; Mini never enters the cycle.
         let custom = [SidebarItem::Single, SidebarItem::Mini,
                       SidebarItem::Wall, SidebarItem::List];
         assert_eq!(tab_cycle_page(&custom, TabPage::Single, 1), TabPage::Wall);
-        assert_eq!(tab_cycle_page(&custom, TabPage::List, 1), TabPage::Data);
+        assert_eq!(tab_cycle_page(&custom, TabPage::List, 1), TabPage::Settings);
         assert_eq!(tab_cycle_page(&custom, TabPage::Wall, -1), TabPage::Single);
     }
 
@@ -472,7 +468,7 @@ mod tests {
         assert_eq!(tab_step_page(&o, TabPage::Wall, -1), TabPage::Wall);
         assert_eq!(tab_step_page(&o, TabPage::Settings, 1), TabPage::Settings);
         assert_eq!(tab_step_page(&o, TabPage::Wall, 1), TabPage::List);
-        assert_eq!(tab_step_page(&o, TabPage::Settings, -1), TabPage::Smart);
+        assert_eq!(tab_step_page(&o, TabPage::Settings, -1), TabPage::Single);
         // Grid stepped: 24 -> 1 -> 4 -> 8, both ends stop.
         assert_eq!(GridMode::Wall24.stepped(-1), GridMode::Wall24);
         assert_eq!(GridMode::Wall24.stepped(1), GridMode::Single1);
@@ -582,19 +578,24 @@ mod tests {
         // out (pinned bottom), the rest keeps the user's order
         assert_eq!(parse_sidebar_order("list,wall,settings,shortcuts,mini"),
             vec![SidebarItem::List,SidebarItem::Wall,SidebarItem::Mini,
-                 SidebarItem::Single,SidebarItem::Data,SidebarItem::Smart]);
+                 SidebarItem::Single]);
+        // Removed pages (2.10.50): stored data/smart entries
+        // drop out, never crash, never re-enter.
+        assert_eq!(parse_sidebar_order("wall,data,smart,list"),
+            vec![SidebarItem::Wall,SidebarItem::List,
+                 SidebarItem::Single,SidebarItem::Mini]);
         // junk + duplicates tolerated, nothing lost
         let o=parse_sidebar_order("junk,mini,mini,wall");
-        assert_eq!(o.len(),6);
+        assert_eq!(o.len(),4);
         assert_eq!(o[0],SidebarItem::Mini);
         assert_eq!(parse_sidebar_order(&sidebar_order_key(&o)),o);
         let mut o=SidebarItem::DEFAULT_ORDER.to_vec();
         move_sidebar_item(&mut o,0,2);
         assert_eq!(o[2],SidebarItem::Wall);
-        move_sidebar_item(&mut o,5,0);
+        move_sidebar_item(&mut o,3,0);
         assert_eq!(o[0],SidebarItem::Mini);
         move_sidebar_item(&mut o,99,0); // no panic
-        assert_eq!(o.len(),6);
+        assert_eq!(o.len(),4);
     }
     #[test]
     fn wall_cursor_arrows_wrap_and_cross_pages() {
@@ -648,7 +649,7 @@ mod tests {
 
     #[test]
     fn function_first_then_second_letter_searches() {
-        for c in ['l', 'm', 'p', 't', 'g', 'L', 'T', 'G'] {
+        for c in ['l', 'm', 'p', 't', 'g', 'f', 'L', 'T', 'G', 'F'] {
             assert_eq!(classify_first_letter(c), LetterKeyOutcome::Pending(c));
         }
         assert_eq!(

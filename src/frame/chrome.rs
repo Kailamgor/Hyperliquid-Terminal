@@ -27,7 +27,7 @@ impl App {
         // ---- Exchange-style header (2.6): all market info back on
         // top — coin selector, price, 24h stats, TF, points/grid.
         // Hidden on Settings (ticker tape stays above it). ----
-        if self.view != View::Settings && self.view != View::Smart {
+        if self.view != View::Settings {
             egui::TopBottomPanel::top("header")
                 .show_separator_line(false)
                 .frame(
@@ -79,12 +79,10 @@ impl App {
                     vec![("↑↓", if zh {"揀幣"} else {"coin"}), ("Enter", ""), ("Esc", if zh {"閂"} else {"close"})]
                 } else {
                     match self.view {
-                        View::Wall => vec![("↑↓←→", if zh {"揀格"} else {"cell"}), ("PgUp/PgDn", if zh {"翻頁24格"} else {"page 24"}), ("Enter", ""), ("T", "TF"), ("+/−", if zh {"折點"} else {"points"}), ("Tab", if zh {"切頁"} else {"page"}), ("Ctrl+Esc", if zh {"設定"} else {"Settings"})],
-                        View::Focus => vec![("←→", if zh {"換幣"} else {"coin"}), (if zh {"滾輪"} else {"Wheel"}, if zh {"縮放"} else {"zoom"}), ("T", "TF"), ("Tab", if zh {"切頁"} else {"page"}), ("Ctrl+Esc", if zh {"設定"} else {"Settings"})],
-                        View::List => vec![("↑↓", if zh {"揀行"} else {"row"}), ("Enter", ""), ("+/−", if zh {"折點"} else {"points"}), ("Tab", if zh {"切頁"} else {"page"}), ("L", if zh {"多圖牆"} else {"Wall"}), ("Ctrl+Esc", if zh {"設定"} else {"Settings"})],
-                        View::Data => vec![("←→", if zh {"換幣"} else {"coin"}), ("T", "TF"), ("F5", if zh {"數據"} else {"Data"}), ("Tab", if zh {"切頁"} else {"page"}), ("Ctrl+Esc", if zh {"設定"} else {"Settings"})],
-                        View::Smart => vec![("F6", if zh {"聰明錢"} else {"Smart Money"}), ("Tab", if zh {"切頁"} else {"page"}), ("Ctrl+Esc", if zh {"設定"} else {"Settings"})],
-                        View::Settings => vec![("Tab", if zh {"切頁"} else {"page"}), ("F1–F6", if zh {"切頁"} else {"page"}), ("", if zh {"改動即時套用"} else {"Changes apply instantly"})],
+                        View::Wall => vec![("↑↓←→", if zh {"揀格"} else {"cell"}), ("PgUp/PgDn", if zh {"翻頁24格"} else {"page 24"}), ("Enter", ""), ("T", "TF"), ("+/−", if zh {"折點"} else {"points"}), ("Tab", if zh {"切頁"} else {"page"})],
+                        View::Focus => vec![("←→", if zh {"換幣"} else {"coin"}), (if zh {"滾輪"} else {"Wheel"}, if zh {"縮放"} else {"zoom"}), ("T", "TF"), ("Tab", if zh {"切頁"} else {"page"})],
+                        View::List => vec![("↑↓", if zh {"揀行"} else {"row"}), ("Enter", ""), ("+/−", if zh {"折點"} else {"points"}), ("Tab", if zh {"切頁"} else {"page"}), ("L", if zh {"多圖牆"} else {"Wall"})],
+                        View::Settings => vec![("Tab", if zh {"切頁"} else {"page"}), ("F1–F4", if zh {"切頁"} else {"page"}), ("", if zh {"改動即時套用"} else {"Changes apply instantly"})],
                     }
                 };
                 let seg_w = |ui: &egui::Ui, segs: &[(&str, &str)], labels: bool| -> f32 {
@@ -258,7 +256,7 @@ impl App {
                     let now = ctx.input(|i| i.time);
                     let key = match self.view {
                         View::Wall => 0u8, View::Focus => 1,
-                        View::List => 2, View::Settings => 3, View::Data => 4, View::Smart => 5,
+                        View::List => 2, View::Settings => 3,
                     };
                     let started: f64 = ctx.data_mut(|d| {
                         let v = d.get_temp_mut_or_insert_with(
@@ -276,8 +274,6 @@ impl App {
                     View::Wall => self.ui_wall(ui, pal, texts),
                     View::Focus => self.ui_focus(ui, pal, texts, live),
                     View::List => self.ui_list(ui, pal, texts),
-                    View::Data => self.ui_data(ui, pal, texts),
-                    View::Smart => self.ui_smart(ui, pal, texts),
                     View::Settings => self.ui_settings(ui, ctx, texts),
                 }
             });
@@ -290,9 +286,11 @@ impl App {
         if self.picker_open.is_some() {
             self.ui_picker(ctx, pal, texts);
         }
+        if self.funding_card_open && self.view == View::Focus {
+            self.ui_funding_card(ctx, pal, texts);
+        }
         self.ui_cheatsheet(ctx, pal, texts);
         self.ui_settings_return_popup(ctx, pal);
-        self.ui_smart_toasts(ctx, pal);
         self.ui_resize_handles(ctx);
         self.record_frame(frame_start);
 

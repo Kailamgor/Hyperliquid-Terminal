@@ -13,8 +13,6 @@ pub(crate) enum RowAction {
     MoveWatch(String, i32),
     Sort(SortMode),
     OpenHl(String),
-    /// Context menu item 3: focus coin on Data page.
-    OpenData(String, Scope),
 }
 
 /// Shared list rows (picker dropdown + List mode): star / rank /
@@ -516,14 +514,6 @@ pub(crate) fn picker_rows(
                         false,
                     ) {
                         action = Some(RowAction::ToggleWatch(m.coin.clone()));
-                        ui.close();
-                    }
-                    // Item 3 = Open Data (2.10.31);
-                    // K-line by double click / Enter,
-                    // Pin item deleted. Same menu on
-                    // Wall / List / picker.
-                    if wall::menu_item(ui, &pal, 5, texts.open_data, false, false) {
-                        action = Some(RowAction::OpenData(m.coin.clone(), item.source));
                         ui.close();
                     }
                 };

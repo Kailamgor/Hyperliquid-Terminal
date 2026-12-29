@@ -286,6 +286,35 @@ pub fn migrate_retention(stored: Option<i64>, already_migrated: bool) -> i64 {
     }
 }
 
+/// Database size cap (2.10.50, Yip: "限制大小
+/// 300mb 500mb 1gb"): the on-disk DB file (main +
+/// WAL) is kept at or under this many MiB by the
+/// background maintenance thread -- free pages are
+/// reclaimed first, then oldest candles are deleted
+/// in batches (newest 300 per series always kept;
+/// settings / watchlist / smart-money / rank history
+/// never touched). Discrete choices, so the settings
+/// page uses a dropdown, not a slider. Default
+/// 500 MiB: the protected floor (newest 300 x every
+/// stored series) plus the live working set (top-48
+/// 1m newest 24h, top-100 5m) fits with room to
+/// spare, while 300 MiB would start trimming 5m
+/// history the retention setting promises; 1 GiB
+/// keeps close to the full 180-day 5m cache.
+pub const DB_CAP_OPTIONS_MB: [i64; 3] = [300, 500, 1024];
+pub const DB_CAP_DEFAULT_MB: i64 = 500;
+
+pub fn normalize_db_cap_mb(v: i64) -> i64 {
+    // Nearest offered option; anything unrecognised
+    // (old/corrupt stored value) lands on the default
+    // side rather than an unlisted cap.
+    match v {
+        300 => 300,
+        1024 => 1024,
+        _ => DB_CAP_DEFAULT_MB,
+    }
+}
+
 /// Bottom-right clock text size (2.9.30): fixed points, no
 /// separate setting -- it follows the global text size scale
 /// (pixels_per_point), just set larger than body text.
@@ -377,6 +406,9 @@ pub struct Settings {
     pub show_volume: bool,
     pub volume_color: VolumeColor,
     pub retention_days: i64,
+    /// DB size cap in MiB (2.10.50): one of
+    /// DB_CAP_OPTIONS_MB, enforced in the background.
+    pub db_cap_mb: i64,
     pub always_on_top: bool,
     pub start_maximized: bool,
     pub font_size: FontSize,
@@ -447,6 +479,7 @@ impl Default for Settings {
             show_volume: true,
             volume_color: VolumeColor::RedGreen,
             retention_days: 180, // long-term SQL cache (2.4); newest 300/series always kept
+            db_cap_mb: DB_CAP_DEFAULT_MB,
             always_on_top: false,
             start_maximized: false,
             font_size: FontSize::Auto,
@@ -524,6 +557,7 @@ impl Settings {
             || self.volume_color != draft.volume_color
             || self.refresh_secs != draft.refresh_secs
             || self.retention_days != draft.retention_days
+            || self.db_cap_mb != draft.db_cap_mb
             || self.always_on_top != draft.always_on_top
             || self.start_maximized != draft.start_maximized
             || self.dock_monitor != draft.dock_monitor
@@ -554,6 +588,7 @@ impl Settings {
         self.volume_color = draft.volume_color;
         self.refresh_secs = draft.refresh_secs;
         self.retention_days = draft.retention_days;
+        self.db_cap_mb = normalize_db_cap_mb(draft.db_cap_mb);
         self.always_on_top = draft.always_on_top;
         self.start_maximized = draft.start_maximized;
         self.dock_monitor = draft.dock_monitor.clone();
@@ -634,6 +669,9 @@ impl Settings {
                 db.set_setting("retention_migrated_v24", "1");
                 db.set_setting("retention_days", &s.retention_days.to_string());
             }
+        }
+        if let Some(v) = get("db_cap_mb") {
+            s.db_cap_mb = normalize_db_cap_mb(v.parse::<i64>().unwrap_or(DB_CAP_DEFAULT_MB));
         }
         if let Some(v) = get("always_on_top") {
             s.always_on_top = v == "1";
@@ -731,6 +769,7 @@ impl Settings {
         db.set_setting("show_volume", if self.show_volume { "1" } else { "0" });
         db.set_setting("volume_color", self.volume_color.key());
         db.set_setting("retention_days", &self.retention_days.to_string());
+        db.set_setting("db_cap_mb", &normalize_db_cap_mb(self.db_cap_mb).to_string());
         db.set_setting("always_on_top", if self.always_on_top { "1" } else { "0" });
         db.set_setting("start_maximized", if self.start_maximized { "1" } else { "0" });
         db.set_setting("font_size", self.font_size.key());
@@ -923,6 +962,29 @@ mod tests {
         assert_eq!(migrate_retention(None, true), 180);
         assert_eq!(migrate_retention(Some(0), true), 0); // unlimited kept
         assert_eq!(migrate_retention(Some(0), false), 0);
+    }
+
+    #[test]
+    fn db_cap_options_and_default() {
+        // 2.10.50: only the three offered caps stick;
+        // anything else (missing/corrupt/legacy) is the
+        // 500 MiB default.
+        assert_eq!(DB_CAP_OPTIONS_MB, [300, 500, 1024]);
+        assert_eq!(Settings::default().db_cap_mb, 500);
+        assert_eq!(normalize_db_cap_mb(300), 300);
+        assert_eq!(normalize_db_cap_mb(500), 500);
+        assert_eq!(normalize_db_cap_mb(1024), 1024);
+        assert_eq!(normalize_db_cap_mb(0), 500);
+        assert_eq!(normalize_db_cap_mb(-1), 500);
+        assert_eq!(normalize_db_cap_mb(99999), 500);
+        // Draft plumbing: dirty + apply carry the cap.
+        let applied = Settings::default();
+        let mut draft = applied.clone();
+        draft.db_cap_mb = 300;
+        assert!(applied.page_draft_dirty(&draft));
+        let mut next = applied.clone();
+        next.apply_page_draft(&draft);
+        assert_eq!(next.db_cap_mb, 300);
     }
 
     #[test]

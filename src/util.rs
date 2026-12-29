@@ -31,12 +31,12 @@ pub(crate) fn set_tooltip_layer_open(ctx: &egui::Context, open: bool) {
 /// layer blocks me" apart from "my own card is open"
 /// (other_floating_layer_open) -- otherwise the card
 /// would block itself.
-pub(crate) fn set_data_card_float_open(ctx: &egui::Context, open: bool) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("hl_data_card_float_open"), open));
+pub(crate) fn set_funding_card_float_open(ctx: &egui::Context, open: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("hl_funding_card_float_open"), open));
 }
 
-fn data_card_float_open(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(egui::Id::new("hl_data_card_float_open")))
+fn funding_card_float_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::new("hl_funding_card_float_open")))
         .unwrap_or(false)
 }
 
@@ -71,7 +71,7 @@ fn tooltip_gate_closed(ctx: &egui::Context, top_layer_own: bool) -> bool {
     // The data-card float (2.10.32) suppresses underlying
     // tooltips the same way; its own use hover_text_top.
     tooltip_suppressed(
-        (layer_open || data_card_float_open(ctx)) && !top_layer_own,
+        (layer_open || funding_card_float_open(ctx)) && !top_layer_own,
         false,
         false,
         dropdown_open && !top_layer_own,
@@ -345,6 +345,103 @@ pub(crate) enum DbWrite {
     },
 }
 
+/// Background DB maintenance (2.10.50): one thread
+/// owns prune (daily gate, 2.10.49 rules unchanged),
+/// size-cap slimming and clear-data. The UI only
+/// reads this shared snapshot (settings page status
+/// line) and posts commands; it never deletes or
+/// vacuums inline -- that synchronous full-table
+/// DELETE on the UI thread was the reported
+/// "清除後會卡死" freeze.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DbMaintState {
+    Idle,
+    Slimming,
+    Clearing,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DbMaintStatus {
+    pub(crate) state: DbMaintState,
+    /// Rows deleted so far in the running job.
+    pub(crate) done_rows: usize,
+    /// Total rows for clear (0 = unknown / slimming).
+    pub(crate) total_rows: usize,
+    /// Last measured DB file bytes (maintenance
+    /// thread stat; settings page also stats itself).
+    pub(crate) size_bytes: u64,
+    /// Stored candle rows, counted on the maintenance
+    /// thread (-1 = not counted yet). COUNT(*) over a
+    /// multi-million-row index took seconds from cold
+    /// cache on the UI thread (measured: settings page
+    /// frame stall >10s on a 472MB fixture), so the UI
+    /// never counts a large DB itself.
+    pub(crate) rows: i64,
+    /// True when the file is over the cap (shown even
+    /// between slim passes -- never silent).
+    pub(crate) over_cap: bool,
+    /// Protected floor reached: still over cap with
+    /// nothing deletable left.
+    pub(crate) floor_reached: bool,
+    /// Increments when a clear finishes; the UI
+    /// watches it to drop in-memory caches + refetch.
+    pub(crate) clear_done_seq: u64,
+    /// Increments when a slim pass finishes.
+    pub(crate) slim_done_seq: u64,
+}
+
+impl Default for DbMaintStatus {
+    fn default() -> Self {
+        DbMaintStatus {
+            state: DbMaintState::Idle,
+            done_rows: 0,
+            total_rows: 0,
+            size_bytes: 0,
+            rows: -1,
+            over_cap: false,
+            floor_reached: false,
+            clear_done_seq: 0,
+            slim_done_seq: 0,
+        }
+    }
+}
+
+pub(crate) struct DbMaintShared {
+    pub(crate) status: std::sync::Mutex<DbMaintStatus>,
+    /// Current cap in bytes; settings page updates it
+    /// on change (immediate apply) + sets check_now.
+    pub(crate) cap_bytes: std::sync::atomic::AtomicU64,
+    /// Ask the maintenance thread to check the cap at
+    /// its next wake (<=1s) instead of the 60s cycle.
+    pub(crate) check_now: std::sync::atomic::AtomicBool,
+    /// While a clear runs, the writer thread drops
+    /// candle / rank-snapshot writes so freshly fetched
+    /// rows cannot resurrect behind the delete cursor;
+    /// they refetch after the clear. Settings writes
+    /// always go through.
+    pub(crate) clearing: std::sync::atomic::AtomicBool,
+}
+
+impl DbMaintShared {
+    pub(crate) fn new(cap_mb: i64) -> Self {
+        DbMaintShared {
+            status: std::sync::Mutex::new(DbMaintStatus::default()),
+            cap_bytes: std::sync::atomic::AtomicU64::new(
+                (cap_mb.max(1) as u64) * 1024 * 1024,
+            ),
+            check_now: std::sync::atomic::AtomicBool::new(false),
+            clearing: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+    pub(crate) fn snapshot(&self) -> DbMaintStatus {
+        self.status.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+}
+
+pub(crate) enum DbMaintCmd {
+    ClearData,
+}
+
 pub(crate) enum Msg {
     Meta {
         gen: u64,
@@ -383,32 +480,6 @@ pub(crate) enum Msg {
     /// REST weight; history still comes from REST.
     WsCandleBatch(Vec<(String, String, Candle)>),
     WsTrunkStatus { live: bool, note: String },
-    /// Orderflow (2.10.27; multi-source 2.10.28): book /
-    /// trades push + seed, tagged by source index
-    /// (0 BN, 1 OKX, 2 LIT, 3 HYPE).
-    WsBook { src: u8, coin: String, bids: Vec<hyperliquid_terminal::model::BookLevel>, asks: Vec<hyperliquid_terminal::model::BookLevel>, ts: i64 },
-    WsTrades { src: u8, coin: String, trades: Vec<hyperliquid_terminal::model::TradePrint> },
-    /// Source connection status (2.10.28): 0 connecting,
-    /// 1 live (first data seen), 2 down. Note carries the
-    /// honest reason (handshake status, no such market...).
-    OfStatus { src: u8, coin: String, status: u8, note: String },
-    /// Liquidation feed (2.10.31): real Binance
-    /// forceOrder prints + connection status for the
-    /// Data-page Liq card. Status: 0 connecting,
-    /// 1 live (connected, awaiting prints), 2 down.
-    WsLiq { coin: String, print: hyperliquid_terminal::model::LiqPrint },
-    LiqStatus { coin: String, status: u8, note: String },
-    /// Smart Money poll result (2.10.42).
-    Smart {
-        address: String,
-        result: Result<
-            (
-                Vec<hyperliquid_terminal::model::SmartFill>,
-                hyperliquid_terminal::model::SmartAccount,
-            ),
-            String,
-        >,
-    },
     UpdateProgress(u64, u64),
     /// (is_exe, version, result path)
     UpdateDownloaded(bool, String, Result<std::path::PathBuf, String>),

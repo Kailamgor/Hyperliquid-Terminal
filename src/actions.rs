@@ -139,9 +139,6 @@ impl App {
                 }
                 self.select_focus_coin(&coin);
             }
-            Some(RowAction::OpenData(coin, _)) => {
-                self.open_coin_data(pick_scope, coin);
-            }
             None => {}
         }
     }
@@ -279,31 +276,6 @@ impl App {
         }
         self.chart_view.offset = 0;
         self.last_switch = Instant::now();
-    }
-
-    /// Context menu item 3 (2.10.31): open the Data
-    /// page focused on this coin. Scope follows the
-    /// picked market like pick_coin; coin/TF state is
-    /// the shared Single trunk either way.
-    pub(crate) fn open_coin_data(&mut self, scope: Scope, coin: String) {
-        self.picker_open = None;
-        self.picker_query.clear();
-        let scope = if scope == Scope::Hl {
-            scope
-        } else if let Some(item) = self.all_markets.iter().find(|t| t.market.coin == coin) {
-            if item.source == scope { scope } else { item.source }
-        } else {
-            scope
-        };
-        self.top48_scope = scope;
-        self.list_watch_tab = false;
-        if self.scope != scope {
-            self.scope = scope;
-            self.pinned_focus_coin = Some(coin.clone());
-            self.on_scope_or_tf_changed();
-        }
-        self.select_focus_coin(&coin);
-        self.switch_view(View::Data);
     }
 
     /// Full volume ranking for the current 1/2/3 filter (2.9.22):
@@ -853,128 +825,29 @@ impl App {
         }
     }
 
-    pub(crate) fn ensure_data_ws(&mut self, ctx: &egui::Context) {
+    /// Single focus candle WS (2.10.50: Data-page
+    /// orderflow sources removed; this keeps only the
+    /// HL candle subscription for the focus coin).
+    pub(crate) fn ensure_focus_ws(&mut self, ctx: &egui::Context) {
         self.ensure_ws_trunk();
         self.flush_ws_db();
-        // Preview seed (HLTERMINAL_OF_SEED=1): keep the
-        // synthetic chips/panels frozen for screenshots;
-        // live threads would overwrite seed status with
-        // real connect/down state. Env-gated preview
-        // only -- the live path never takes this branch.
-        if env_override("OF_SEED").as_deref() == Some("1") {
-            if self.view == View::Data && !self.mini {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            }
-            return;
-        }
         let coin = self
             .pinned_focus_coin
             .clone()
             .or_else(|| self.markets.get(self.focus_idx).map(|m| m.coin.clone()));
-        if self.view == View::Data && !self.mini {
-            if let Some(c) = &coin {
-                if *c != self.of_coin {
-                    self.of_coin = c.clone();
-                    self.clear_of_all();
-                }
-            }
-        }
-        let want_hl = if matches!(self.view, View::Focus | View::Data) && !self.mini {
-            coin.clone().map(|c| {
-                (c, self.tf.clone(), self.view == View::Data && self.of_sources[3].enabled)
-            })
+        let want_hl = if self.view == View::Focus && !self.mini {
+            coin.map(|c| (c, self.tf.clone()))
         } else {
             None
         };
         if want_hl != self.ws_sub {
             let g = self.ws_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if let Some((c, tf, want_of)) = &want_hl {
-                ws::spawn_candle(
-                    c.clone(),
-                    tf.clone(),
-                    *want_of,
-                    self.tx.clone(),
-                    self.ws_gen.clone(),
-                    g,
-                );
-                // HYPE seed (2.10.27 recentTrades) once per
-                // Data entry / coin / re-enable, so the
-                // footprint starts with prints. Charged to
-                // the 16 weight/sec guarantee bucket
-                // (2.10.45) like every other REST lane.
-                if *want_of && self.of_sources[3].trades.is_empty() {
-                    self.rate_tokens = (self.rate_tokens
-                        - RECENT_TRADES_WEIGHT)
-                        .max(CANDLE_BUDGET_DEFICIT_FLOOR);
-                    let tx = self.tx.clone();
-                    let coin2 = c.clone();
-                    std::thread::spawn(move || {
-                        if let Ok(trades) = api::fetch_recent_trades(&coin2) {
-                            let _ = tx.send(Msg::WsTrades { src: 3, coin: coin2, trades });
-                        }
-                    });
-                }
+            if let Some((c, tf)) = &want_hl {
+                ws::spawn_candle(c.clone(), tf.clone(), self.tx.clone(), self.ws_gen.clone(), g);
             }
             self.ws_sub = want_hl;
         }
-        for i in 0..3 {
-            let want = if self.view == View::Data && !self.mini && self.of_sources[i].enabled {
-                coin.clone()
-            } else {
-                None
-            };
-            if want != self.of_ext_sub[i] {
-                let g = self.of_ext_gen[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                self.of_sources[i].clear_data();
-                self.of_sources[i].note.clear();
-                self.of_sources[i].status = if want.is_some() { 0 } else { 3 };
-                if let Some(c) = &want {
-                    ws::spawn_source(
-                        i as u8,
-                        c.clone(),
-                        self.tx.clone(),
-                        self.of_ext_gen[i].clone(),
-                        g,
-                    );
-                }
-                self.of_ext_sub[i] = want;
-            }
-        }
-        // Liquidation feed (2.10.31; 2.10.32 strip):
-        // the Liq card is always in the bottom strip
-        // now, so subscribe while the Data page is open
-        // and the BN source is on -- the hover float
-        // must have prints the moment it opens, not
-        // start connecting then. Anything else (leave
-        // Data / BN off / Dock) disconnects.
-        {
-            let want_liq = if self.view == View::Data
-                && !self.mini
-                && self.of_sources[0].enabled
-            {
-                coin.clone()
-            } else {
-                None
-            };
-            if want_liq != self.liq_sub {
-                let g = self.liq_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                self.liq_prints.clear();
-                self.liq_note.clear();
-                self.liq_last_at = None;
-                self.liq_status = if want_liq.is_some() { 0 } else { 3 };
-                if let Some(c) = &want_liq {
-                    ws::spawn_liq(c.clone(), self.tx.clone(), self.liq_gen.clone(), g);
-                }
-                self.liq_sub = want_liq;
-            }
-        }
-        if self.view == View::Data && !self.mini {
-            // Heatmap samples at 100ms.
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        } else if self.ws_sub.is_some() {
-            // Push updates repaint on arrival; a 1s tick
-            // guarantees the freshness bound visibly
-            // (2.10.26 Single behaviour).
+        if self.ws_sub.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
     }
@@ -1028,13 +901,8 @@ impl App {
                 if let Some((_, base)) =
                     self.rank_history.iter().find(|(ts, _)| *ts == base_ts)
                 {
-                    self.rank_deltas = current
-                        .iter()
-                        .filter_map(|(coin, rank)| {
-                            base.get(coin)
-                                .map(|old| (coin.clone(), rank_delta(*old, *rank)))
-                        })
-                        .collect();
+                    self.rank_deltas =
+                        hyperliquid_terminal::model::rank_deltas_vs_baseline(&current, base);
                     self.rank_baseline_label =
                         rank_baseline_label(now - base_ts);
                 }
@@ -1111,6 +979,24 @@ impl App {
     }
 
     pub(crate) fn poll_messages(&mut self) {
+        // Background clear finished (2.10.50): only now
+        // drop the in-memory caches and refetch -- while
+        // the clear ran, the screen kept showing the
+        // last true data (no fake/blank flash), and the
+        // writer dropped candle writes so nothing
+        // resurrected behind the delete cursor.
+        let maint = self.db_maint.snapshot();
+        if maint.clear_done_seq != self.db_clear_seen_seq {
+            self.db_clear_seen_seq = maint.clear_done_seq;
+            self.candles.clear();
+            self.focus_candles.clear();
+            self.focus_fetched_at.clear();
+            self.focus_attempt_at.clear();
+            self.candle_fetched_at.clear();
+            self.db_stats_cache = None;
+            self.status_msg = i18n::t(self.settings.lang).cleared.to_string();
+            self.last_meta_at = None;
+        }
         // Per-frame budget (2.9.40): a meta + candle burst
         // used to be processed whole in one frame, spiking
         // frame time exactly while data was loading.
@@ -1196,6 +1082,25 @@ impl App {
                                 // this same payload.
                                 self.update_rank_history(&all, now_ms());
                                 self.all_markets = all;
+                                // OI session sampling (2.10.50):
+                                // same meta trunk, zero extra
+                                // fetch; bounded ring per coin.
+                                let oi_now = now_ms();
+                                for item in &self.all_markets {
+                                    let notional = oi_notional(
+                                        item.market.open_interest,
+                                        item.market.price,
+                                    );
+                                    if notional > 0.0 {
+                                        push_oi_sample(
+                                            self.oi_samples
+                                                .entry(item.market.coin.clone())
+                                                .or_default(),
+                                            oi_now,
+                                            notional,
+                                        );
+                                    }
+                                }
                             }
                             let _ = self.db_writer.send(DbWrite::Markets(scope, markets.clone()));
                             // Focus/cursor follow their coin
@@ -1260,7 +1165,34 @@ impl App {
                             let backoff = (5u64 << self.meta_fail_count.min(4)).min(60);
                             self.next_retry_at =
                                 Some(Instant::now() + Duration::from_secs(backoff));
-                            self.status_msg = e;
+                            // Meta 429 is a global IP limit
+                            // (2.10.50): it must start the
+                            // same cooldown + token drain as
+                            // a candle 429. Before this the
+                            // candle pump kept dispatching
+                            // into the limit while only meta
+                            // backed off -- one reason the
+                            // Wall sat on skeletons under 429.
+                            if e.contains("429") {
+                                let cooling = self.rate_cooldown_until
+                                    .map(|u| Instant::now() < u)
+                                    .unwrap_or(false);
+                                if let Some((streak, secs)) =
+                                    rate_429_penalty(self.rate_fail_streak, cooling)
+                                {
+                                self.rate_fail_streak = streak;
+                                self.rate_cooldown_until =
+                                    Some(Instant::now() + Duration::from_secs(secs));
+                                self.rate_tokens = self.rate_tokens.min(-300.0);
+                                self.status_msg = if self.settings.lang == Lang::Zh {
+                                    format!("限流 (429) · 等 {secs} 秒")
+                                } else {
+                                    format!("rate limited (429) · {secs}s")
+                                };
+                                }
+                            } else {
+                                self.status_msg = e;
+                            }
                         }
                     }
                 }
@@ -1290,16 +1222,31 @@ impl App {
                     match &result {
                         Ok(_) => self.rate_fail_streak = 0,
                         Err(e) if e.contains("429") => {
-                            self.rate_fail_streak += 1;
-                            let secs = rate_cooldown_secs(self.rate_fail_streak);
-                            self.rate_cooldown_until =
-                                Some(Instant::now() + Duration::from_secs(secs));
-                            self.rate_tokens = self.rate_tokens.min(-300.0);
-                            self.status_msg = if self.settings.lang == Lang::Zh {
-                                format!("限流 (429) · 等 {secs} 秒")
-                            } else {
-                                format!("rate limited (429) · {secs}s")
-                            };
+                            // One wave, one penalty
+                            // (2.10.50): a 24-wide page can
+                            // return 24x 429 at once; only
+                            // the first starts/extends the
+                            // streak + cooldown. The rest
+                            // just requeue -- before this
+                            // the streak hit the 30s cap
+                            // from a single burst and
+                            // recovery crawled.
+                            let cooling = self.rate_cooldown_until
+                                .map(|u| Instant::now() < u)
+                                .unwrap_or(false);
+                            if let Some((streak, secs)) =
+                                rate_429_penalty(self.rate_fail_streak, cooling)
+                            {
+                                self.rate_fail_streak = streak;
+                                self.rate_cooldown_until =
+                                    Some(Instant::now() + Duration::from_secs(secs));
+                                self.rate_tokens = self.rate_tokens.min(-300.0);
+                                self.status_msg = if self.settings.lang == Lang::Zh {
+                                    format!("限流 (429) · 等 {secs} 秒")
+                                } else {
+                                    format!("rate limited (429) · {secs}s")
+                                };
+                            }
                             if history {
                                 if self.history_queued.insert(req.key()) {
                                     self.history_queue.insert(0, req);
@@ -1542,98 +1489,6 @@ impl App {
                         self.apply_ws_candle(coin, tf, candle);
                     }
                 }
-                Msg::WsBook { src, coin, bids, asks, ts } => {
-                    let i = src as usize;
-                    if coin == self.of_coin && i < 4 && self.of_sources[i].enabled
-                        && !bids.is_empty() && !asks.is_empty()
-                    {
-                        self.of_sources[i].book = Some((bids, asks, ts));
-                        self.of_sources[i].last_at = Some(Instant::now());
-                        self.of_sources[i].status = 1;
-                        self.of_sources[i].note.clear();
-                        // Heatmap: sample the merged book at
-                        // most every 100ms (900 cols cap).
-                        let now = now_ms();
-                        let last_ts = self.of_heat.back().map(|c| c.ts).unwrap_or(0);
-                        if now - last_ts >= 100 {
-                            if let (Some((mb, ma, _)), _) = self.merged_of_book() {
-                                if let (Some(bid), Some(ask)) = (mb.first(), ma.first()) {
-                                    let bucket = orderflow::heat_bucket((bid.px + ask.px) / 2.0);
-                                    self.of_heat.push_back(orderflow::make_heat_col(
-                                        now, &mb, &ma, bucket,
-                                    ));
-                                    while self.of_heat.len() > 900 {
-                                        self.of_heat.pop_front();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Msg::WsTrades { src, coin, trades } => {
-                    let i = src as usize;
-                    if coin == self.of_coin && i < 4 && self.of_sources[i].enabled {
-                        let st = &mut self.of_sources[i];
-                        let last_ts = st.trades.back().map(|t| t.ts).unwrap_or(i64::MIN);
-                        let mut added = 0u64;
-                        let mut out_of_order = false;
-                        for t in trades {
-                            if t.ts < last_ts {
-                                out_of_order = true;
-                            }
-                            let key = (t.ts, t.px.to_bits(), t.sz.to_bits(), t.buy);
-                            if st.seen.insert(key) {
-                                st.trades.push_back(t);
-                                added += 1;
-                            }
-                        }
-                        if added > 0 {
-                            st.trade_count += added;
-                            st.last_at = Some(Instant::now());
-                            st.status = 1;
-                            st.note.clear();
-                            if out_of_order {
-                                st.trades.make_contiguous().sort_by_key(|t| t.ts);
-                            }
-                            while st.trades.len() > 15_000 {
-                                st.trades.pop_front();
-                            }
-                            if st.seen.len() > 30_000 {
-                                st.seen.clear();
-                            }
-                        }
-                    }
-                }
-                Msg::OfStatus { src, coin, status, note } => {
-                    let i = src as usize;
-                    if coin == self.of_coin && i < 4 && self.of_sources[i].enabled {
-                        self.of_sources[i].status = status;
-                        self.of_sources[i].note = note;
-                        // Down: book stays but merged_of_book
-                        // flags it STALE / excludes it when a
-                        // fresh source exists -- never live.
-                    }
-                }
-                Msg::WsLiq { coin, print } => {
-                    if coin == self.of_coin && self.liq_sub.as_deref() == Some(coin.as_str()) {
-                        self.liq_prints.push_back(print);
-                        while self.liq_prints.len() > 500 {
-                            self.liq_prints.pop_front();
-                        }
-                        self.liq_status = 1;
-                        self.liq_note.clear();
-                        self.liq_last_at = Some(Instant::now());
-                    }
-                }
-                Msg::LiqStatus { coin, status, note } => {
-                    if self.liq_sub.as_deref() == Some(coin.as_str()) {
-                        self.liq_status = status;
-                        self.liq_note = note;
-                        if status == 1 {
-                            self.liq_last_at = Some(Instant::now());
-                        }
-                    }
-                }
                 Msg::RankHistory(loaded) => {
                     // Async rank-history merge (2.10.49):
                     // loaded snapshots are older than any
@@ -1667,9 +1522,6 @@ impl App {
                         let all = self.all_markets.clone();
                         self.update_rank_history(&all, now);
                     }
-                }
-                Msg::Smart { address, result } => {
-                    self.apply_smart_result(address, result);
                 }
                 Msg::UpdateCheck(result) => {
                     let too_fast = self.check_started
@@ -1778,6 +1630,13 @@ impl App {
                 }
             }
             'g' => {} // Wall fixed 24/page (2.10.7/2.10.40): G does nothing.
+            // F: funding + OI card on Single (2.10.50),
+            // keyboard path for the click-to-open chip.
+            'f' => {
+                if self.view == View::Focus {
+                    self.funding_card_open = !self.funding_card_open;
+                }
+            }
             _ => {}
         }
     }
@@ -1842,7 +1701,7 @@ impl App {
             // Entering Single from List/Settings keeps the
             // user's own candle count (2.9.3).
             let from_wall = self.view == View::Wall;
-            let from_focus = matches!(self.view, View::Focus | View::Data);
+            let from_focus = self.view == View::Focus;
             self.view = target;
             // Single -> Wall (2.10.9): reverse of 2.10.6 —
             // however many candles Single shows, Wall points
@@ -1850,7 +1709,7 @@ impl App {
             if from_focus && target == View::Wall {
                 self.set_points(self.chart_view.visible);
             }
-            if matches!(target, View::Focus | View::Data) {
+            if target == View::Focus {
                 if from_wall {
                     self.chart_view.visible = clamp_points(self.settings.points);
                     self.chart_view.offset = 0;

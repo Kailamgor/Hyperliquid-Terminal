@@ -37,6 +37,51 @@ use std::path::PathBuf;
 /// every venue-less caller use this.
 pub const HL_VENUE: &str = "hl";
 
+/// Background DB maintenance phases (2.10.50): size-cap
+/// slimming and clear-data, both chunked off the UI
+/// thread with progress for the settings page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MaintPhase {
+    SlimDelete,
+    SlimReclaim,
+    ClearDelete,
+    ClearReclaim,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MaintProgress {
+    pub phase: MaintPhase,
+    /// Rows deleted so far (delete phases).
+    pub done_rows: usize,
+    /// Total rows to delete when known (clear), else 0.
+    pub total_rows: usize,
+}
+
+/// Outcome of one slim-to-cap pass (2.10.50).
+#[derive(Clone, Debug)]
+pub struct SlimReport {
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub deleted_rows: usize,
+    /// True when this pass ran the one-time legacy
+    /// auto_vacuum=NONE -> INCREMENTAL conversion VACUUM.
+    pub converted: bool,
+    /// Still over cap with nothing deletable left
+    /// (protected newest-300 floor exceeds the cap).
+    pub floor_reached: bool,
+    pub error: Option<String>,
+}
+
+/// Outcome of one background clear (2.10.50).
+#[derive(Clone, Debug)]
+pub struct ClearReport {
+    pub deleted_rows: usize,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub converted: bool,
+    pub error: Option<String>,
+}
+
 /// Normalise a venue key: trimmed, lowercase, empty -> 'hl'.
 pub fn norm_venue(venue: &str) -> String {
     let v = venue.trim().to_ascii_lowercase();
@@ -129,6 +174,23 @@ impl Db {
         // 10s so background writes queue instead of
         // dropping).
         let _ = conn.busy_timeout(std::time::Duration::from_millis(2000));
+        // Size-cap groundwork (2.10.50): a brand-new DB
+        // is born auto_vacuum=INCREMENTAL so freed pages
+        // can be returned to the OS in small batches
+        // (incremental_vacuum) for its whole life. The
+        // pragma only sticks before any table exists,
+        // so it runs before journal_mode/DDL and only
+        // when the file is still empty. Existing DBs
+        // (auto_vacuum=NONE, file never shrinks -- the
+        // 1.70 GB / 1,861-candle report) are converted
+        // once by the background maintenance thread's
+        // VACUUM, never on the startup/UI path.
+        let page_count: i64 = conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap_or(0);
+        if page_count == 0 {
+            let _ = conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;");
+        }
         // Pragmas best-effort: journal_mode=WAL on an
         // already-WAL DB still wants a brief exclusive
         // lock and can report busy under another writer;
@@ -724,12 +786,308 @@ impl Db {
         deleted
     }
 
-    pub fn clear_market_data(&self) {
-        let _ = self.conn.execute_batch(
-            "DELETE FROM candles;
-             DELETE FROM rank_history;
-             DELETE FROM settings WHERE key LIKE 'last_markets_%';",
+    /// auto_vacuum mode: 0 NONE (pre-2.10.50 DBs --
+    /// deleted pages stay in the file forever), 1 FULL,
+    /// 2 INCREMENTAL (fresh DBs since 2.10.50, and old
+    /// DBs after the one-time background conversion).
+    pub fn auto_vacuum_mode(&self) -> i64 {
+        self.conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+    }
+
+    /// (page_size, page_count, freelist_count): the
+    /// freelist is space already deleted logically but
+    /// still held by the file -- reclaimable without
+    /// deleting a single live row.
+    pub fn page_stats(&self) -> (i64, i64, i64) {
+        let get = |pragma: &str| {
+            self.conn
+                .query_row(&format!("PRAGMA {pragma}"), [], |r| r.get::<_, i64>(0))
+                .unwrap_or(0)
+        };
+        (get("page_size"), get("page_count"), get("freelist_count"))
+    }
+
+    /// Best-effort WAL fold-back so file_size() tells
+    /// the truth about reclaimable space. Never blocks
+    /// long: TRUNCATE simply fails while a reader holds
+    /// a snapshot, and the next maintenance pass retries.
+    fn checkpoint_truncate(&self) {
+        let _ = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i64>(0)
+            });
+    }
+
+    /// Return freed pages to the OS (2.10.50), in
+    /// batches so the write lock is released between
+    /// steps and foreground writes interleave.
+    /// `want_bytes` caps how much to reclaim (slim to
+    /// cap leaves spare freelist for reuse; clear
+    /// passes u64::MAX). On a pre-2.10.50 DB
+    /// (auto_vacuum=NONE) incremental_vacuum is a
+    /// no-op, so the first reclaim converts the DB:
+    /// set INCREMENTAL + one full VACUUM, on this
+    /// background connection only. VACUUM rewrites the
+    /// file (needs roughly the live size again in free
+    /// disk); WAL readers keep their snapshot and the
+    /// writer thread's queue simply waits, so the UI
+    /// never freezes -- and it happens at most once
+    /// per DB, ever. Returns (converted, error).
+    fn reclaim_free_pages(
+        &self,
+        want_bytes: u64,
+        progress: &mut dyn FnMut(MaintProgress),
+        phase: MaintPhase,
+    ) -> (bool, Option<String>) {
+        let (page_size, _pages, freelist) = self.page_stats();
+        if freelist <= 0 || page_size <= 0 {
+            return (false, None);
+        }
+        if self.auto_vacuum_mode() != 2 {
+            // One-time conversion of a legacy DB.
+            let _ = self.conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;");
+            progress(MaintProgress { phase, done_rows: 0, total_rows: 0 });
+            return match self.conn.execute_batch("VACUUM;") {
+                Ok(()) => {
+                    self.checkpoint_truncate();
+                    (true, None)
+                }
+                Err(e) => (false, Some(format!("vacuum: {e}"))),
+            };
+        }
+        // INCREMENTAL: hand pages back ~2,000 at a time
+        // (~8 MiB at 4 KiB pages), lock released and a
+        // short sleep between batches.
+        let want_pages = (want_bytes / page_size as u64).max(1) as i64;
+        let mut reclaimed_pages: i64 = 0;
+        loop {
+            let (_ps, _pc, free_now) = self.page_stats();
+            if free_now <= 0 || reclaimed_pages >= want_pages {
+                break;
+            }
+            let batch = (want_pages - reclaimed_pages).min(2000);
+            let before_free = free_now;
+            if self
+                .conn
+                .execute_batch(&format!("PRAGMA incremental_vacuum({batch});"))
+                .is_err()
+            {
+                break;
+            }
+            let (_ps, _pc, free_after) = self.page_stats();
+            let got = (before_free - free_after).max(0);
+            if got == 0 {
+                break; // nothing moved; do not spin
+            }
+            reclaimed_pages += got;
+            progress(MaintProgress { phase, done_rows: 0, total_rows: 0 });
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        self.checkpoint_truncate();
+        (false, None)
+    }
+
+    /// Enforce the DB size cap (2.10.50), background
+    /// thread only. Order matters: (1) reclaim pages
+    /// already free -- the reported 1.70 GB file held
+    /// 1,861 candles, i.e. ~all freelist, so this step
+    /// alone fixes it with zero rows deleted; (2) only
+    /// if still over, delete oldest candles first in
+    /// 5,000-row chunks (lock released + sleep between
+    /// chunks, same as prune), never touching the
+    /// newest 300 per (venue, coin, interval) and never
+    /// settings / watchlist / smart-money / rank
+    /// history (only the candles table is slimmed);
+    /// (3) reclaim again so the file really shrinks.
+    /// Stops as soon as the file fits; if the protected
+    /// floor itself exceeds the cap, reports
+    /// floor_reached instead of deleting protected rows.
+    pub fn slim_to_cap(
+        &self,
+        cap_bytes: u64,
+        progress: &mut dyn FnMut(MaintProgress),
+    ) -> SlimReport {
+        self.checkpoint_truncate();
+        let before = self.file_size();
+        let mut report = SlimReport {
+            before_bytes: before,
+            after_bytes: before,
+            deleted_rows: 0,
+            converted: false,
+            floor_reached: false,
+            error: None,
+        };
+        if before <= cap_bytes {
+            return report;
+        }
+        // (1) Free pages first.
+        let (converted, err) = self.reclaim_free_pages(
+            before - cap_bytes,
+            progress,
+            MaintPhase::SlimReclaim,
         );
+        report.converted |= converted;
+        report.error = err;
+        if self.file_size() <= cap_bytes {
+            report.after_bytes = self.file_size();
+            return report;
+        }
+        // (2) Oldest candles, per series, oldest series
+        // first. keep_from = ts of the 300th newest bar
+        // (same protection as prune); series with <=300
+        // rows are fully protected.
+        let mut series: Vec<(String, String, String, i64, i64)> = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT venue, coin, interval, MIN(ts) FROM candles
+             GROUP BY venue, coin, interval",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            }) {
+                for (venue, coin, interval, oldest) in rows.flatten() {
+                    let keep_from: Option<i64> = self
+                        .conn
+                        .query_row(
+                            "SELECT ts FROM candles
+                             WHERE venue=?1 AND coin=?2 AND interval=?3
+                             ORDER BY ts DESC LIMIT 1 OFFSET 299",
+                            params![venue, coin, interval],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    if let Some(keep_from) = keep_from {
+                        if oldest < keep_from {
+                            series.push((venue, coin, interval, oldest, keep_from));
+                        }
+                    }
+                }
+            }
+        }
+        series.sort_by_key(|s| s.3);
+        // Delete until the freelist covers the overage;
+        // checking page_stats per chunk keeps this exact
+        // without guessing bytes-per-row.
+        let mut exhausted = true;
+        'outer: for (venue, coin, interval, _oldest, keep_from) in &series {
+            loop {
+                // Live bytes from page stats, NOT
+                // file_size: the WAL grows with every
+                // delete chunk until checkpoint, so
+                // file-minus-freelist overstates live
+                // size and over-deletes (measured on
+                // the 1.5M-row fixture). Main-file live
+                // pages are the cap's real target; the
+                // WAL folds back at reclaim.
+                let (page_size, page_count, freelist) = self.page_stats();
+                let live_bytes =
+                    (page_size.max(0) * (page_count - freelist).max(0)) as u64;
+                if live_bytes <= cap_bytes {
+                    exhausted = false;
+                    break 'outer;
+                }
+                let n = self
+                    .conn
+                    .execute(
+                        "DELETE FROM candles WHERE rowid IN (
+                             SELECT rowid FROM candles
+                             WHERE venue=?1 AND coin=?2 AND interval=?3 AND ts<?4
+                             ORDER BY ts LIMIT 5000)",
+                        params![venue, coin, interval, keep_from],
+                    )
+                    .unwrap_or(0);
+                report.deleted_rows += n;
+                progress(MaintProgress {
+                    phase: MaintPhase::SlimDelete,
+                    done_rows: report.deleted_rows,
+                    total_rows: 0,
+                });
+                if n < 5000 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        // (3) Hand the pages back.
+        let over = self.file_size().saturating_sub(cap_bytes);
+        let (converted, err) =
+            self.reclaim_free_pages(over.max(1), progress, MaintPhase::SlimReclaim);
+        report.converted |= converted;
+        if report.error.is_none() {
+            report.error = err;
+        }
+        report.after_bytes = self.file_size();
+        report.floor_reached = exhausted && report.after_bytes > cap_bytes;
+        report
+    }
+
+    /// Clear market data (2.10.50 rewrite): the old
+    /// path ran `DELETE FROM candles; DELETE FROM
+    /// rank_history; ...` synchronously on the UI
+    /// thread -- on a 1.70 GB DB that is the reported
+    /// "清除後會卡死" freeze, and with
+    /// auto_vacuum=NONE the file stayed 1.70 GB
+    /// afterwards anyway. Now background-only: chunked
+    /// deletes (5,000 rows, lock released + sleep
+    /// between chunks) with progress, then reclaim so
+    /// the file really shrinks. Settings (incl.
+    /// watchlist + smart-money addresses) and the
+    /// rank_history 24h baseline survive; only candles
+    /// and the last-markets ranking cache are cleared.
+    pub fn clear_market_data_batched(
+        &self,
+        progress: &mut dyn FnMut(MaintProgress),
+    ) -> ClearReport {
+        self.checkpoint_truncate();
+        let before = self.file_size();
+        let total = self.candle_count().max(0) as usize;
+        let mut deleted = 0usize;
+        loop {
+            let n = self
+                .conn
+                .execute(
+                    "DELETE FROM candles WHERE rowid IN (
+                         SELECT rowid FROM candles LIMIT 5000)",
+                    [],
+                )
+                .unwrap_or(0);
+            deleted += n;
+            progress(MaintProgress {
+                phase: MaintPhase::ClearDelete,
+                done_rows: deleted,
+                total_rows: total,
+            });
+            if n < 5000 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // rank_history SURVIVES clear (2.10.50): it is
+        // the 24h rank-bubble baseline (tiny, ~26h of
+        // 5m snapshots) in the same class as settings /
+        // watchlist / smart-money. The old clear wiped
+        // it, so after clearing, every bubble lost its
+        // 24h baseline and movement stopped displaying
+        // for a day -- exactly what Yip reported.
+        let _ = self
+            .conn
+            .execute("DELETE FROM settings WHERE key LIKE 'last_markets_%'", []);
+        let (converted, error) =
+            self.reclaim_free_pages(u64::MAX, progress, MaintPhase::ClearReclaim);
+        ClearReport {
+            deleted_rows: deleted,
+            before_bytes: before,
+            after_bytes: self.file_size(),
+            converted,
+            error,
+        }
     }
 
     /// On-disk size of the DB file plus its WAL sidecar, in bytes.
@@ -994,7 +1352,7 @@ mod tests {
 
     /// 2.10.43 rank history: snapshots roundtrip grouped by
     /// ts, same-ts re-save replaces, old snapshots prune on
-    /// write, clear_market_data wipes the history too.
+    /// write; clear keeps the baseline (2.10.50).
     #[test]
     fn rank_history_roundtrip_prune_and_clear() {
         let dir = temp_dir("rankhist");
@@ -1020,10 +1378,12 @@ mod tests {
         let hist = db.load_rank_history(0);
         assert_eq!(hist.len(), 2);
         assert_eq!(hist[0].0, 24 * hour);
-        // Since-filter and clear.
+        // Since-filter; clear keeps the 24h baseline
+        // (2.10.50 -- wiping it hid rank movement for
+        // a day after every clear).
         assert_eq!(db.load_rank_history(25 * hour).len(), 1);
-        db.clear_market_data();
-        assert!(db.load_rank_history(0).is_empty());
+        db.clear_market_data_batched(&mut |_| {});
+        assert_eq!(db.load_rank_history(0).len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1096,6 +1456,311 @@ mod tests {
         let deleted = db.prune(0, now + 400 * day);
         assert_eq!(deleted, 0);
         assert_eq!(db.load_candles("BTC", "15m", 7000).len(), 300);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn bulk_candles(n: usize, start_ts: i64, step: i64) -> Vec<Candle> {
+        (0..n)
+            .map(|i| Candle {
+                ts: start_ts + i as i64 * step,
+                open: 100.0 + i as f64,
+                high: 101.0 + i as f64,
+                low: 99.0 + i as f64,
+                close: 100.5 + i as f64,
+                volume: 1234.5 + i as f64,
+            })
+            .collect()
+    }
+
+    /// 2.10.50: fresh DBs are born INCREMENTAL so
+    /// freed pages can be handed back in batches.
+    #[test]
+    fn fresh_db_is_incremental_auto_vacuum() {
+        let dir = temp_dir("autovac");
+        let db = Db::open(dir.join("t.db")).unwrap();
+        assert_eq!(db.auto_vacuum_mode(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.10.50 cap slimming: oldest candles go first,
+    /// newest 300 per series survive, settings /
+    /// watchlist / smart-money / rank history are
+    /// never touched, and the file really shrinks.
+    #[test]
+    fn slim_to_cap_deletes_oldest_protects_newest_300() {
+        let dir = temp_dir("slimcap");
+        let mut db = Db::open(dir.join("t.db")).unwrap();
+        // Two series, 4,000 bars each; cap far below
+        // the live size so slimming must delete.
+        db.upsert_candles("BTC", "5m", &bulk_candles(4000, 0, 300_000));
+        db.upsert_candles("ETH", "5m", &bulk_candles(4000, 0, 300_000));
+        db.set_setting("watchlist", "BTC\nETH");
+        db.set_setting("smart_addresses", "[]");
+        db.save_rank_snapshot(1000, &[("BTC".to_string(), 1)], 26 * 3_600_000);
+        let before = db.file_size();
+        assert!(before > 200_000, "fixture too small: {before}");
+        let mut phases = Vec::new();
+        let report = db.slim_to_cap(120_000, &mut |p| phases.push(p.phase));
+        assert!(report.deleted_rows > 0);
+        assert!(report.after_bytes < before, "file must shrink");
+        assert!(report.after_bytes <= 120_000 || report.floor_reached);
+        // Newest 300 of each series intact, oldest gone.
+        for coin in ["BTC", "ETH"] {
+            let kept = db.load_candles(coin, "5m", 10_000);
+            assert!(kept.len() >= 300, "{coin} kept {}", kept.len());
+            assert_eq!(kept.last().unwrap().ts, 3999 * 300_000);
+            assert!(kept.first().unwrap().ts > 0, "oldest must be deleted");
+        }
+        assert_eq!(db.get_setting("watchlist").as_deref(), Some("BTC\nETH"));
+        assert_eq!(db.get_setting("smart_addresses").as_deref(), Some("[]"));
+        assert_eq!(db.load_rank_history(0).len(), 1);
+        assert!(phases.contains(&MaintPhase::SlimDelete));
+        // Already under cap: no-op, nothing deleted.
+        let again = db.slim_to_cap(10_000_000, &mut |_| {});
+        assert_eq!(again.deleted_rows, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.10.50 reported case: huge file, almost no live
+    /// rows (1.70 GB / 1,861 candles). Slimming must
+    /// reclaim the freelist and delete ZERO live rows.
+    #[test]
+    fn slim_reclaims_freelist_before_deleting_rows() {
+        let dir = temp_dir("slimfree");
+        let mut db = Db::open(dir.join("t.db")).unwrap();
+        db.upsert_candles("BTC", "5m", &bulk_candles(20_000, 0, 300_000));
+        // Simulate the old clear: rows gone, file huge.
+        db.conn.execute("DELETE FROM candles", []).unwrap();
+        db.upsert_candles("BTC", "5m", &bulk_candles(100, 9_000_000_000, 300_000));
+        let before = db.file_size();
+        let (_ps, _pc, freelist) = db.page_stats();
+        assert!(freelist > 100, "fixture needs freelist, got {freelist}");
+        let report = db.slim_to_cap(64_000, &mut |_| {});
+        assert_eq!(report.deleted_rows, 0, "freelist reclaim must come first");
+        assert!(report.after_bytes < before / 2, "file must really shrink");
+        assert_eq!(db.candle_count(), 100);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.10.50 legacy DB (auto_vacuum=NONE): first
+    /// reclaim converts via one background VACUUM and
+    /// the file shrinks; afterwards mode is INCREMENTAL.
+    #[test]
+    fn slim_converts_legacy_none_db_once() {
+        let dir = temp_dir("slimlegacy");
+        let path = dir.join("old.db");
+        {
+            // Pre-2.10.50 shape: tables created with no
+            // auto_vacuum pragma => NONE forever.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT);
+                 CREATE TABLE candles(
+                     venue TEXT NOT NULL DEFAULT 'hl',
+                     coin TEXT NOT NULL, interval TEXT NOT NULL, ts INTEGER NOT NULL,
+                     open REAL, high REAL, low REAL, close REAL, volume REAL,
+                     PRIMARY KEY(venue, coin, interval, ts));
+                 CREATE INDEX idx_candles_ts ON candles(ts);",
+            )
+            .unwrap();
+        }
+        let mut db = Db::open(path).unwrap();
+        assert_eq!(db.auto_vacuum_mode(), 0);
+        db.upsert_candles("BTC", "5m", &bulk_candles(20_000, 0, 300_000));
+        db.conn.execute("DELETE FROM candles", []).unwrap();
+        db.upsert_candles("BTC", "5m", &bulk_candles(50, 9_000_000_000, 300_000));
+        db.set_setting("lang", "zh");
+        let before = db.file_size();
+        let report = db.slim_to_cap(64_000, &mut |_| {});
+        assert!(report.converted, "legacy DB must convert once");
+        assert_eq!(report.deleted_rows, 0);
+        assert!(report.after_bytes < before / 2);
+        assert_eq!(db.auto_vacuum_mode(), 2);
+        assert_eq!(db.candle_count(), 50);
+        assert_eq!(db.get_setting("lang").as_deref(), Some("zh"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.10.50 clear: batched with progress across
+    /// chunk boundaries, settings survive, file
+    /// shrinks (old clear left the file at full size).
+    #[test]
+    fn clear_batched_progress_settings_survive_file_shrinks() {
+        let dir = temp_dir("clearbatch");
+        let mut db = Db::open(dir.join("t.db")).unwrap();
+        db.upsert_candles("BTC", "5m", &bulk_candles(12_000, 0, 300_000));
+        db.set_setting("watchlist", "BTC");
+        db.set_setting("last_markets_hl", "[]");
+        db.save_rank_snapshot(1000, &[("BTC".to_string(), 1)], 26 * 3_600_000);
+        let before = db.file_size();
+        let mut progress: Vec<(usize, usize)> = Vec::new();
+        let report = db.clear_market_data_batched(&mut |p| {
+            if p.phase == MaintPhase::ClearDelete {
+                progress.push((p.done_rows, p.total_rows));
+            }
+        });
+        assert_eq!(report.deleted_rows, 12_000);
+        assert!(progress.len() >= 3, "chunked progress: {progress:?}");
+        assert_eq!(progress.last().unwrap().0, 12_000);
+        assert_eq!(progress.last().unwrap().1, 12_000);
+        assert_eq!(db.candle_count(), 0);
+        assert_eq!(db.load_rank_history(0).len(), 1, "24h baseline survives clear");
+        assert_eq!(db.get_setting("watchlist").as_deref(), Some("BTC"));
+        assert!(db.get_setting("last_markets_hl").is_none());
+        assert!(report.after_bytes < before / 2, "clear must shrink the file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.10.50 settings persistence: cap roundtrips
+    /// through the settings table; missing = 500.
+    #[test]
+    fn db_cap_setting_persists() {
+        use crate::settings::Settings;
+        let dir = temp_dir("cappersist");
+        let path = dir.join("t.db");
+        {
+            let db = Db::open(path.clone()).unwrap();
+            assert_eq!(Settings::load(&db).db_cap_mb, 500);
+            let mut s = Settings::default();
+            s.db_cap_mb = 1024;
+            s.save(&db);
+        }
+        let db = Db::open(path).unwrap();
+        assert_eq!(Settings::load(&db).db_cap_mb, 1024);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.10.50 rank baseline durability: snapshots at
+    /// -25h / -24h / -1h survive the 26h prune-on-write
+    /// and a restart (close + reopen), so the bubble
+    /// delta vs ~24h ago is there on first paint; the
+    /// cap slim also never touches rank_history.
+    #[test]
+    fn rank_history_24h_baseline_survives_prune_restart_and_slim() {
+        let dir = temp_dir("rankbase");
+        let path = dir.join("t.db");
+        let hour = 3_600_000i64;
+        let now = 300 * hour;
+        {
+            let mut db = Db::open(path.clone()).unwrap();
+            let snap = |btc: usize| vec![("BTC".to_string(), btc), ("ETH".to_string(), 2)];
+            db.save_rank_snapshot(now - 25 * hour, &snap(3), 26 * hour);
+            db.save_rank_snapshot(now - 24 * hour, &snap(2), 26 * hour);
+            db.save_rank_snapshot(now - hour, &snap(1), 26 * hour);
+            // Writing now prunes only >26h: -25h and the
+            // -24h baseline both survive.
+            db.save_rank_snapshot(now, &snap(1), 26 * hour);
+            let hist = db.load_rank_history(now - 26 * hour);
+            assert_eq!(hist.len(), 4);
+            assert_eq!(hist[1].0, now - 24 * hour);
+            assert_eq!(hist[1].1["BTC"], 2);
+            // Slim under a tiny cap deletes candles only.
+            db.upsert_candles("BTC", "5m", &bulk_candles(8000, 0, 300_000));
+            let report = db.slim_to_cap(64_000, &mut |_| {});
+            assert!(report.deleted_rows > 0);
+            assert_eq!(db.load_rank_history(now - 26 * hour).len(), 4);
+        }
+        // Restart: baseline reloads intact.
+        let db = Db::open(path).unwrap();
+        let hist = db.load_rank_history(now - 26 * hour);
+        assert_eq!(hist.len(), 4);
+        assert_eq!(hist[1].1["BTC"], 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Big-fixture measurement (2.10.50, ignored in the
+    /// normal suite): ~1.5M candles, slim + clear with
+    /// a second connection reading/writing like the UI
+    /// + writer threads; prints chunk timings and the
+    /// worst foreground op latency so the delivery
+    /// report carries measured numbers, not estimates.
+    /// Run: cargo test --release big_db -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn big_db_slim_and_clear_stay_responsive() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let dir = temp_dir("bigdb");
+        let path = dir.join("big.db");
+        let mut db = Db::open(path.clone()).unwrap();
+        // 60 coins x 25,000 5m bars = 1.5M rows.
+        for c in 0..60 {
+            let coin = format!("COIN{c:03}");
+            for chunk in 0..5 {
+                db.upsert_candles(
+                    &coin,
+                    "5m",
+                    &bulk_candles(5000, chunk * 5000 * 300_000, 300_000),
+                );
+            }
+        }
+        db.set_setting("watchlist", "COIN000");
+        let before = db.file_size();
+        println!("big fixture: {} rows, {} bytes", db.candle_count(), before);
+        drop(db);
+
+        // Foreground probe: UI-style reads + writer-style
+        // upserts on their own connections while the
+        // maintenance connection slims.
+        let stop = Arc::new(AtomicBool::new(false));
+        let probe = {
+            let path = path.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut ui = Db::open(path.clone()).unwrap();
+                ui.set_busy_timeout_ms(250);
+                let mut worst_read = std::time::Duration::ZERO;
+                let mut worst_write = std::time::Duration::ZERO;
+                let mut ops = 0usize;
+                while !stop.load(Ordering::Relaxed) {
+                    let t = std::time::Instant::now();
+                    let _ = ui.load_candles("COIN000", "5m", 180);
+                    worst_read = worst_read.max(t.elapsed());
+                    let t = std::time::Instant::now();
+                    ui.upsert_candles(
+                        "COIN000",
+                        "5m",
+                        &bulk_candles(1, 25_000 * 300_000, 300_000),
+                    );
+                    worst_write = worst_write.max(t.elapsed());
+                    ops += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                }
+                (ops, worst_read, worst_write)
+            })
+        };
+        let maint = Db::open(path.clone()).unwrap();
+        maint.set_busy_timeout_ms(10_000);
+        let cap = before / 3;
+        let t = std::time::Instant::now();
+        let mut last = std::time::Instant::now();
+        let mut worst_gap = std::time::Duration::ZERO;
+        let report = maint.slim_to_cap(cap, &mut |_p| {
+            worst_gap = worst_gap.max(last.elapsed());
+            last = std::time::Instant::now();
+        });
+        let slim_elapsed = t.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        let (ops, worst_read, worst_write) = probe.join().unwrap();
+        println!(
+            "slim: {} -> {} bytes (cap {}), deleted {}, {:?}, worst chunk gap {:?}",
+            report.before_bytes, report.after_bytes, cap, report.deleted_rows,
+            slim_elapsed, worst_gap
+        );
+        println!(
+            "foreground during slim: {ops} ops, worst read {:?}, worst write {:?}",
+            worst_read, worst_write
+        );
+        assert!(report.after_bytes <= cap || report.floor_reached);
+        assert!(worst_read < std::time::Duration::from_millis(250));
+
+        let t = std::time::Instant::now();
+        let clear = maint.clear_market_data_batched(&mut |_| {});
+        println!(
+            "clear: {} rows, {} -> {} bytes in {:?}",
+            clear.deleted_rows, clear.before_bytes, clear.after_bytes, t.elapsed()
+        );
+        assert_eq!(maint.candle_count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

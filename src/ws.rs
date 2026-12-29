@@ -1,25 +1,11 @@
-//! Public WebSocket push, no key (2.10.12 candle;
-//! 2.10.28 multi-source Data page).
-//!
-//! Why others are fast: they do not poll REST -- the
-//! exchange pushes every trade/book update over one
-//! persistent WebSocket. Sources:
-//! - HYPE: Hyperliquid candle (+ l2Book/trades on the
-//!   Data page when HYPE is enabled; Single stays
-//!   candle-only like 2.10.26).
-//! - BN: Binance Futures aggTrade (/market route) +
-//!   depth20@100ms (/public route), two connections
-//!   (2026 routed paths, 2.10.30: the legacy combined
-//!   /stream silently stopped delivering aggTrade).
-//!   Region blocks surface as a down status with the
-//!   handshake line, never as fake live data.
-//! - OKX: trades + books5 (5 levels, labelled as such).
-//! - LIT: Lighter order_book/trade after a REST
-//!   orderBooks market lookup; snapshot + nonce deltas.
-//! Each source runs its own thread with its own
-//! reconnect backoff; bumping its generation (coin /
-//! source toggle / leaving Data) stops it within the
-//! 1s read timeout.
+//! Public WebSocket push, no key: Hyperliquid candle
+//! (Single focus + Wall trunk), allMids and
+//! activeAssetCtx on the one trunk connection. (The
+//! multi-source Data page feeds -- BN/OKX/LIT book and
+//! trades, liquidation stream -- were removed with
+//! the Data page in 2.10.50.)
+//! Each thread has its own reconnect backoff; bumping
+//! its generation stops it within the 1s read timeout.
 //!
 //! Minimal RFC6455 client over native-tls (already a
 //! dependency): HTTP upgrade, masked client frames,
@@ -32,13 +18,9 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::{now_ms, Candle, Msg};
+use crate::{Candle, Msg};
 use hyperliquid_terminal::model::{
-    bn_force_order_path, bn_stream_paths, coalesce_ctx, parse_active_ctx, parse_all_mids,
-    parse_bn_force_order, parse_proxy_url, lit_market_id,
-    okx_inst_id, parse_bn_message, parse_lit_book,
-    parse_lit_trades, parse_okx_message, ws_backoff_secs, BookLevel, CtxTick, LitBook, OfEvent,
-    OfSource, TradePrint,
+    coalesce_ctx, parse_active_ctx, parse_all_mids, parse_proxy_url, ws_backoff_secs, CtxTick,
 };
 
 fn b64(data: &[u8]) -> String {
@@ -383,35 +365,13 @@ fn sleep_gen(gen: &Arc<AtomicU64>, my_gen: u64, secs: u64) {
         left -= 1;
     }
 }
-
-fn send_status(tx: &Sender<Msg>, src: u8, coin: &str, status: u8, note: &str) {
-    let _ = tx.send(Msg::OfStatus {
-        src,
-        coin: coin.to_string(),
-        status,
-        note: note.chars().take(90).collect(),
-    });
-}
-
-fn send_event(tx: &Sender<Msg>, src: u8, coin: &str, ev: OfEvent) {
-    match ev {
-        OfEvent::Book { bids, asks, ts } => {
-            let _ = tx.send(Msg::WsBook { src, coin: coin.to_string(), bids, asks, ts });
-        }
-        OfEvent::Trades(trades) => {
-            if !trades.is_empty() {
-                let _ = tx.send(Msg::WsTrades { src, coin: coin.to_string(), trades });
-            }
-        }
-    }
-}
-
-/// Hyperliquid thread: candle always; l2Book+trades only
-/// when `want_of` (Data page + HYPE enabled).
+/// Hyperliquid Single candle thread (2.10.12):
+/// candle subscription only. (Data-page l2Book/trades
+/// and the BN/OKX/LIT sources were removed with the
+/// Data page in 2.10.50.)
 pub(crate) fn spawn_candle(
     coin: String,
     tf: String,
-    want_of: bool,
     tx: Sender<Msg>,
     gen: Arc<AtomicU64>,
     my_gen: u64,
@@ -419,23 +379,14 @@ pub(crate) fn spawn_candle(
     std::thread::spawn(move || {
         let mut backoff = 1u64;
         while gen.load(Ordering::Relaxed) == my_gen {
-            if want_of {
-                send_status(&tx, 3, &coin, 0, "");
-            }
             let started = Instant::now();
-            match run_hl(&coin, &tf, want_of, &tx, &gen, my_gen) {
+            match run_hl(&coin, &tf, &tx, &gen, my_gen) {
                 Ok(()) => return,
                 Err(e) => {
+                    let _ = e;
                     if gen.load(Ordering::Relaxed) != my_gen {
                         return;
                     }
-                    if want_of {
-                        send_status(&tx, 3, &coin, 2, &e);
-                    }
-                    // A connection that lived a while
-                    // resets the backoff (2.10.30): one
-                    // drop after hours live must not wait
-                    // the 30s cap earned by old failures.
                     if started.elapsed() > Duration::from_secs(60) {
                         backoff = 1;
                     }
@@ -450,302 +401,24 @@ pub(crate) fn spawn_candle(
 fn run_hl(
     coin: &str,
     tf: &str,
-    want_of: bool,
     tx: &Sender<Msg>,
     gen: &Arc<AtomicU64>,
     my_gen: u64,
 ) -> Result<(), String> {
     let (mut tls, pending) =
         ws_connect("api.hyperliquid.xyz:443", "api.hyperliquid.xyz", "/ws", gen, my_gen)?;
-    let mut subs = vec![format!(
+    let sub = format!(
         "{{\"method\":\"subscribe\",\"subscription\":{{\"type\":\"candle\",\"coin\":\"{coin}\",\"interval\":\"{tf}\"}}}}"
-    )];
-    if want_of {
-        subs.push(format!(
-            "{{\"method\":\"subscribe\",\"subscription\":{{\"type\":\"l2Book\",\"coin\":\"{coin}\"}}}}"
-        ));
-        subs.push(format!(
-            "{{\"method\":\"subscribe\",\"subscription\":{{\"type\":\"trades\",\"coin\":\"{coin}\"}}}}"
-        ));
-    }
-    for sub in subs {
-        send_frame(&mut tls, 1, sub.as_bytes()).map_err(|e| e.to_string())?;
-    }
-    let mut live_sent = false;
-    let idle = if want_of { Some(Duration::from_secs(30)) } else { None };
-    ws_loop(&mut tls, pending, gen, my_gen, None, idle, &mut |text| {
+    );
+    send_frame(&mut tls, 1, sub.as_bytes()).map_err(|e| e.to_string())?;
+    ws_loop(&mut tls, pending, gen, my_gen, None, None, &mut |text| {
         if let Some((c_coin, c_tf, c)) = parse_candle_full(text) {
             if c_coin == coin && c_tf == tf {
                 let _ = tx.send(Msg::WsCandle { coin: coin.to_string(), tf: tf.to_string(), candle: c });
             }
-        } else if want_of {
-            if let Some((bids, asks, ts)) = parse_book(text) {
-                if !live_sent {
-                    live_sent = true;
-                    send_status(tx, 3, coin, 1, "");
-                }
-                send_event(tx, 3, coin, OfEvent::Book { bids, asks, ts });
-            } else if let Some(trades) = parse_trades(text) {
-                if !trades.is_empty() && !live_sent {
-                    live_sent = true;
-                    send_status(tx, 3, coin, 1, "");
-                }
-                send_event(tx, 3, coin, OfEvent::Trades(trades));
-            }
         }
         Ok(())
     })
-}
-
-/// Binance two-route spawner (2.10.30): aggTrade on
-/// /market, depth20 on /public, one thread each with
-/// its own reconnect; chip status aggregates -- live
-/// while either route delivers, down (with the last
-/// reason) only when both are down, partial note when
-/// exactly one route is down.
-fn spawn_bn(coin: String, tx: Sender<Msg>, gen: Arc<AtomicU64>, my_gen: u64) {
-    use std::sync::atomic::AtomicU32;
-    let live_mask = Arc::new(AtomicU32::new(0));
-    let (market_path, public_path) = bn_stream_paths(&coin);
-    for (route, path, name) in [(0u32, market_path, "aggTrade"), (1u32, public_path, "depth20")] {
-        let (coin, tx, gen, live_mask) =
-            (coin.clone(), tx.clone(), gen.clone(), live_mask.clone());
-        std::thread::spawn(move || {
-            let mut backoff = 1u64;
-            while gen.load(Ordering::Relaxed) == my_gen {
-                if live_mask.load(Ordering::Relaxed) == 0 {
-                    send_status(&tx, 0, &coin, 0, "");
-                }
-                let started = Instant::now();
-                match run_bn_route(&path, &coin, &tx, &gen, my_gen, route, &live_mask) {
-                    Ok(()) => return,
-                    Err(e) => {
-                        if gen.load(Ordering::Relaxed) != my_gen {
-                            return;
-                        }
-                        live_mask.fetch_and(!(1 << route), Ordering::Relaxed);
-                        if live_mask.load(Ordering::Relaxed) == 0 {
-                            send_status(&tx, 0, &coin, 2, &e);
-                        } else {
-                            send_status(
-                                &tx, 0, &coin, 1,
-                                &format!("partial: BN {name} route down, retrying ({e})"),
-                            );
-                        }
-                        if started.elapsed() > Duration::from_secs(60) {
-                            backoff = 1;
-                        }
-                        sleep_gen(&gen, my_gen, backoff);
-                        backoff = (backoff * 2).min(30);
-                    }
-                }
-            }
-        });
-    }
-}
-
-fn run_bn_route(
-    path: &str,
-    coin: &str,
-    tx: &Sender<Msg>,
-    gen: &Arc<AtomicU64>,
-    my_gen: u64,
-    route: u32,
-    live_mask: &Arc<std::sync::atomic::AtomicU32>,
-) -> Result<(), String> {
-    let (mut tls, pending) =
-        ws_connect("fstream.binance.com:443", "fstream.binance.com", path, gen, my_gen)?;
-    let mut live_sent = false;
-    ws_loop(
-        &mut tls,
-        pending,
-        gen,
-        my_gen,
-        None,
-        Some(Duration::from_secs(30)),
-        &mut |text| {
-            // Binance error frame (invalid symbol etc.):
-            // surface it instead of silently idling.
-            if text.contains("\"code\":") && text.contains("\"msg\"") {
-                return Err(format!(
-                    "BN error: {}",
-                    text.chars().take(80).collect::<String>()
-                ));
-            }
-            if let Some(ev) = parse_bn_message(text, now_ms()) {
-                if !live_sent {
-                    live_sent = true;
-                    live_mask.fetch_or(1 << route, Ordering::Relaxed);
-                    send_status(tx, 0, coin, 1, "");
-                }
-                send_event(tx, 0, coin, ev);
-            }
-            Ok(())
-        },
-    )
-}
-
-/// External source thread (BN=0, OKX=1, LIT=2).
-pub(crate) fn spawn_source(src: u8, coin: String, tx: Sender<Msg>, gen: Arc<AtomicU64>, my_gen: u64) {
-    if src == 0 {
-        spawn_bn(coin, tx, gen, my_gen);
-        return;
-    }
-    std::thread::spawn(move || {
-        let mut backoff = 1u64;
-        while gen.load(Ordering::Relaxed) == my_gen {
-            send_status(&tx, src, &coin, 0, "");
-            let started = Instant::now();
-            match run_source(src, &coin, &tx, &gen, my_gen) {
-                // Ok = generation moved on, or terminal
-                // (Lighter has no such market).
-                Ok(()) => return,
-                Err(e) => {
-                    if gen.load(Ordering::Relaxed) != my_gen {
-                        return;
-                    }
-                    send_status(&tx, src, &coin, 2, &e);
-                    // A connection that lived a while
-                    // resets the backoff (2.10.30): one
-                    // drop after hours live must not wait
-                    // the 30s cap earned by old failures.
-                    if started.elapsed() > Duration::from_secs(60) {
-                        backoff = 1;
-                    }
-                    sleep_gen(&gen, my_gen, backoff);
-                    backoff = (backoff * 2).min(30);
-                }
-            }
-        }
-    });
-}
-
-fn run_source(
-    src: u8,
-    coin: &str,
-    tx: &Sender<Msg>,
-    gen: &Arc<AtomicU64>,
-    my_gen: u64,
-) -> Result<(), String> {
-    match OfSource::from_index(src as usize) {
-        OfSource::Bn => Err("BN uses spawn_bn".into()),
-        OfSource::Okx => {
-            let inst = okx_inst_id(coin);
-            let (mut tls, pending) =
-                ws_connect("ws.okx.com:8443", "ws.okx.com", "/ws/v5/public", gen, my_gen)?;
-            for channel in ["trades", "books5"] {
-                let sub = format!(
-                    "{{\"op\":\"subscribe\",\"args\":[{{\"channel\":\"{channel}\",\"instId\":\"{inst}\"}}]}}"
-                );
-                send_frame(&mut tls, 1, sub.as_bytes()).map_err(|e| e.to_string())?;
-            }
-            let mut live_sent = false;
-            ws_loop(
-                &mut tls,
-                pending,
-                gen,
-                my_gen,
-                Some((Duration::from_secs(20), "ping".to_string())),
-                Some(Duration::from_secs(45)),
-                &mut |text| {
-                    if text == "pong" {
-                        return Ok(());
-                    }
-                    if text.contains("\"event\":\"error\"") {
-                        return Err(format!(
-                            "OKX error: {}",
-                            text.chars().take(80).collect::<String>()
-                        ));
-                    }
-                    if let Some(ev) = parse_okx_message(text, coin) {
-                        if !live_sent {
-                            live_sent = true;
-                            send_status(tx, src, coin, 1, "");
-                        }
-                        send_event(tx, src, coin, ev);
-                    }
-                    Ok(())
-                },
-            )
-        }
-        OfSource::Lit => {
-            let body = lit_order_books()?;
-            let Some(id) = lit_market_id(&body, coin) else {
-                send_status(tx, src, coin, 2, "no such market on Lighter");
-                return Ok(());
-            };
-            let (mut tls, pending) = ws_connect(
-                "mainnet.zklighter.elliot.ai:443",
-                "mainnet.zklighter.elliot.ai",
-                "/stream?readonly=true",
-                gen,
-                my_gen,
-            )?;
-            for channel in [format!("order_book/{id}"), format!("trade/{id}")] {
-                let sub = format!("{{\"type\":\"subscribe\",\"channel\":\"{channel}\"}}");
-                send_frame(&mut tls, 1, sub.as_bytes()).map_err(|e| e.to_string())?;
-            }
-            let mut book = LitBook::default();
-            let mut have_snapshot = false;
-            let mut live_sent = false;
-            ws_loop(
-                &mut tls,
-                pending,
-                gen,
-                my_gen,
-                // Lighter wants a frame at least every
-                // 2 minutes; ping at 45s, watchdog 90s.
-                Some((Duration::from_secs(45), "{\"type\":\"ping\"}".to_string())),
-                Some(Duration::from_secs(90)),
-                &mut |text| {
-                    if text.contains("\"error\"") {
-                        return Err(format!(
-                            "Lighter error: {}",
-                            text.chars().take(80).collect::<String>()
-                        ));
-                    }
-                    if let Some((snapshot, bids, asks, nonce, begin)) = parse_lit_book(text) {
-                        if snapshot || !have_snapshot {
-                            book.apply_snapshot(&bids, &asks, nonce);
-                            have_snapshot = true;
-                        } else if !book.apply_delta(&bids, &asks, nonce, begin) {
-                            return Err("Lighter nonce gap, resync".into());
-                        }
-                        let (b, a) = book.levels(50);
-                        if !b.is_empty() && !a.is_empty() {
-                            if !live_sent {
-                                live_sent = true;
-                                send_status(tx, src, coin, 1, "");
-                            }
-                            send_event(tx, src, coin, OfEvent::Book { bids: b, asks: a, ts: now_ms() });
-                        }
-                    } else if let Some(trades) = parse_lit_trades(text, now_ms()) {
-                        if !live_sent {
-                            live_sent = true;
-                            send_status(tx, src, coin, 1, "");
-                        }
-                        send_event(tx, src, coin, OfEvent::Trades(trades));
-                    }
-                    Ok(())
-                },
-            )
-        }
-        OfSource::Hype => Err("HYPE uses spawn_candle".into()),
-    }
-}
-
-fn lit_order_books() -> Result<String, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(15))
-        .user_agent("HyperliquidTerminal/2.10")
-        .build();
-    agent
-        .get("https://mainnet.zklighter.elliot.ai/api/v1/orderBooks")
-        .call()
-        .map_err(|e| format!("Lighter orderBooks: {e}"))?
-        .into_string()
-        .map_err(|e| format!("Lighter orderBooks body: {e}"))
 }
 
 /// HL candle push: data carries s (coin) + i
@@ -773,143 +446,7 @@ fn parse_candle_full(text: &str) -> Option<(String, String, Candle)> {
     ))
 }
 
-fn parse_book(text: &str) -> Option<(Vec<BookLevel>, Vec<BookLevel>, i64)> {
-    let v: serde_json::Value = serde_json::from_str(text).ok()?;
-    if v.get("channel")?.as_str()? != "l2Book" {
-        return None;
-    }
-    let d = v.get("data")?;
-    let levels = d.get("levels")?.as_array()?;
-    let side = |i: usize| -> Vec<BookLevel> {
-        levels
-            .get(i)
-            .and_then(|a| a.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|l| {
-                        Some(BookLevel {
-                            px: l.get("px")?.as_str()?.parse().ok()?,
-                            sz: l.get("sz")?.as_str()?.parse().ok()?,
-                            n: l.get("n")?.as_u64()? as u32,
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    Some((side(0), side(1), d.get("time")?.as_i64()?))
-}
 
-/// side "B" = taker bought, "A" = taker sold.
-fn parse_trades(text: &str) -> Option<Vec<TradePrint>> {
-    let v: serde_json::Value = serde_json::from_str(text).ok()?;
-    if v.get("channel")?.as_str()? != "trades" {
-        return None;
-    }
-    let arr = v.get("data")?.as_array()?;
-    Some(
-        arr.iter()
-            .filter_map(|t| {
-                Some(TradePrint {
-                    ts: t.get("time")?.as_i64()?,
-                    px: t.get("px")?.as_str()?.parse().ok()?,
-                    sz: t.get("sz")?.as_str()?.parse().ok()?,
-                    buy: t.get("side")?.as_str()? == "B",
-                    src: 3,
-                })
-            })
-            .collect(),
-    )
-}
-
-/// Liquidation feed (2.10.31): Binance USD-M
-/// `<symbol>@forceOrder` on the /market route -- the
-/// only real liquidation source wired; ordinary
-/// trades are never presented as liquidations.
-/// Subscribed only while the Liq card and the BN
-/// source are both on (actions::ensure_data_ws owns
-/// the generation). Binance pushes at most the
-/// largest liquidation per symbol per 1000ms, and a
-/// quiet symbol may print nothing for a long time:
-/// "live" means connected and awaiting prints, and
-/// the idle watchdog is long (server protocol pings
-/// keep last_frame fresh) so silence never reads as
-/// a dead feed or vice versa.
-pub(crate) fn spawn_liq(coin: String, tx: Sender<Msg>, gen: Arc<AtomicU64>, my_gen: u64) {
-    std::thread::spawn(move || {
-        let mut backoff = 1u64;
-        while gen.load(Ordering::Relaxed) == my_gen {
-            let _ = tx.send(Msg::LiqStatus {
-                coin: coin.clone(),
-                status: 0,
-                note: String::new(),
-            });
-            let started = Instant::now();
-            match run_liq(&coin, &tx, &gen, my_gen) {
-                Ok(()) => return,
-                Err(e) => {
-                    if gen.load(Ordering::Relaxed) != my_gen {
-                        return;
-                    }
-                    let _ = tx.send(Msg::LiqStatus {
-                        coin: coin.clone(),
-                        status: 2,
-                        note: e.chars().take(90).collect(),
-                    });
-                    if started.elapsed() > Duration::from_secs(60) {
-                        backoff = 1;
-                    }
-                    sleep_gen(&gen, my_gen, backoff);
-                    backoff = (backoff * 2).min(30);
-                }
-            }
-        }
-    });
-}
-
-fn run_liq(
-    coin: &str,
-    tx: &Sender<Msg>,
-    gen: &Arc<AtomicU64>,
-    my_gen: u64,
-) -> Result<(), String> {
-    let path = bn_force_order_path(coin);
-    let (mut tls, pending) =
-        ws_connect("fstream.binance.com:443", "fstream.binance.com", &path, gen, my_gen)?;
-    let _ = tx.send(Msg::LiqStatus {
-        coin: coin.to_string(),
-        status: 1,
-        note: String::new(),
-    });
-    ws_loop(
-        &mut tls,
-        pending,
-        gen,
-        my_gen,
-        None,
-        Some(Duration::from_secs(600)),
-        &mut |text| {
-            if text.contains("\"code\":") && text.contains("\"msg\"") {
-                return Err(format!(
-                    "BN error: {}",
-                    text.chars().take(80).collect::<String>()
-                ));
-            }
-            if let Some(print) = parse_bn_force_order(text) {
-                let _ = tx.send(Msg::WsLiq {
-                    coin: coin.to_string(),
-                    print,
-                });
-            }
-            Ok(())
-        },
-    )
-}
-
-/// WS trunk (2.10.35; candle lane 2.10.48): ONE
-/// always-on Hyperliquid connection for every render
-/// surface -- allMids (mid for every coin) +
-/// activeAssetCtx AND candle for the visible Wall
 /// page's 24 coins at the current TF (dynamic set via
 /// the control channel: subscribe / unsubscribe on
 /// the same connection when the page, ranking or TF

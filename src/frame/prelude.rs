@@ -16,17 +16,15 @@ impl App {
                 || self.header_menu.is_some()
                 || self.cheatsheet,
         );
-        // Data-card float (2.10.32): same gate -- while
-        // the hover card is open, underlying tooltips
-        // stay suppressed (its own use hover_text_top).
-        // Published from last frame's state here and
-        // refreshed inside ui_data the moment it opens
-        // or closes.
-        set_data_card_float_open(
-            ctx,
-            self.view == View::Data
-                && (self.data_hover.open.is_some() || self.data_hover_pin.is_some()),
-        );
+        // Funding/OI detail card (2.10.50): same gate --
+        // while the click-opened card is open, underlying
+        // tooltips stay suppressed.
+        set_funding_card_float_open(ctx, self.funding_card_open);
+        if !self.funding_card_open {
+            // Spring entrance (2.10.50) restarts on the
+            // next open, never mid-card.
+            ctx.data_mut(|d| d.remove::<f64>(egui::Id::new("funding_card_since")));
+        }
         if self.view != View::Settings {
             clear_settings_dropdowns(ctx);
         }
@@ -81,8 +79,7 @@ impl App {
             });
         }
         self.maybe_daily_update_check();
-        self.smart_poll_tick();
-        self.ensure_data_ws(ctx);
+        self.ensure_focus_ws(ctx);
         self.step_win_anim(ctx);
         // Completion firework overlay (2.9.40), foreground so
         // it sits over whichever panel is showing.

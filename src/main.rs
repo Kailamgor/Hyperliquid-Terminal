@@ -18,11 +18,7 @@ mod overlays;
 mod picker;
 mod settings_page;
 mod sidebar;
-mod orderflow;
-mod data_ui;
-mod data_cards;
 mod single_ui;
-mod smart_ui;
 mod util;
 mod wall_ui;
 mod ws;
@@ -53,7 +49,7 @@ use hyperliquid_terminal::model::{
     firework_fade, fx_clear_repaint_needed, TabPage, classify_esc,
     tooltip_suppressed, picker_hover_release, picker_top_y,
     EscGesture, SidebarItem, TabGesture,
-    toggle_watchlist, window_change_pct, candle_priority, rate_cooldown_secs, fit_label, auto_scroll_wheel_on, Candle, GridMode, Market, Scope,
+    toggle_watchlist, window_change_pct, candle_priority, rate_429_penalty, fit_label, auto_scroll_wheel_on, Candle, GridMode, Market, Scope,
     candle_request_weight, candle_budget_refill_per_sec, incremental_fetch_points,
     history_fetch_points, merge_candles, VISIBLE_CANDLE_CONCURRENCY,
     VISIBLE_CANDLE_START_MS, HISTORY_CANDLE_CONCURRENCY, HISTORY_CANDLE_START_MS,
@@ -61,7 +57,6 @@ use hyperliquid_terminal::model::{
     CANDLE_BUDGET_HISTORY_RESERVE, CANDLE_BUDGET_DEFICIT_FLOOR,
     visible_dispatch_affordable, history_dispatch_affordable,
     dispatch_start_allowance, wall_candle_rest_needed,
-    smart_poll_affordable, SMART_POLL_WEIGHT, RECENT_TRADES_WEIGHT,
     history_fresh_window_ms, prefetch_eta_secs,
     candle_window_points, db_background_collects_tf, db_stores_candle_tf,
     bg_collects_rank_tf, bg_collect_sets, history_lane_band,
@@ -69,6 +64,8 @@ use hyperliquid_terminal::model::{
     SortMode, TickerItem, TIMEFRAMES,
     apply_ctx_tick, live_rank_order, move_1m_pct, ws_data_stale, ws_db_flush_due,
     market_selector_counts, market_selector_index,
+    funding_ranking, funding_payer, funding_rates, oi_notional,
+    oi_session_change, push_oi_sample,
 };
 use hyperliquid_terminal::settings::{
     CLOCK_FONT_PT, clamp_points, cycle_points, points_key_step, wall_wheel_points, wheel_points, AccentColor, FontSize, Lang, Settings, ThemeMode,
@@ -83,71 +80,15 @@ pub(crate) enum View {
     Wall,
     Focus,
     List,
-    /// Data page (2.10.28): footprint + DOM + heatmap,
-    /// multi-source. Shares the Single focus coin + TF.
-    Data,
-    /// Smart Money page (2.10.42): watched public addresses,
-    /// fill notifications. F6.
-    Smart,
+    // Data + Smart Money pages removed 2.10.50
+    // (Yip: 數據 聰明錢 移除). Stored layout "data" /
+    // "smart" restores fall back to Wall.
     Settings,
 }
 
-/// Per-source orderflow state (2.10.28 Data page).
-/// status: 0 connecting, 1 live, 2 down, 3 off.
-pub(crate) struct OfSourceState {
-    pub(crate) enabled: bool,
-    pub(crate) status: u8,
-    pub(crate) book: Option<(Vec<hyperliquid_terminal::model::BookLevel>, Vec<hyperliquid_terminal::model::BookLevel>, i64)>,
-    pub(crate) trades: std::collections::VecDeque<hyperliquid_terminal::model::TradePrint>,
-    pub(crate) seen: std::collections::HashSet<(i64, u64, u64, bool)>,
-    pub(crate) trade_count: u64,
-    pub(crate) last_at: Option<Instant>,
-    pub(crate) note: String,
-}
-impl OfSourceState {
-    pub(crate) fn new(enabled: bool) -> Self {
-        OfSourceState {
-            enabled,
-            status: 3,
-            book: None,
-            trades: std::collections::VecDeque::new(),
-            seen: std::collections::HashSet::new(),
-            trade_count: 0,
-            last_at: None,
-            note: String::new(),
-        }
-    }
-    pub(crate) fn clear_data(&mut self) {
-        self.book = None;
-        self.trades.clear();
-        self.seen.clear();
-        self.trade_count = 0;
-        self.last_at = None;
-    }
-}
-
-/// Env override lookup: new HLTERMINAL_* name first, legacy
-/// HLWALL_* (pre-2.5 rename) still honoured.
-
-/// Progress-animation baseline (2.9.40): the Dock/Dashboard
-/// mode transition the user approved — 340ms, ease-out cubic
-/// (fast start, soft landing). Every other progress
-/// animation follows this curve; durations that carry
-/// meaning (hold 400/800ms, Checking 2.0-3.7s, showing 10s)
-/// keep their own clocks, only the feel is unified.
 pub(crate) const ANIM_BASE_SECS: f32 = 0.34;
-
-/// Actual renderer in use (2.9.40): false = wgpu, true =
-/// glow fallback. Set in main() so the status line shows
-/// which backend really drew the frame.
 pub(crate) static RENDERER_GLOW: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
-
-/// Shared Dock/Dashboard mode toggle (2.9.40): quiet cell
-/// surface with an accent tint + border instead of a solid
-/// teal slab; hold progress fills left-to-right. A click
-/// alone never switches — callers keep the 400ms hold logic.
 
 use util::*;
 use picker::{picker_rows, RowAction};
@@ -168,10 +109,8 @@ pub(crate) struct App {
     /// WS candle push (2.10.12): generation + subscribed
     /// (coin, tf); bump gen to stop the old thread.
     pub(crate) ws_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// (coin, tf, want orderflow subs) -- orderflow subs
-    /// only on the Data page with HYPE enabled (2.10.28);
-    /// Single is candle-only again like 2.10.26.
-    pub(crate) ws_sub: Option<(String, String, bool)>,
+    /// (coin, tf) Single candle subscription.
+    pub(crate) ws_sub: Option<(String, String)>,
     /// WS trunk (2.10.35): one always-on HL connection
     /// (allMids + activeAssetCtx for the Wall Top-24)
     /// feeding every render surface; control channel
@@ -203,63 +142,14 @@ pub(crate) struct App {
     pub(crate) ws_db_flush_at: Option<Instant>,
     pub(crate) ws_rerank_at: Option<Instant>,
     pub(crate) ws_markets_save_at: Option<Instant>,
-    /// Orderflow (2.10.28 Data page): per-source state
-    /// [BN, OKX, LIT, HYPE], merged heatmap columns,
-    /// red/green opacity percent (DB), inline notice.
-    pub(crate) of_coin: String,
-    pub(crate) of_sources: [OfSourceState; 4],
-    pub(crate) of_heat: std::collections::VecDeque<orderflow::HeatCol>,
-    pub(crate) of_alpha_pct: u8,
-    pub(crate) of_notice: String,
-    /// External source threads (BN/OKX/LIT): generation +
-    /// subscribed coin each; bump gen to stop a thread.
-    pub(crate) of_ext_gen: [std::sync::Arc<std::sync::atomic::AtomicU64>; 3],
-    pub(crate) of_ext_sub: [Option<String>; 3],
-    /// Data-page card modules (2.10.31 six cards;
-    /// 2.10.32 hover strip): strip order (DB-persisted,
-    /// all six cards always in the bottom strip, trio
-    /// keeps full height), hover open/switch/close
-    /// state, OI session samples, and the Binance
-    /// forceOrder liquidation feed (subscribed while
-    /// the Data page is open and the BN source is on,
-    /// so the hover card has data the moment it opens).
-    pub(crate) data_cards: hyperliquid_terminal::model::DataCardLayout,
-    pub(crate) data_hover: hyperliquid_terminal::model::CardHover,
-    /// Screenshot pin (HLTERMINAL_DATA_HOVER=liq|cvd|oi|
-    /// trades|screener|funding): forces that card's
-    /// float open for preview shots, like the other
-    /// env preview hooks. None in normal use.
-    pub(crate) data_hover_pin: Option<hyperliquid_terminal::model::DataCard>,
-    pub(crate) oi_coin: String,
-    pub(crate) oi_hist: std::collections::VecDeque<(i64, f64, f64)>,
-    pub(crate) oi_last_sample: Option<Instant>,
-    pub(crate) liq_prints: std::collections::VecDeque<hyperliquid_terminal::model::LiqPrint>,
-    pub(crate) liq_status: u8,
-    pub(crate) liq_note: String,
-    pub(crate) liq_last_at: Option<Instant>,
-    pub(crate) liq_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    pub(crate) liq_sub: Option<String>,
-    /// Smart Money (2.10.42): tracked public addresses (DB
-    /// `smart_addresses`), per-address account/fills/seen keys,
-    /// baseline set (first poll never notifies), unread count,
-    /// toast stack + notification log, poll scheduler state.
-    pub(crate) smart_addresses: Vec<hyperliquid_terminal::model::SmartAddress>,
-    pub(crate) smart_input: String,
-    pub(crate) smart_label_input: String,
-    pub(crate) smart_selected: Option<String>,
-    pub(crate) smart_accounts: HashMap<String, hyperliquid_terminal::model::SmartAccount>,
-    pub(crate) smart_fills: HashMap<String, Vec<hyperliquid_terminal::model::SmartFill>>,
-    pub(crate) smart_seen: HashMap<String, HashSet<String>>,
-    pub(crate) smart_baseline: HashSet<String>,
-    pub(crate) smart_unread: usize,
-    pub(crate) smart_toasts: Vec<(String, Instant)>,
-    pub(crate) smart_events: std::collections::VecDeque<(i64, String)>,
-    pub(crate) smart_poll_next: Option<Instant>,
-    pub(crate) smart_poll_idx: usize,
-    pub(crate) smart_in_flight: Option<String>,
-    pub(crate) smart_last_poll: HashMap<String, Instant>,
-    pub(crate) smart_error: String,
-    pub(crate) smart_delete_hold: Option<(String, Instant)>,
+    /// Single header funding + OI card (2.10.50):
+    /// click-to-open detail (current coin first, then
+    /// the funding ranking); OI session samples per
+    /// coin from the meta trunk (zero extra fetch),
+    /// capped, honest window label.
+    pub(crate) funding_card_open: bool,
+    pub(crate) funding_card_anchor: Option<Rect>,
+    pub(crate) oi_samples: HashMap<String, std::collections::VecDeque<(i64, f64)>>,
     pub(crate) focus_fetched_at: HashMap<String, Instant>,
     pub(crate) focus_attempt_at: HashMap<String, Instant>,
     pub(crate) daily_hl: HashMap<String, (f64, f64)>,
@@ -282,8 +172,8 @@ pub(crate) struct App {
     /// "排隊到16"): all REST lanes queue under 16
     /// weight/sec total, leaving 240/min for HL web/app
     /// on the same PC. Visible keeps priority + bounded
-    /// overdraft then queues; history / Smart Money / 1m
-    /// spend surplus above the reserve only.
+    /// overdraft then queues; history / 1m spend
+    /// surplus above the reserve only.
     pub(crate) last_visible_start: Option<Instant>,
     pub(crate) last_history_start: Option<Instant>,
     pub(crate) rate_cooldown_until: Option<Instant>,
@@ -409,6 +299,20 @@ pub(crate) struct App {
     /// markets snapshot, rank snapshot/triggers, 2.10.49)
     /// never block the UI thread.
     pub(crate) db_writer: Sender<DbWrite>,
+    /// Background DB maintenance (2.10.50): shared
+    /// status/cap + command channel to the maintenance
+    /// thread (prune + size-cap slim + clear). The UI
+    /// never deletes/vacuums inline.
+    pub(crate) db_maint: std::sync::Arc<DbMaintShared>,
+    pub(crate) db_maint_tx: Sender<DbMaintCmd>,
+    /// Last clear_done_seq the UI has applied (memory
+    /// caches dropped + refetch kicked).
+    pub(crate) db_clear_seen_seq: u64,
+    /// Settings-page DB stats cache (2.10.50):
+    /// candle_count() is a full index scan on a mature
+    /// DB -- it used to run every settings frame.
+    /// Refresh at most once a second.
+    pub(crate) db_stats_cache: Option<(Instant, i64, u64)>,
     pub(crate) pending_focus_coin: Option<String>,
     // wall grid paging (G cycles 24 -> 1 -> 2x2 -> 2x4)
     pub(crate) grid_page: usize,

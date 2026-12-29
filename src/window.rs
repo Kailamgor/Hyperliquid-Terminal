@@ -27,15 +27,24 @@ impl App {
                 // from real (cached) market data; the UI honestly
                 // shows its stale state in that case.
                 let offline = env_override("SHOT_OFFLINE").as_deref() == Some("1");
+                // Preview delay (2.10.50):
+                // HLTERMINAL_SHOT_AFTER_MS=N holds the
+                // shot until N ms after process start, so
+                // background states (DB slimming after
+                // its 15s grace) can be photographed.
+                let shot_after_ok = env_override("SHOT_AFTER_MS")
+                    .and_then(|v| v.parse::<u128>().ok())
+                    .map(|ms| process_elapsed_ms() >= ms)
+                    .unwrap_or(true);
                 let ready = if offline {
                     self.frames > 90
-                        && (!self.markets.is_empty() || matches!(self.view, View::Settings | View::Smart))
+                        && (!self.markets.is_empty() || self.view == View::Settings)
                 } else if self.mini {
                     live && !self.markets.is_empty() && self.frames > 90
                 } else {
                     live && wall_ready && focus_ready && ticker_ready && self.frames > 30
                 };
-                if ready && !self.screenshot_sent {
+                if ready && shot_after_ok && !self.screenshot_sent {
                     self.screenshot_sent = true;
                     ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
                 }

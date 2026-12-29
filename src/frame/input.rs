@@ -10,8 +10,8 @@ impl App {
         //   Single Left/Right coin, Up/Down shown tier, T TF, P pause
         //   List   Up/Down row, Enter opens Single, T TF, L back
         //   1/2/3/4 HL/Crypto/xyz/watch picker, F1-F4 modes,
-        //   L Wall/List, Space/M mini, Tab Wall/List/Single/Settings
-        //   (Ctrl+Esc also opens Settings), hold Tab
+        //   L Wall/List, Space/M mini, Tab Wall/List/Single/Settings,
+        //   hold Tab
         //   cheatsheet, Esc Esc Wall. Arrows never change TF;
         //   wall points = wheel / toolbar ▲▼ / side wheel.
         //   Letters: function-first (L/M/P/T/G alone run after a
@@ -45,32 +45,11 @@ impl App {
         }
         // Settings leave popup removed (2.10.23 immediate
         // apply): no popup keys, leaving never asks.
-        // Ctrl+Esc opens Settings (2.10.22, Yip: 設定不入
-        // Tab，設定 Ctrl+Esc): Tab now cycles Wall/List/Single
-        // only. Ctrl+Esc is consumed here so it never reads as
-        // a short/long Esc gesture; inside Settings it is a
-        // no-op (already there, no return popup). Note: on
-        // Windows Ctrl+Esc also opens the Start menu at OS
-        // level — the app still receives the key when focused
-        // on most builds; F4 / sidebar click / hold-Esc remain.
-        if ctx.input(|i| i.modifiers.ctrl
-            && i.key_pressed(egui::Key::Escape))
-        {
-            if self.view != View::Settings {
-                self.close_panels();
-                self.focus_zone = None;
-                self.cheatsheet = false;
-                self.pending_letter = None;
-                self.switch_view(View::Settings);
-            }
-            self.esc_down_at = None;
-            self.esc_long_fired = false;
-            self.last_esc_at = None;
-            ctx.input_mut(|i| {
-                i.events.retain(|e| !matches!(e,
-                    egui::Event::Key { key: egui::Key::Escape, .. }));
-            });
-        }
+        // Ctrl+Esc Settings shortcut cancelled
+        // (2.10.50, Yip: 取消): Settings opens via
+        // sidebar / F4 / Tab cycle / hold Esc. Ctrl+Esc
+        // now does nothing in-app (and Windows keeps it
+        // for the Start menu).
         // Settings shortcuts (2.10.23): Tab / F1-F4 / Esc
         // leave directly (edits already applied); letter
         // search and 1-4 picker stay off on this page so
@@ -280,7 +259,7 @@ impl App {
                             // Wall -> List -> Single -> Wall
                             // (sidebar drag order, Mini skipped);
                             // Shift+Tab backwards. Settings is
-                            // Ctrl+Esc / F4 / sidebar click.
+                            // F4 / sidebar click.
                             // One tap switches page at once —
                             // no sidebar-focus/Enter step.
                             if !self.mini {
@@ -288,8 +267,6 @@ impl App {
                                     View::Wall => TabPage::Wall,
                                     View::List => TabPage::List,
                                     View::Focus => TabPage::Single,
-                                    View::Data => TabPage::Data,
-                                    View::Smart => TabPage::Smart,
                                     View::Settings => TabPage::Settings,
                                 };
                                 let dir = if self.tab_shift { -1 } else { 1 };
@@ -301,16 +278,14 @@ impl App {
                                     &self.settings.sidebar_order, cur, dir);
                                 self.focus_zone = None;
                                 // Sidebar rows: 3 drag modes,
-                                // Data, Settings (2.10.28).
+                                // Settings (2.10.50).
                                 let mode_pos = |item: SidebarItem| {
                                     self.settings.sidebar_order.iter()
-                                        .filter(|i| !matches!(i, SidebarItem::Mini | SidebarItem::Data | SidebarItem::Smart))
+                                        .filter(|i| !matches!(i, SidebarItem::Mini))
                                         .position(|i| *i == item).unwrap_or(0)
                                 };
                                 self.sidebar_sel = match next {
-                                    TabPage::Settings => 5,
-                                    TabPage::Smart => 4,
-                                    TabPage::Data => 3,
+                                    TabPage::Settings => 3,
                                     TabPage::Wall => mode_pos(SidebarItem::Wall),
                                     TabPage::List => mode_pos(SidebarItem::List),
                                     TabPage::Single => mode_pos(SidebarItem::Single),
@@ -319,8 +294,6 @@ impl App {
                                     TabPage::Wall => View::Wall,
                                     TabPage::List => View::List,
                                     TabPage::Single => View::Focus,
-                                    TabPage::Data => View::Data,
-                                    TabPage::Smart => View::Smart,
                                     TabPage::Settings => View::Settings,
                                 });
                             }
@@ -350,22 +323,18 @@ impl App {
                     match zone {
                         FocusZone::Sidebar => {
                             if down {
-                                self.sidebar_sel = (self.sidebar_sel + 1) % 6;
+                                self.sidebar_sel = (self.sidebar_sel + 1) % 4;
                             } else if up {
-                                self.sidebar_sel = (self.sidebar_sel + 5) % 6;
+                                self.sidebar_sel = (self.sidebar_sel + 3) % 4;
                             } else if enter {
-                                // Rows: drag modes, Data,
-                                // Settings pinned bottom.
-                                if self.sidebar_sel >= 5 {
+                                // Rows: drag modes, Settings
+                                // pinned bottom (2.10.50).
+                                if self.sidebar_sel >= 3 {
                                     self.switch_view(View::Settings);
-                                } else if self.sidebar_sel == 4 {
-                                    self.switch_view(View::Smart);
-                                } else if self.sidebar_sel == 3 {
-                                    self.switch_view(View::Data);
                                 } else {
                                     let modes: Vec<SidebarItem> = self.settings.sidebar_order.iter()
                                         .copied()
-                                        .filter(|i| !matches!(i, SidebarItem::Mini | SidebarItem::Data | SidebarItem::Smart))
+                                        .filter(|i| !matches!(i, SidebarItem::Mini))
                                         .collect();
                                     match modes.get(self.sidebar_sel) {
                                         Some(SidebarItem::Wall) => self.switch_view(View::Wall),
@@ -403,7 +372,7 @@ impl App {
                         FocusZone::PointsGrid => {
                             if up || down {
                                 let dir = if up { 1 } else { -1 };
-                                if matches!(self.view, View::Focus | View::Data) {
+                                if self.view == View::Focus {
                                     self.chart_view.visible = cycle_points(
                                         clamp_points(self.chart_view.visible),
                                         dir,
@@ -479,7 +448,7 @@ impl App {
                                     }
                                 }
                             }
-                            View::Focus | View::Data => {
+                            View::Focus => {
                                 if left || right {
                                     // Full ranking (2.9.22), not Top 24.
                                     self.step_focus_full_rank(
@@ -492,7 +461,7 @@ impl App {
                                     self.chart_view.offset = 0;
                                 }
                             }
-                            View::Settings | View::Smart => {}
+                            View::Settings => {}
                         },
                     }
                 }
@@ -546,13 +515,15 @@ impl App {
                     self.switch_view(View::Focus);
                 } else if pressed(egui::Key::F4) {
                     self.switch_view(View::Settings);
-                } else if pressed(egui::Key::F5) {
-                    self.switch_view(View::Data);
-                } else if pressed(egui::Key::F6) {
-                    self.switch_view(View::Smart);
                 }
+                // F5/F6: no page since 2.10.50 (Data /
+                // Smart Money removed) -- keys do nothing.
             }
-            if short_esc && self.focus_zone == Some(FocusZone::Sidebar) {
+            if short_esc && self.funding_card_open {
+                // Esc closes the funding card first
+                // (2.10.50), one layer at a time.
+                self.funding_card_open = false;
+            } else if short_esc && self.focus_zone == Some(FocusZone::Sidebar) {
                 self.focus_zone = Some(FocusZone::Main);
             } else if short_esc {
                 match esc_action(
@@ -619,7 +590,7 @@ impl App {
                             self.chart_view.offset = 0; // keep user candle count (2.9.3)
                         }
                     }
-                    View::Focus | View::Data => {
+                    View::Focus => {
                         if left || right {
                             let n = self.markets.len().max(1);
                             let dir = if right { 1i32 } else { -1 };
@@ -658,12 +629,12 @@ impl App {
                             }
                         }
                     }
-                    View::Settings | View::Smart => {}
+                    View::Settings => {}
                 }
             }
             // Mouse side buttons (2.9.3): Single back/forward
             // switch coin, same order as Left/Right keys.
-            if !sidebar_focus && matches!(self.view, View::Focus | View::Data)
+            if !sidebar_focus && self.view == View::Focus
                 && !self.markets.is_empty()
             {
                 let (back, fwd) = ctx.input(|i| (

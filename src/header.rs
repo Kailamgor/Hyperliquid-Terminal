@@ -90,7 +90,7 @@ impl App {
         // negative raw x; wheel down is negative raw y in egui.
         let next_px = if dx != 0.0 {
             -dx
-        } else if zone == 3 && !matches!(self.view, View::Focus | View::Data) {
+        } else if zone == 3 && self.view != View::Focus {
             raw_y // points zone: raw sign kept; reversed x10 applied below, same as Wall wheel (2.9.7)
         } else {
             -raw_y
@@ -108,7 +108,7 @@ impl App {
         // Points zone syncs with the Wall wheel (2.9.7): reversed
         // direction, 10 points per notch. Single (Focus) shown
         // candles keep the old ±1 direction/step untouched.
-        if zone == 3 && !matches!(self.view, View::Focus | View::Data) {
+        if zone == 3 && self.view != View::Focus {
             steps = -steps * 10;
         }
         steps
@@ -145,7 +145,7 @@ impl App {
                 }
             }
             3 => {
-                if matches!(self.view, View::Focus | View::Data) {
+                if self.view == View::Focus {
                     self.chart_view.visible =
                         clamp_points((self.chart_view.visible as i32 + steps).max(0) as usize);
                     self.chart_view.offset = 0;
@@ -232,7 +232,7 @@ impl App {
                 }
             }
             3 => {
-                let cur = if matches!(self.view, View::Focus | View::Data) { clamp_points(self.chart_view.visible) } else { self.settings.points };
+                let cur = if self.view == View::Focus { clamp_points(self.chart_view.visible) } else { self.settings.points };
                 for v in [60usize, 90, 120, 180] {
                     options.push((v.to_string(), cur == v, v as i32));
                 }
@@ -346,7 +346,7 @@ impl App {
                 1 => self.set_market_state(id as usize),
                 2 => { let tf = TIMEFRAMES[id as usize]; self.set_tf(tf); }
                 3 => {
-                    if matches!(self.view, View::Focus | View::Data) {
+                    if self.view == View::Focus {
                         self.chart_view.visible = clamp_points(id as usize);
                         self.chart_view.offset = 0;
                     } else {
@@ -489,7 +489,7 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_min_size(Vec2::new(box_w - 6.0, 38.0));
                         ui.horizontal_centered(|ui| {
-                        if matches!(self.view, View::Focus | View::Data) {
+                        if self.view == View::Focus {
                             let shown = clamp_points(self.chart_view.visible);
                             if ui
                                 .add(egui::Button::new("−").min_size(Vec2::new(34.0, 38.0)))
@@ -542,6 +542,40 @@ impl App {
                 let steps = self.zone_side_wheel(ui, box3.response.rect, 3, pal);
                 self.apply_zone_steps(3, steps);
             });
+            // Narrow Single still gets the funding + OI
+            // chip (2.10.50): compact second row, click
+            // (or F) opens the same card; coin/price/TF
+            // boxes above are never squeezed.
+            if self.view == View::Focus {
+                if let Some(m) = &current {
+                    let zh = self.settings.lang == Lang::Zh;
+                    let oi_chg = self.oi_samples.get(&m.coin)
+                        .and_then(|r| oi_session_change(r));
+                    let oi_txt = match oi_chg {
+                        Some((pct, win)) => format!(
+                            "OI {:+.1}% · {}{}", pct, win / 60_000,
+                            if zh { "分" } else { "m" }),
+                        None => format!("OI {}", fmt_usd(oi_notional(m.open_interest, m.price))),
+                    };
+                    ui.add_space(4.0);
+                    let resp = ui.add(
+                        egui::Button::new(
+                            RichText::new(format!(
+                                "{} {:+.4}%  |  {} ▾",
+                                texts.funding, m.funding * 100.0, oi_txt))
+                            .size(12.5)
+                            .color(if m.funding >= 0.0 { pal.up } else { pal.down }),
+                        )
+                        .min_size(Vec2::new(ui.available_width(), 28.0)),
+                    );
+                    if resp.clicked() {
+                        self.funding_card_open = !self.funding_card_open;
+                    }
+                    if self.funding_card_open {
+                        self.funding_card_anchor = Some(resp.rect);
+                    }
+                }
+            }
             // Header panel bottom (incl. its 10px bottom
             // margin): picker opens below this (2.10.30).
             self.header_bottom_y = ui.cursor().top() + 10.0;
@@ -672,7 +706,7 @@ impl App {
                     .or_else(|| self.candles.get(&m.coin))
                     .cloned()
                     .unwrap_or_default();
-                let (count, win_pct) = if matches!(self.view, View::Focus | View::Data) {
+                let (count, win_pct) = if self.view == View::Focus {
                     let (a, b) = chart::visible_range(series.len(), &self.chart_view);
                     (b - a, if b > a { window_change_pct(&series[a..b]) } else { None })
                 } else {
@@ -697,6 +731,54 @@ impl App {
                     },
                 );
                 let fund_secs = secs_to_next_funding(now_ms());
+                if self.view == View::Focus {
+                    // Funding + OI card (2.10.50, Yip: 費率
+                    // 擺在 首先講當前幣 然後show 費率榜 /
+                    // OI 變化也擺旁邊 / 點卡片才出): one
+                    // click-to-open chip, funding left, OI
+                    // change right; hover never opens it.
+                    // Narrow headers keep a compact chip
+                    // instead of dropping it (coin/price/TF
+                    // are earlier in the row, never squeezed).
+                    ui.separator();
+                    let zh = self.settings.lang == Lang::Zh;
+                    let oi_chg = self.oi_samples.get(&m.coin)
+                        .and_then(|r| oi_session_change(r));
+                    let compact = header_w <= 700.0;
+                    let fund_txt = format!("{:+.4}%", m.funding * 100.0);
+                    let oi_txt = match oi_chg {
+                        Some((pct, win)) => format!(
+                            "OI {:+.1}% · {}{}",
+                            pct,
+                            win / 60_000,
+                            if zh { "分" } else { "m" }
+                        ),
+                        None => format!("OI {}", fmt_usd(oi_notional(m.open_interest, m.price))),
+                    };
+                    let label = if compact {
+                        format!("{} {} ▾", fund_txt, oi_txt)
+                    } else {
+                        format!(
+                            "{} {} · {:02}:{:02}  |  {} ▾",
+                            texts.funding, fund_txt,
+                            fund_secs / 60, fund_secs % 60, oi_txt
+                        )
+                    };
+                    let resp = ui.add(
+                        egui::Button::new(
+                            RichText::new(label).size(12.5).color(
+                                if m.funding >= 0.0 { pal.up } else { pal.down },
+                            ),
+                        )
+                        .min_size(Vec2::new(if compact { 168.0 } else { 300.0 }, 32.0)),
+                    );
+                    if resp.clicked() {
+                        self.funding_card_open = !self.funding_card_open;
+                    }
+                    if self.funding_card_open {
+                        self.funding_card_anchor = Some(resp.rect);
+                    }
+                } else {
                 if header_w > 430.0 {
                 ui.separator();
                 stat(
@@ -723,6 +805,7 @@ impl App {
                         fmt_usd(m.open_interest)
                     ),
                 );
+                }
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -813,7 +896,7 @@ impl App {
                 self.toggle_header_menu(2, resp.rect);
             }
             ui.separator();
-            if matches!(self.view, View::Focus | View::Data) {
+            if self.view == View::Focus {
                 // Shown candles: one button, face = count.
                 // Data shares Single's candle count/TF/coin.
                 let shown = clamp_points(self.chart_view.visible);
@@ -871,6 +954,220 @@ impl App {
         // Header panel bottom (incl. its 10px bottom
         // margin): picker opens below this (2.10.30).
         self.header_bottom_y = ui.cursor().top() + 10.0;
+    }
+
+    /// Funding + OI detail card (2.10.50): click-opened
+    /// from the Single header chip (hover never opens),
+    /// current coin first, funding ranking after (Yip:
+    /// 首先講當前幣 然後show 費率榜). Esc / click
+    /// outside closes; ranking row click jumps that
+    /// coin into Single and the card follows. Data is
+    /// the meta trunk already in hand -- zero extra
+    /// fetch, nothing added to the 16 weight/s budget.
+    pub(crate) fn ui_funding_card(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &theme::Palette,
+        texts: &i18n::T,
+    ) {
+        let Some(m) = self
+            .markets
+            .get(self.focus_idx)
+            .or_else(|| self.markets.first())
+            .cloned()
+        else {
+            self.funding_card_open = false;
+            return;
+        };
+        let zh = self.settings.lang == Lang::Zh;
+        let anchor = self.funding_card_anchor.unwrap_or(Rect::from_min_size(
+            Pos2::new(220.0, 120.0),
+            Vec2::new(300.0, 32.0),
+        ));
+        let screen = ctx.screen_rect();
+        let card_w = 360.0f32.min(screen.width() - 16.0);
+        let x = anchor
+            .left()
+            .min(screen.right() - card_w - 8.0)
+            .max(screen.left() + 8.0);
+        let y = (anchor.bottom() + 6.0).min(screen.bottom() - 120.0);
+        let (h1, h8, apr) = funding_rates(m.funding);
+        let payer = match funding_payer(m.funding) {
+            1 => if zh { "多頭俾空頭" } else { "longs pay shorts" },
+            -1 => if zh { "空頭俾多頭" } else { "shorts pay longs" },
+            _ => if zh { "唔使俾" } else { "no payment" },
+        };
+        let fund_secs = secs_to_next_funding(now_ms());
+        let oi_not = oi_notional(m.open_interest, m.price);
+        let oi_chg = self
+            .oi_samples
+            .get(&m.coin)
+            .and_then(|r| oi_session_change(r));
+        let universe: Vec<Market> = if self.all_markets.is_empty() {
+            self.markets.clone()
+        } else {
+            self.all_markets.iter().map(|t| t.market.clone()).collect()
+        };
+        let (pos, neg) = funding_ranking(&universe, 5);
+        let mut jump: Option<String> = None;
+        // Spring entrance (2.10.50, Motion rule): the
+        // click-opened card rises 8px on a hand-written
+        // damped spring (anim::spring_pop, damping 26)
+        // and fades in; interaction feedback only, the
+        // numbers inside never move once settled.
+        let now_t = ctx.input(|i| i.time);
+        let since: f64 = ctx.data_mut(|d| {
+            *d.get_temp_mut_or_insert_with(egui::Id::new("funding_card_since"), || now_t)
+        });
+        let pop = anim::spring_pop((now_t - since) as f32);
+        if now_t - since < 0.6 {
+            ctx.request_repaint();
+        }
+        let area = egui::Area::new(egui::Id::new("funding_card"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(x, y - (1.0 - pop) * 8.0))
+            .show(ctx, |ui| {
+                ui.set_opacity(0.4 + 0.6 * pop.min(1.0));
+                egui::Frame::new()
+                    .fill(pal.raised_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(card_w - 24.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {}",
+                                m.coin,
+                                if zh { "當前幣" } else { "current coin" }
+                            ))
+                            .strong()
+                            .size(15.0)
+                            .color(pal.text),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} 1h {:+.4}% · {}",
+                                texts.funding,
+                                h1 * 100.0,
+                                payer
+                            ))
+                            .size(13.5)
+                            .color(if m.funding >= 0.0 { pal.up } else { pal.down }),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "8h {:+.4}% · APR {:+.1}% · {} {:02}:{:02}",
+                                h8 * 100.0,
+                                apr * 100.0,
+                                if zh { "下次結算" } else { "next settlement" },
+                                fund_secs / 60,
+                                fund_secs % 60
+                            ))
+                            .size(12.5)
+                            .color(pal.muted),
+                        );
+                        let oi_line = match oi_chg {
+                            Some((pct, win)) => format!(
+                                "{} {} · {:+.1}% ({} {} {})",
+                                texts.open_interest,
+                                fmt_usd(oi_not),
+                                pct,
+                                if zh { "今次開啟" } else { "session" },
+                                win / 60_000,
+                                if zh { "分鐘" } else { "min" }
+                            ),
+                            None => format!(
+                                "{} {} · {}",
+                                texts.open_interest,
+                                fmt_usd(oi_not),
+                                if zh {
+                                    "變化採樣中（今次開啟）"
+                                } else {
+                                    "change sampling (this session)"
+                                }
+                            ),
+                        };
+                        ui.label(
+                            RichText::new(oi_line).size(12.5).color(pal.text),
+                        );
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.label(
+                            RichText::new(if zh {
+                                "費率榜（全市場）"
+                            } else {
+                                "Funding board (full market)"
+                            })
+                            .strong()
+                            .size(13.0)
+                            .color(pal.text),
+                        );
+                        let row = |ui: &mut egui::Ui,
+                                       coin: &str,
+                                       rate: f64,
+                                       jump: &mut Option<String>| {
+                            let pay = match funding_payer(rate) {
+                                1 => if zh { "多俾空" } else { "L→S" },
+                                -1 => if zh { "空俾多" } else { "S→L" },
+                                _ => "—",
+                            };
+                            let resp = ui.add(
+                                egui::Button::new(
+                                    RichText::new(format!(
+                                        "{}  {:+.4}%/1h  {}",
+                                        coin,
+                                        rate * 100.0,
+                                        pay
+                                    ))
+                                    .size(12.5)
+                                    .color(if rate >= 0.0 {
+                                        pal.up
+                                    } else {
+                                        pal.down
+                                    }),
+                                )
+                                .min_size(Vec2::new(card_w - 24.0, 24.0)),
+                            );
+                            if resp.clicked() {
+                                *jump = Some(coin.to_string());
+                            }
+                        };
+                        for (coin, rate) in &pos {
+                            row(ui, coin, *rate, &mut jump);
+                        }
+                        for (coin, rate) in &neg {
+                            row(ui, coin, *rate, &mut jump);
+                        }
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(if zh {
+                                "預測費率，結算前會變；APR 假設費率不變。未計手續費／滑點／價差，唔係投資建議。"
+                            } else {
+                                "Predicted rate, can change before settlement; APR assumes it stays constant. Excludes fees/slippage/price move; not investment advice."
+                            })
+                            .size(11.0)
+                            .color(pal.faint),
+                        );
+                    });
+            });
+        if let Some(coin) = jump {
+            self.select_focus_coin(&coin);
+            return;
+        }
+        // Click outside closes (the chip itself toggles).
+        let card_rect = area.response.rect;
+        let outside = ctx.input(|i| {
+            i.pointer.button_pressed(egui::PointerButton::Primary)
+                && i.pointer
+                    .interact_pos()
+                    .map(|p| !card_rect.contains(p) && !anchor.contains(p))
+                    .unwrap_or(false)
+        });
+        if outside {
+            self.funding_card_open = false;
+        }
     }
 
 }
