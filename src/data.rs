@@ -125,9 +125,12 @@ impl App {
         focus: bool,
         history: bool,
     ) {
-        // 2.10.43 collection policy at the queue trunk:
-        // history/background only collects 5m (+1d daily);
-        // visible 1m tops up to 180 in memory, best-effort.
+        // Collection policy at the queue trunk (2.10.47):
+        // history/background collects tiered by combined
+        // rank -- 1m top-48 first (off-screen too), then
+        // 5m top-100 (+1d daily focus lookup); #101+ is
+        // visible-lane trigger only. 1m window is 180
+        // bars wherever it is fetched.
         if history && !db_background_collects_tf(tf) {
             return;
         }
@@ -217,10 +220,27 @@ impl App {
     /// freshness check, same incremental fetch sizing, same
     /// dedup/budget/DB-write trunk as visible requests.
     pub(crate) fn queue_history_if_stale(&mut self, coin: &str, tf: &str, pts: usize) {
-        // Background DB collection is 5m-only (plus the
-        // focus-coin 1d daily lookup); predictive targets
-        // at any other TF simply do not pre-collect.
+        // Background DB collection is tiered 1m + 5m
+        // (plus the focus-coin 1d daily lookup);
+        // predictive targets at any other TF simply do
+        // not pre-collect.
         if !db_background_collects_tf(tf) {
+            return;
+        }
+        // Rank tier gate (2.10.47, "全市場 to #48 5m
+        // #100 其他觸發再補"): 1m background only for
+        // combined-rank top-48, 5m only top-100,
+        // watchlist at the top-48 tier; #101+ never
+        // enters the history queue -- viewing it
+        // (Wall page / List visible / focus / Dock)
+        // fetches on the visible lane instead, and
+        // that trigger does not enrol it here. Rank
+        // is the combined_rank trunk Wall/List print.
+        // Universe not loaded yet (rank None) collects
+        // nothing until meta lands.
+        let rank = self.combined_rank(coin).unwrap_or(0);
+        let watched = self.settings.watchlist.iter().any(|w| w == coin);
+        if !bg_collects_rank_tf(rank, tf, watched) {
             return;
         }
         let (covered, last_ts) = self.db.candle_coverage(coin, tf, pts * 9 / 10);
@@ -251,64 +271,114 @@ impl App {
         }
     }
 
-    /// DB background collection (2.10.43, Yip: "db 收5m
-    /// 就好 1m 不收，緩和整體 HL 的負荷"): queue EVERY
-    /// coin in the full market (Crypto + xyz, ~393) at
-    /// 5m only, nearest the focus coin first. The old
-    /// every-coin x every-TF backfill cost ~102k HL
-    /// weight cold (~96 min at the 99% budget); 5m-only
-    /// at 60 points is ~8.3k (~8 min). Other >=5m TFs
-    /// fetch on demand when viewed and cache then; 1m/3m
-    /// are memory-only. Fetching stays weight-budgeted
-    /// background work (pump_candle_queue), anything
-    /// already fresh in DB is skipped, and sidebar
-    /// progress is real done/total of this queue.
+    /// Background-collection tier sets (2.10.47) from
+    /// the combined-rank universe + watchlist:
+    /// (1m top-48 set, 5m top-100 set). Empty until
+    /// the universe loads -- background collection
+    /// never guesses ranks from a scope pool.
+    pub(crate) fn bg_tier_coins(&self) -> (Vec<String>, Vec<String>) {
+        let ranked: Vec<String> = self
+            .all_markets
+            .iter()
+            .map(|t| t.market.coin.clone())
+            .collect();
+        bg_collect_sets(&ranked, &self.settings.watchlist)
+    }
+
+    /// Drop queued background requests whose coin fell
+    /// out of its tier (2.10.47): falling out stops
+    /// background increments, including ones already
+    /// queued. Stored DB rows stay (prune unchanged);
+    /// visible-lane requests are never touched, so a
+    /// triggered #101+ fetch on screen still flies.
+    /// prefetch_total is wound back for dropped items
+    /// so sidebar done/total stays honest.
+    pub(crate) fn prune_history_queue_to_tiers(&mut self) {
+        if self.history_queue.is_empty() || self.all_markets.is_empty() {
+            return;
+        }
+        let mut dropped = 0usize;
+        let mut kept = Vec::with_capacity(self.history_queue.len());
+        for req in std::mem::take(&mut self.history_queue) {
+            let rank = self.combined_rank(&req.coin).unwrap_or(0);
+            let watched =
+                self.settings.watchlist.iter().any(|w| w == &req.coin);
+            if bg_collects_rank_tf(rank, &req.tf, watched) {
+                kept.push(req);
+            } else {
+                self.history_queued.remove(&req.key());
+                dropped += 1;
+            }
+        }
+        self.history_queue = kept;
+        self.prefetch_total = self.prefetch_total.saturating_sub(dropped);
+    }
+
+    /// DB background collection (2.10.47, Yip: "全市場
+    /// to #48 5m #100 其他觸發再補", narrowing the
+    /// 2.10.46 full-market collection): queue the
+    /// combined-rank top-48 at 1m FIRST (180 bars,
+    /// off-screen included, into SQLite), then the
+    /// top-100 at 5m behind it; watchlist coins join
+    /// both tiers at any rank. #101+ queues nothing
+    /// here -- viewing triggers it on the visible
+    /// lane. Cold background is ~3,204 weight (~3.8
+    /// min at the ~14/s bucket refill inside the
+    /// 16/s guarantee) vs ~17,864 full-market in
+    /// 2.10.46. Other >=5m TFs fetch on demand when
+    /// viewed and cache then; 3m is memory-only.
+    /// Fetching stays weight-budgeted (pump, visible
+    /// lane first, then 1m tier, then 5m tier),
+    /// anything already fresh in DB is skipped, and
+    /// sidebar progress is real done/total.
     pub(crate) fn start_backfill(&mut self) {
-        if self.backfill_started || (self.markets.is_empty() && self.all_markets.is_empty()) {
+        if self.backfill_started || self.all_markets.is_empty() {
             return;
         }
         self.backfill_started = true;
-        let mut coins: Vec<String> = if !self.all_markets.is_empty() {
-            self.all_markets.iter().map(|t| t.market.coin.clone()).collect()
-        } else {
-            self.markets.iter().map(|m| m.coin.clone()).collect()
-        };
-        coins.dedup();
-        // Order by distance from the focus coin in the ranking:
-        // current-page neighbourhood first.
-        let focus_coin = self.pinned_focus_coin.clone()
-            .or_else(|| self.markets.get(self.focus_idx).map(|m| m.coin.clone()));
-        if let Some(fc) = &focus_coin {
-            if let Some(fi) = coins.iter().position(|c| c == fc) {
-                let mut idx: Vec<usize> = (0..coins.len()).collect();
-                idx.sort_by_key(|&i| (i as i64 - fi as i64).abs());
-                coins = idx.into_iter().map(|i| coins[i].clone()).collect();
-            }
-        }
+        let (one_m, five_m) = self.bg_tier_coins();
         let points = self.settings.points;
-        for coin in &coins {
+        // 1m tier block first: pump band order agrees
+        // (visible, then 1m history, then 5m history).
+        for coin in &one_m {
+            self.queue_history_if_stale(
+                coin,
+                DB_BACKGROUND_1M_TF,
+                ONE_MINUTE_VISIBLE_POINTS,
+            );
+        }
+        self.last_1m_collect_at = Some(Instant::now());
+        for coin in &five_m {
             self.queue_history_if_stale(coin, DB_BACKGROUND_TF, points);
         }
     }
 
-    /// Predictive DB prefetch (2.9.4; 5m-only since
-    /// 2.10.43): guess the user's next moves and warm the
-    /// SQLite cache ahead of them, slowly — history queue
-    /// only, weight-budgeted in idle slots, so it never
-    /// competes with visible data or the HL rate limit.
-    /// Targets: focus-coin neighbours (±2), focus coin on
-    /// adjacent TFs, next Wall page, List rows below the
-    /// cursor, watchlist — but queue_history_if_stale only
-    /// collects 5m, so non-5m targets do not pre-collect
-    /// (they fetch on demand when actually viewed).
-    /// Anything already fresh in DB is skipped.
+    /// Predictive DB prefetch (2.9.4) + periodic tiered
+    /// re-collection (2.10.47): guess the user's next
+    /// moves and warm the SQLite cache, and re-scan
+    /// the tier sets at most every 5 minutes so stale
+    /// (>30m) top-48 1m / top-100 5m re-queues
+    /// incrementally (~1.7 weight/sec sustained,
+    /// inside the 16/s cap) and rank risers enrol.
+    /// History queue only, weight-budgeted; dispatch
+    /// order is visible lane, then 1m tier, then 5m
+    /// tier. Targets: focus-coin neighbours (±2),
+    /// focus coin on adjacent TFs, next Wall page,
+    /// List rows below the cursor, watchlist — the
+    /// rank tier gate in queue_history_if_stale keeps
+    /// #101+ predictive targets out of the background
+    /// (they fetch when actually viewed instead), and
+    /// other TFs fetch on demand. Fresh DB rows are
+    /// skipped.
     pub(crate) fn queue_predictive_prefetch(&mut self) {
         if self.all_markets.is_empty() && self.markets.is_empty() {
             return;
         }
-        // Background queue spends only surplus token budget.
-        // Reprioritise: current-page neighbourhood (focus
-        // +-150 in the full ranking) at 5m jumps the queue.
+        // Drop anything that fell out of its tier since
+        // it queued, then reprioritise: 1m tier first,
+        // then 5m tier near the focus coin (focus +-150
+        // in the full ranking), then the rest.
+        self.prune_history_queue_to_tiers();
         {
             let focus_coin = self.pinned_focus_coin.clone()
                 .or_else(|| self.markets.get(self.focus_idx).map(|m| m.coin.clone()));
@@ -322,7 +392,11 @@ impl App {
                         .map(|(_, t)| t.market.coin.as_str())
                         .collect();
                     self.history_queue.sort_by_key(|r| {
-                        !(r.tf == DB_BACKGROUND_TF && near.contains(r.coin.as_str()))
+                        (
+                            history_lane_band(&r.tf),
+                            !(r.tf == DB_BACKGROUND_TF
+                                && near.contains(r.coin.as_str())),
+                        )
                     });
                 }
             }
@@ -381,11 +455,40 @@ impl App {
         for (coin, t, pts) in targets {
             self.queue_history_if_stale(&coin, &t, pts);
         }
+        // Periodic tiered re-collection (2.10.47):
+        // scan at most every 5 minutes; queue_history_
+        // if_stale only re-queues tier coins whose
+        // stored series is >30m old, incrementally.
+        // Recomputing the sets from live ranks enrols
+        // risers into top-48/top-100 automatically;
+        // fallers were pruned from the queue above and
+        // simply stop re-queueing (stored rows stay).
+        // Dedup makes overlapping scans harmless.
+        let scan_due = self
+            .last_1m_collect_at
+            .map(|t| t.elapsed() >= Duration::from_secs(300))
+            .unwrap_or(true);
+        if scan_due && !self.all_markets.is_empty() {
+            self.last_1m_collect_at = Some(Instant::now());
+            let (one_m, five_m) = self.bg_tier_coins();
+            for coin in &one_m {
+                self.queue_history_if_stale(
+                    coin,
+                    DB_BACKGROUND_1M_TF,
+                    ONE_MINUTE_VISIBLE_POINTS,
+                );
+            }
+            for coin in &five_m {
+                self.queue_history_if_stale(coin, DB_BACKGROUND_TF, points);
+            }
+        }
     }
 
     /// Candle mode on demand: fetch the long window for
-    /// the focus coin (300 bars; 1m tops up to 180 only,
-    /// best-effort, memory-only since 2.10.43).
+    /// the focus coin (300 bars; 1m is 180 bars,
+    /// DB-backed). Focus is a viewing trigger: any
+    /// rank fetches here on the visible lane (2.10.47),
+    /// without enrolling in background collection.
     pub(crate) fn ensure_focus_candles(&mut self, coin: &str) {
         let want = candle_window_points(&self.tf, chart::FOCUS_CANDLES);
         let fresh = self
@@ -397,8 +500,8 @@ impl App {
         if fresh && have >= want {
             return;
         }
-        // DB cache first (instant; sub-5m loads return
-        // empty by policy), fetch only if short or stale.
+        // DB cache first (instant; 1m loads hit the
+        // off-screen collection), fetch if short/stale.
         if have < want {
             let cs = self.db.load_candles(coin, &self.tf.clone(), want);
             if cs.len() > have {
@@ -471,14 +574,21 @@ impl App {
             // 3-wide at 150ms spacing, interleaved whenever
             // token surplus allows (2.9.48: requiring a fully
             // idle visible lane starved prefetch at 0% under
-            // steady refresh), only down to
-            // the 1% token reserve (2.9.37: 99% of the
-            // 1200/min budget, rendering filled first, the
-            // rest silently behind). Visible requests dispatch
-            // even into deficit -- except 1m (2.10.43): the
-            // 180-bar top-up is best-effort, so it only
-            // spends surplus tokens above the reserve and
-            // never pushes the budget into deficit.
+            // steady refresh), only down to the reserve.
+            // Shared-IP guarantee (2.10.45, "排隊到16"):
+            // every lane queues under 16 weight/sec total,
+            // leaving 240/min for HL web/app on the same PC.
+            // Priority inside that cap (2.10.47 tiered
+            // collection): visible focus/visible lane
+            // first -- including #101+ trigger fetches,
+            // so background work never blocks the screen
+            // -- then background 1m top-48, then
+            // background 5m top-100, then other history
+            // (1d daily). Visible work and background 1m
+            // may use the bounded 168 overdraft; other
+            // history spends surplus above the 84 reserve
+            // only. Sustained spend cannot pass 16/s:
+            // refill + deficit floor are unchanged.
             let since_visible = self
                 .last_visible_start
                 .map(|t| t.elapsed())
@@ -493,39 +603,65 @@ impl App {
             // rebuilt. Dispatch the first affordable item;
             // expensive items still go once tokens cover them
             // and nothing cheaper is queued ahead.
-            let history_idx = self.history_queue.iter().position(|r| {
-                self.rate_tokens
-                    >= CANDLE_BUDGET_HISTORY_RESERVE
-                        + candle_request_weight(r.fetch_points)
+            // Background bands in order (2.10.47): 1m
+            // top-48 history first, then 5m top-100,
+            // then other history, wherever each sits in
+            // the queue (a 429-requeued 5m at the front
+            // cannot jump a queued 1m). First affordable
+            // request inside the best band wins.
+            let history_idx = (0..=2u8).find_map(|band| {
+                self.history_queue.iter().position(|r| {
+                    history_lane_band(&r.tf) == band
+                        && history_dispatch_affordable(
+                            &r.tf,
+                            self.rate_tokens,
+                            candle_request_weight(r.fetch_points),
+                        )
+                })
             });
-            // First dispatchable visible request: non-1m
-            // always; 1m only from surplus (best-effort).
-            // A parked 1m head never blocks other TFs.
+            // First dispatchable visible request under the
+            // 16/s guarantee (1m included, same overdraft
+            // terms). A parked head never blocks others.
             let visible_idx = self.candle_queue.iter().position(|r| {
-                r.tf != "1m"
-                    || self.rate_tokens
-                        >= CANDLE_BUDGET_HISTORY_RESERVE
-                            + candle_request_weight(r.fetch_points)
+                visible_dispatch_affordable(
+                    &r.tf,
+                    self.rate_tokens,
+                    candle_request_weight(r.fetch_points),
+                )
             });
-            let req = if visible_idx.is_some()
+            let can_visible = visible_idx.is_some()
                 && self.visible_in_flight < VISIBLE_CANDLE_CONCURRENCY
                 && self.candle_in_flight < TOTAL_CANDLE_CONCURRENCY
-                && since_visible >= Duration::from_millis(VISIBLE_CANDLE_START_MS)
-            {
+                && since_visible >= Duration::from_millis(VISIBLE_CANDLE_START_MS);
+            let can_history = history_idx.is_some()
+                && self.history_in_flight < HISTORY_CANDLE_CONCURRENCY
+                && self.candle_in_flight < TOTAL_CANDLE_CONCURRENCY
+                && since_history >= Duration::from_millis(HISTORY_CANDLE_START_MS);
+            // Priority inside the 16/s cap (2.10.47):
+            // the visible lane -- focus, Wall page, List
+            // visible rows, Dock showing, and every
+            // #101+ trigger fetch -- always dispatches
+            // ahead of background tiers. A visible lane
+            // blocked only by start spacing/concurrency
+            // still yields to background that round.
+            let take_visible = can_visible;
+            let req = if take_visible {
                 let req = self.candle_queue.remove(visible_idx.unwrap());
                 self.candle_queued.remove(&req.key());
                 self.last_visible_start = Some(Instant::now());
                 self.visible_in_flight += 1;
                 req
-            } else if history_idx.is_some()
-                && self.history_in_flight < HISTORY_CANDLE_CONCURRENCY
-                && self.candle_in_flight < TOTAL_CANDLE_CONCURRENCY
-                && since_history >= Duration::from_millis(HISTORY_CANDLE_START_MS)
-            {
+            } else if can_history {
                 let req = self.history_queue.remove(history_idx.unwrap());
                 self.history_queued.remove(&req.key());
                 self.last_history_start = Some(Instant::now());
                 self.history_in_flight += 1;
+                req
+            } else if can_visible {
+                let req = self.candle_queue.remove(visible_idx.unwrap());
+                self.candle_queued.remove(&req.key());
+                self.last_visible_start = Some(Instant::now());
+                self.visible_in_flight += 1;
                 req
             } else {
                 break;

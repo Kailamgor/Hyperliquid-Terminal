@@ -59,11 +59,15 @@ use hyperliquid_terminal::model::{
     VISIBLE_CANDLE_START_MS, HISTORY_CANDLE_CONCURRENCY, HISTORY_CANDLE_START_MS,
     TOTAL_CANDLE_CONCURRENCY, CANDLE_BUDGET_CAPACITY, CANDLE_BUDGET_INITIAL,
     CANDLE_BUDGET_HISTORY_RESERVE, CANDLE_BUDGET_DEFICIT_FLOOR,
+    visible_dispatch_affordable, history_dispatch_affordable,
+    smart_poll_affordable, SMART_POLL_WEIGHT, RECENT_TRADES_WEIGHT,
     history_fresh_window_ms, prefetch_eta_secs,
     candle_window_points, db_background_collects_tf, db_stores_candle_tf,
-    DB_BACKGROUND_TF, ONE_MINUTE_VISIBLE_POINTS,
+    bg_collects_rank_tf, bg_collect_sets, history_lane_band,
+    DB_BACKGROUND_TF, DB_BACKGROUND_1M_TF, ONE_MINUTE_VISIBLE_POINTS,
     SortMode, TickerItem, TIMEFRAMES,
     apply_ctx_tick, live_rank_order, move_1m_pct, ws_data_stale, ws_db_flush_due,
+    market_selector_counts, market_selector_index,
 };
 use hyperliquid_terminal::settings::{
     CLOCK_FONT_PT, clamp_points, cycle_points, points_key_step, wall_wheel_points, wheel_points, AccentColor, FontSize, Lang, Settings, ThemeMode,
@@ -260,11 +264,12 @@ pub(crate) struct App {
     pub(crate) history_in_flight: usize,
     /// Rate-limit pacing: last request start per lane, global
     /// 429 cooldown deadline + consecutive streak, and the
-    /// weight token budget (2.9.36). Visible requests spend
-    /// from the budget but are never blocked by it (user action
-    /// first, 429 cooldown is the backstop); history only
-    /// spends down to the 1% reserve, silently, only once
-    /// nothing visible is queued or in flight (2.9.37).
+    /// weight token budget. Shared-IP guarantee (2.10.45,
+    /// "排隊到16"): all REST lanes queue under 16
+    /// weight/sec total, leaving 240/min for HL web/app
+    /// on the same PC. Visible keeps priority + bounded
+    /// overdraft then queues; history / Smart Money / 1m
+    /// spend surplus above the reserve only.
     pub(crate) last_visible_start: Option<Instant>,
     pub(crate) last_history_start: Option<Instant>,
     pub(crate) rate_cooldown_until: Option<Instant>,
@@ -392,7 +397,7 @@ pub(crate) struct App {
     pub(crate) grid_capacity_mode: GridMode,
     pub(crate) page_started: Instant,
     pub(crate) wall_paused: bool,
-    // background DB collection (full-market 5m only, 2.10.43)
+    // background DB collection (tiered: 1m top-48, then 5m top-100, 2.10.47)
     /// Wall shows the watchlist pool instead of the Top-24
     /// ranking (Wall key 4, 2.9.7).
     pub(crate) wall_watch: bool,
@@ -489,6 +494,9 @@ pub(crate) struct App {
     /// queue (2.9.48; was a direct fetch bypassing budget/DB).
     pub(crate) daily_pending: HashSet<String>,
     pub(crate) last_prefetch_at: Option<Instant>,
+    /// Last tiered off-screen collection scan (1m top-48 + 5m top-100)
+    /// (2.10.47); re-scans at most every 5 minutes.
+    pub(crate) last_1m_collect_at: Option<Instant>,
     pub(crate) mini_snapshot: Option<MiniSnapshot>,
     /// 2.9.15 mini carousel: last auto/manual coin switch.
     pub(crate) mini_cycle_at: Instant,

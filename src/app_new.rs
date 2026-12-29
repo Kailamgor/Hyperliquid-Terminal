@@ -430,6 +430,7 @@ impl App {
             prefetch_done: 0,
             daily_pending: HashSet::new(),
             last_prefetch_at: None,
+            last_1m_collect_at: None,
             mini_snapshot: None,
             mini_cycle_at: Instant::now(),
             mini_wheel_accum: 0.0,

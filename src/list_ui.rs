@@ -4,6 +4,84 @@
 use crate::*;
 
 impl App {
+    /// Market selector on the list header (2.10.44, Yip:
+    /// "can select market on the current list header"):
+    /// one segmented row -- 1 HL / 2 Crypto / 3 xyz /
+    /// 4 watchlist, each with its coin count from the one
+    /// all_markets trunk -- shared by the List page header
+    /// and the coin picker header, so both lists switch
+    /// market the same way (click, hover wheel with end
+    /// stops, or the 1/2/3/4 keys). Selected = active tint
+    /// + accent border + accent text; radius 8; 36px tall
+    /// like the sort/search row under it.
+    pub(crate) fn ui_market_selector(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &theme::Palette,
+        texts: &i18n::T,
+    ) {
+        let zh = self.settings.lang == Lang::Zh;
+        let current = self.market_state();
+        let counts = self.market_counts();
+        let loaded = counts[..3].iter().any(|n| *n > 0);
+        let labels = [
+            "1 HL".to_string(),
+            "2 Crypto".to_string(),
+            "3 xyz".to_string(),
+            format!("4 {}", texts.watchlist),
+        ];
+        let gap = 6.0;
+        let avail = ui.available_width();
+        // Pixel-reverse: four equal cells + three gaps fill
+        // the header width exactly (floor, never overflow).
+        let cell_w = ((avail - gap * 3.0) / 4.0).floor().max(64.0);
+        let mut picked: Option<usize> = None;
+        let row = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (i, label) in labels.iter().enumerate() {
+                let selected = i == current;
+                let text = if loaded {
+                    format!("{} \u{b7} {}", label, counts[i])
+                } else {
+                    label.clone()
+                };
+                let (fill, stroke, color) = if selected {
+                    (pal.active_bg, egui::Stroke::new(1.5_f32, pal.accent), pal.accent)
+                } else {
+                    (pal.inset_bg, egui::Stroke::new(1.0_f32, pal.hairline), pal.text)
+                };
+                let resp = ui
+                    .add_sized(
+                        Vec2::new(cell_w, 36.0),
+                        egui::Button::new(
+                            RichText::new(text).size(13.5).strong().color(color),
+                        )
+                        .fill(fill)
+                        .stroke(stroke),
+                    )
+                    .hover_text(if zh {
+                        "揀市場（1/2/3/4 鍵同效）／滾輪轉市場"
+                    } else {
+                        "Pick market (keys 1/2/3/4) / wheel: switch"
+                    });
+                if resp.clicked() && !selected {
+                    picked = Some(i);
+                }
+            }
+        });
+        // Hover wheel over the selector switches market,
+        // clamped at both ends (zone 1 = market, same as
+        // the universal header button).
+        let steps = self.zone_side_wheel(ui, row.response.rect, 1, pal);
+        if let Some(i) = picked {
+            self.set_market_state(i);
+        } else if steps != 0 {
+            self.cycle_market_state(steps);
+        }
+    }
+}
+
+impl App {
     pub(crate) fn ui_list(&mut self, ui: &mut egui::Ui, pal: &theme::Palette, texts: &i18n::T) {
         ui.horizontal(|ui| {
             ui.heading(texts.list_mode);
@@ -14,6 +92,10 @@ impl App {
                 .truncate(),
             );
         });
+        ui.add_space(6.0);
+        // Market selector on the List header (2.10.44):
+        // same row as the picker header, above sort/search.
+        self.ui_market_selector(ui, pal, texts);
         ui.add_space(6.0);
         let searching = !self.top48_query.trim().is_empty();
         // Filter leftmost, one button (2.9.8): face = current

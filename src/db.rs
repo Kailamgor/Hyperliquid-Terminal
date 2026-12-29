@@ -1,10 +1,11 @@
 //! SQLite storage (rusqlite, bundled SQLite — no system dependency).
 //!
 //! Long-term cache schema (2.4): SQL is the local cache — settings,
-//! the latest ranking per scope, and >=5m candles (retention
-//! configurable; 1m/3m are memory-only since 2.10.43, and
-//! background collection is full-market 5m only to ease HL
-//! load). It also keeps what the UI needs to start instantly
+//! the latest ranking per scope, and 1m + >=5m candles
+//! (retention configurable; 1m is collected off-screen
+//! for the combined-rank top 48 since 2.10.47, capped at
+//! the newest 24h per coin, 3m stays memory-only). It also keeps what the UI
+//! needs to start instantly
 //! and survive a disconnect:
 //!   settings(key PRIMARY KEY, value)
 //!       user settings + one overwritten `last_markets_<scope>` JSON row
@@ -25,7 +26,9 @@
 //!       compared ~1 minute under a "24h" label and only ever
 //!       read flat). ~393 rows per snapshot, pruned on write.
 
-use crate::model::{db_stores_candle_tf, tf_millis, Candle, Market, Scope};
+use crate::model::{
+    db_stores_candle_tf, tf_millis, Candle, Market, Scope, ONE_MINUTE_KEEP_MS,
+};
 use std::collections::HashMap;
 use rusqlite::{params, Connection};
 use std::path::PathBuf;
@@ -206,8 +209,8 @@ impl Db {
 
     /// Venue-keyed upsert (2.10.42); see `upsert_candles`.
     pub fn upsert_candles_venue(&mut self, venue: &str, coin: &str, interval: &str, candles: &[Candle]) -> usize {
-        // 2.10.43 DB floor: 1m/3m never persist, whatever
-        // lane fetched them (visible, WS flush, writer).
+        // DB floor: 3m never persists, whatever lane
+        // fetched it; 1m persists (off-screen collection).
         if !db_stores_candle_tf(interval) {
             return 0;
         }
@@ -525,13 +528,28 @@ impl Db {
     /// the newest 300 per (venue, coin, interval) so the Single Chart long
     /// window survives even at large TFs (300×1d is 300 days).
     pub fn prune(&self, retention_days: i64, now_ms: i64) {
-        // 2.10.43: legacy 1m/3m rows are no longer collected
-        // or read; drop them on the background prune pass
-        // even under unlimited retention. Runs off the
-        // startup path (own thread/connection in App::new).
+        // 3m is memory-only: drop any legacy rows even
+        // under unlimited retention. Stored 1m (top-48
+        // off-screen collection since 2.10.47, plus any
+        // triggered #49+ fetches) is capped at the
+        // newest 24h per coin -- latest 300 always kept so
+        // a long-closed app still paints instantly -- or
+        // 1,440 bars/day/coin would grow the DB without
+        // bound. Runs off the startup path (own
+        // thread/connection in App::new).
         let _ = self.conn.execute(
-            "DELETE FROM candles WHERE interval IN ('1m','3m')",
+            "DELETE FROM candles WHERE interval='3m'",
             [],
+        );
+        let cutoff_1m = now_ms - ONE_MINUTE_KEEP_MS;
+        let _ = self.conn.execute(
+            "DELETE FROM candles WHERE interval='1m' AND ts<?1 AND rowid IN (
+                 SELECT rowid FROM (
+                     SELECT rowid, ROW_NUMBER() OVER (
+                         PARTITION BY venue, coin, interval ORDER BY ts DESC) AS rn
+                     FROM candles WHERE interval='1m')
+                 WHERE rn > 300)",
+            params![cutoff_1m],
         );
         if retention_days <= 0 {
             return; // unlimited retention (2.9.19): keep the rest
@@ -735,36 +753,54 @@ mod tests {
         assert_eq!(db.candle_count(), 300);
         let _ = std::fs::remove_dir_all(&dir);
     }
-    /// 2.10.43 DB floor: 1m/3m never store or load, 5m
-    /// does, and prune drops legacy sub-5m rows even with
-    /// unlimited retention.
+    /// 2.10.46: 1m persists and loads (off-screen
+    /// collection), 3m never does, prune drops legacy 3m
+    /// even unlimited and caps stored 1m at newest 24h
+    /// (latest 300 always kept).
     #[test]
-    fn sub_5m_candles_never_persist() {
-        let dir = temp_dir("sub5m");
+    fn one_minute_persists_3m_never_and_1m_prune_cap() {
+        let dir = temp_dir("1mcollect");
         let mut db = Db::open(dir.join("t.db")).unwrap();
         let cs = vec![Candle {
             ts: 1000, open: 1.0, high: 2.0, low: 0.5, close: 1.5, volume: 10.0,
         }];
-        assert_eq!(db.upsert_candles("BTC", "1m", &cs), 0);
+        assert_eq!(db.upsert_candles("BTC", "1m", &cs), 1);
         assert_eq!(db.upsert_candles("BTC", "3m", &cs), 0);
         assert_eq!(db.upsert_candles("BTC", "5m", &cs), 1);
-        assert!(db.load_candles("BTC", "1m", 60).is_empty());
+        assert_eq!(db.load_candles("BTC", "1m", 60).len(), 1);
         assert!(db.load_candles("BTC", "3m", 60).is_empty());
-        assert_eq!(db.load_candles("BTC", "5m", 60).len(), 1);
-        assert_eq!(db.candle_latest_ts("BTC", "1m"), 0);
-        assert_eq!(db.candle_coverage("BTC", "1m", 1), (false, 0));
-        // Simulate a pre-2.10.43 row, then prune unlimited.
+        assert_eq!(db.candle_latest_ts("BTC", "1m"), 1000);
+        assert_eq!(db.candle_coverage("BTC", "1m", 1), (true, 1000));
+        // Legacy 3m row: prune unlimited drops only it.
         db.conn
             .execute(
                 "INSERT INTO candles(venue,coin,interval,ts,open,high,low,close,volume)
-                 VALUES('hl','BTC','1m',2000,1,2,0.5,1.5,10)",
+                 VALUES('hl','BTC','3m',2000,1,2,0.5,1.5,10)",
                 [],
             )
             .unwrap();
-        assert_eq!(db.candle_count(), 2);
         db.prune(0, 10_000);
-        assert_eq!(db.candle_count(), 1);
-        assert_eq!(db.load_candles("BTC", "5m", 60).len(), 1);
+        assert_eq!(db.candle_count(), 2);
+        // 1m cap: 400 bars spanning >24h, prune keeps the
+        // newest 24h window but never fewer than 300.
+        let day = 86_400_000i64;
+        let many: Vec<Candle> = (0..400)
+            .map(|i| Candle {
+                ts: day + i * 60_000,
+                open: 1.0, high: 1.0, low: 1.0, close: 1.0, volume: 1.0,
+            })
+            .collect();
+        db.upsert_candles("ETH", "1m", &many);
+        // now = last bar + 12h: cutoff keeps bars newer
+        // than last-12h (720m window = 720 bars > 400), so
+        // nothing in the 400 is dropped yet.
+        let last = day + 399 * 60_000;
+        db.prune(0, last + 12 * 3_600_000);
+        assert_eq!(db.load_candles("ETH", "1m", 500).len(), 400);
+        // now = last + 48h: all 400 are older than 24h,
+        // latest 300 survive.
+        db.prune(0, last + 48 * 3_600_000);
+        assert_eq!(db.load_candles("ETH", "1m", 500).len(), 300);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

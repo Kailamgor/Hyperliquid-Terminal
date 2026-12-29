@@ -443,12 +443,37 @@ impl App {
     /// Current market state for the one-button header (2.9.8):
     /// 0 HL, 1 Crypto, 2 xyz, 3 watchlist.
     pub(crate) fn market_state(&self) -> usize {
+        // An open picker owns the market state (2.10.44):
+        // its header is the list header on screen, whatever
+        // page sits behind it (List included -- before this
+        // the picker title said Crypto while the state, and
+        // every switch, acted on the List tab behind).
+        if let Some(scope) = self.picker_open {
+            return market_selector_index(Some((scope, self.picker_watch)), 0);
+        }
         match self.view {
             View::Wall if self.wall_watch => 3,
             View::List if self.list_watch_tab => 3,
             View::List => self.top48_scope.index(),
-            View::Focus if self.picker_watch && self.picker_open.is_some() => 3,
             _ => self.scope.index(),
+        }
+    }
+
+    /// Counts printed on the list-header market selector
+    /// (2.10.44): [HL, Crypto, xyz, watchlist] from the one
+    /// all_markets trunk; before it loads, the per-scope
+    /// Top-48 fallback lists stand in (same fallback the
+    /// rows themselves use).
+    pub(crate) fn market_counts(&self) -> [usize; 4] {
+        if self.all_markets.is_empty() {
+            [
+                self.top48_lists[Scope::Hl.index()].len(),
+                self.top48_lists[Scope::Crypto.index()].len(),
+                self.top48_lists[Scope::Xyz.index()].len(),
+                self.settings.watchlist.len(),
+            ]
+        } else {
+            market_selector_counts(&self.all_markets, self.settings.watchlist.len())
         }
     }
 
@@ -466,6 +491,34 @@ impl App {
 
     /// Pick a market state directly (dropdown list, 2.9.24).
     pub(crate) fn set_market_state(&mut self, next: usize) {
+        // Picker open (2.10.44): switch the picker itself --
+        // the list header on screen -- and keep the List
+        // tab behind it in sync, one system. The search
+        // query stays (search is all-market anyway); the
+        // highlight resets to the top of the new market.
+        if self.picker_open.is_some() {
+            if next == 3 {
+                self.picker_open = Some(Scope::Hl);
+                self.picker_watch = true;
+            } else {
+                let scope = Scope::ALL[next];
+                self.picker_open = Some(scope);
+                self.picker_watch = false;
+                self.top48_scope = scope;
+                if self.top48_lists[scope.index()].is_empty() {
+                    self.last_meta_at = None;
+                    self.request_meta();
+                }
+            }
+            if self.view == View::List {
+                self.list_watch_tab = next == 3;
+                self.list_sel = 0;
+            }
+            self.picker_sel = 0;
+            self.picker_scroll_to_sel = true;
+            self.top48_wanted = true;
+            return;
+        }
         match self.view {
             View::Wall => {
                 if next == 3 {
@@ -729,7 +782,7 @@ impl App {
             self.ws_db_flush_at = Some(Instant::now());
             let tf = self.tf.clone();
             for (coin, candle) in self.ws_dirty_candles.drain() {
-                // 1m/3m are memory-only (2.10.43 DB floor).
+                // 1m persists (2.10.46); 3m never reaches DB.
                 if db_stores_candle_tf(&tf) {
                     let _ = self.db_writer.send((coin, tf.clone(), vec![candle]));
                 }
@@ -816,8 +869,13 @@ impl App {
                 );
                 // HYPE seed (2.10.27 recentTrades) once per
                 // Data entry / coin / re-enable, so the
-                // footprint starts with prints.
+                // footprint starts with prints. Charged to
+                // the 16 weight/sec guarantee bucket
+                // (2.10.45) like every other REST lane.
                 if *want_of && self.of_sources[3].trades.is_empty() {
+                    self.rate_tokens = (self.rate_tokens
+                        - RECENT_TRADES_WEIGHT)
+                        .max(CANDLE_BUDGET_DEFICIT_FLOOR);
                     let tx = self.tx.clone();
                     let coin2 = c.clone();
                     std::thread::spawn(move || {
@@ -1179,15 +1237,11 @@ impl App {
                                 if self.history_queued.insert(req.key()) {
                                     self.history_queue.insert(0, req);
                                 }
-                            } else if tf == "1m" {
-                                // 1m top-up is best-effort
-                                // (2.10.43): a 429 drops this
-                                // attempt instead of parking
-                                // it at the queue front; the
-                                // next meta refresh / focus
-                                // attempt re-queues naturally
-                                // after the cooldown.
                             } else if self.candle_queued.insert(req.key()) {
+                                // 1m included (2.10.46 priority):
+                                // requeue at the front like any
+                                // visible TF; cooldown + drained
+                                // tokens pace the retry.
                                 self.candle_queue.insert(0, req);
                             }
                             continue;
@@ -1229,9 +1283,8 @@ impl App {
                         if !cs.is_empty() {
                             // Store even if the user already switched
                             // scope/TF (only the display merge is
-                            // generation-gated) -- but sub-5m
-                            // series are memory-only (2.10.43),
-                            // so 1m/3m never reach the writer.
+                            // generation-gated); 1m reaches the
+                            // writer (2.10.46), 3m never does.
                             if db_stores_candle_tf(&tf) {
                                 let _ = self.db_writer.send((coin.clone(), tf.clone(), cs.clone()));
                             }
@@ -1726,9 +1779,8 @@ impl App {
     pub(crate) fn export_csv(&mut self) {
         let Some(m) = self.markets.get(self.focus_idx) else { return };
         let coin = m.coin.clone();
-        // Sub-5m TFs are memory-only (2.10.43): export the
-        // in-memory window (1m: up to 180) instead of an
-        // empty DB read.
+        // 1m exports from DB (newest 24h stored, 2.10.46);
+        // 3m is memory-only and exports the in-memory window.
         let cs = if db_stores_candle_tf(&self.tf) {
             self.db.load_candles(&coin, &self.tf, 5000)
         } else {

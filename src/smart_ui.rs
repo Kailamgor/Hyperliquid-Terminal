@@ -209,9 +209,19 @@ impl App {
     /// page need not be open -- notifications are the point),
     /// one address at a time, staggered by
     /// `smart_poll_gap_secs`, and never during the global 429
-    /// cooldown.
+    /// cooldown. Shared-IP guarantee (2.10.45): polls queue
+    /// under the same 16 weight/sec budget as candles --
+    /// surplus above the reserve only, charged
+    /// SMART_POLL_WEIGHT -- so tracking 20 addresses can
+    /// no longer spend ~7 weight/sec unbudgeted and push
+    /// HL web/app on the same PC into 429. Notifications
+    /// lag a little while a Wall burst drains; the
+    /// guarantee wins.
     pub(crate) fn smart_poll_tick(&mut self) {
         if self.smart_addresses.is_empty() || self.smart_in_flight.is_some() {
+            return;
+        }
+        if !smart_poll_affordable(self.rate_tokens) {
             return;
         }
         if self
@@ -232,6 +242,8 @@ impl App {
         let idx = self.smart_poll_idx % n;
         self.smart_poll_idx = idx + 1;
         let address = self.smart_addresses[idx].address.clone();
+        self.rate_tokens = (self.rate_tokens - SMART_POLL_WEIGHT)
+            .max(CANDLE_BUDGET_DEFICIT_FLOOR);
         self.smart_in_flight = Some(address.clone());
         self.smart_poll_next =
             Some(Instant::now() + Duration::from_secs(smart_poll_gap_secs(n)));

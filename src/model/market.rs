@@ -61,6 +61,29 @@ impl Scope {
     }
 }
 
+/// Counts for the list-header market selector (2.10.44):
+/// [HL combined, Crypto, xyz, watchlist]. One trunk -- the
+/// same all_markets universe the rows and ranks come from,
+/// so the header numbers can never disagree with the list.
+pub fn market_selector_counts(all: &[TickerItem], watchlist_len: usize) -> [usize; 4] {
+    let crypto = all.iter().filter(|t| t.source == Scope::Crypto).count();
+    let xyz = all.iter().filter(|t| t.source == Scope::Xyz).count();
+    [all.len(), crypto, xyz, watchlist_len]
+}
+
+/// Selected index (0 HL / 1 Crypto / 2 xyz / 3 watchlist)
+/// for the market selector. An open picker owns the state
+/// (2.10.44): the list header the user is looking at is the
+/// picker's, so it must show -- and switch -- the picker
+/// market, not the page behind it.
+pub fn market_selector_index(picker: Option<(Scope, bool)>, fallback: usize) -> usize {
+    match picker {
+        Some((_, true)) => 3,
+        Some((scope, false)) => scope.index(),
+        None => fallback.min(3),
+    }
+}
+
 /// Sidebar page order (2.6): Wall first, Top 48 second, K-Line
 /// (single chart) third, Settings fourth. F1..F4 follow this order.
 pub const NAV_ORDER: [&str; 4] = ["wall", "list", "single", "settings"];
@@ -1378,16 +1401,21 @@ mod tests {
 
     #[test]
     fn history_fresh_window_and_eta() {
-        // 1m/3m preload freshness floors at 10 min (2.10.1
-        // anti-churn); larger TFs keep 2 bars.
-        assert_eq!(history_fresh_window_ms("1m"), 600_000);
+        // 1m off-screen collection refreshes on a 30m
+        // cycle (2.10.46, 16/s maths); 3m floors at 10 min;
+        // larger TFs keep 2 bars.
+        assert_eq!(history_fresh_window_ms("1m"), 1_800_000);
         assert_eq!(history_fresh_window_ms("3m"), 600_000);
         assert_eq!(history_fresh_window_ms("15m"), 1_800_000);
         assert_eq!(history_fresh_window_ms("1d"), 172_800_000);
-        // Cold backfill ~102,180 weight at 17.8/s = ~96 min.
-        assert_eq!(prefetch_eta_secs(102_180.0, 20), 5741);
+        // Cold backfill ~102,180 weight at the 2.10.45
+        // net refill 14/s (16/s guarantee minus meta
+        // share) = ~122 min; cold 1m-first collection is
+        // ~9,338 weight = ~11 min, 5m behind it ~8,253.
+        assert_eq!(prefetch_eta_secs(102_180.0, 20), 7299);
+        assert_eq!(prefetch_eta_secs(8_253.0, 20), 590);
         assert_eq!(prefetch_eta_secs(0.0, 20), 0);
-        assert_eq!(CANDLE_BUDGET_DEFICIT_FLOOR, -240.0);
+        assert_eq!(CANDLE_BUDGET_DEFICIT_FLOOR, -168.0);
     }
 
     #[test]
@@ -1699,6 +1727,23 @@ mod tests {
         for scope in Scope::ALL {
             assert_eq!(Scope::from_hotkey_digit(scope.hotkey_digit()), Some(scope));
         }
+    }
+
+    #[test]
+    fn market_selector_counts_and_index() {
+        let all = vec![
+            TickerItem { market: Market { coin: "BTC".into(), price: 1.0, prev_day_px: 1.0, day_volume: 3.0, funding: 0.0, open_interest: 0.0, day_high: 0.0, day_low: 0.0 }, source: Scope::Crypto, rank: 1 },
+            TickerItem { market: Market { coin: "xyz:SP500".into(), price: 1.0, prev_day_px: 1.0, day_volume: 2.0, funding: 0.0, open_interest: 0.0, day_high: 0.0, day_low: 0.0 }, source: Scope::Xyz, rank: 2 },
+            TickerItem { market: Market { coin: "ETH".into(), price: 1.0, prev_day_px: 1.0, day_volume: 1.0, funding: 0.0, open_interest: 0.0, day_high: 0.0, day_low: 0.0 }, source: Scope::Crypto, rank: 3 },
+        ];
+        assert_eq!(market_selector_counts(&all, 5), [3, 2, 1, 5]);
+        assert_eq!(market_selector_counts(&[], 0), [0, 0, 0, 0]);
+        // Open picker wins over the page behind it.
+        assert_eq!(market_selector_index(Some((Scope::Crypto, false)), 0), 1);
+        assert_eq!(market_selector_index(Some((Scope::Xyz, false)), 1), 2);
+        assert_eq!(market_selector_index(Some((Scope::Hl, true)), 1), 3);
+        assert_eq!(market_selector_index(None, 2), 2);
+        assert_eq!(market_selector_index(None, 9), 3);
     }
 
 }

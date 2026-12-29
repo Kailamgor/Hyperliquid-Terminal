@@ -160,37 +160,146 @@ pub fn wall_vol_tier(
     }
 }
 
-/// DB candle-collection policy (2.10.43, Yip: "db 收5m
-/// 就好 1m 不收，緩和整體 HL 的負荷" + "1m 補到180
-/// 盡力就好").
+/// DB candle-collection policy (2.10.47, Yip: "全市場
+/// to #48 5m #100 其他觸發再補", narrowing the 2.10.46
+/// full-market off-screen collection; the 180-bar 1m
+/// window and the 2.10.45 16 weight/sec cap stay).
 ///
-/// Persistent candles start at 5m: 1m/3m are memory-only
-/// and are never written to or read from SQLite (old rows
-/// are pruned). Background DB collection is narrower
-/// still -- the full market at 5m only -- because the old
-/// every-coin x every-TF backfill cost ~102k HL weight
-/// cold (~96 min at the 99% budget) while 5m-only costs
-/// ~8.3k at 60 points. Other >=5m TFs are fetched only
-/// when actually viewed (visible/focus/daily on demand)
-/// and then cached opportunistically; fetching them for
-/// every coin in the background is exactly the HL load
-/// this policy removes. The 1d daily high/low lookup is
-/// the one on-demand history exception (focus coin only).
+/// Background collection is tiered by the combined
+/// (Crypto+xyz) 24h-volume rank -- the same rank trunk
+/// Wall/List print, never a second ranking source:
+///   * 1m: top 48 only (#1-#48), off-screen included,
+///     180 bars into SQLite, 30-minute incremental
+///     refresh cycle;
+///   * 5m: top 100 only (#1-#100; #49-#100 get 5m
+///     background but no 1m background);
+///   * #101 and beyond: NO background collection at
+///     any TF. Viewing triggers the fetch instead --
+///     Wall page cells, List/picker visible rows,
+///     Single/Data focus, picker selection, Dock
+///     showing coin all ride the visible lane at the
+///     on-screen TF and cache into DB under the usual
+///     rules (1m and >=5m stored, 3m memory-only).
+///     A triggered fetch never enrols the coin in
+///     background collection; only rising into the
+///     top 48 / top 100 does, and falling out stops
+///     background increments (stored rows stay, prune
+///     unchanged -- nothing is deleted on rank exit).
+///   * Watchlist coins are explicit user interest:
+///     they collect at the top-48 tier (1m + 5m)
+///     whatever their rank, as long as they are in
+///     the ranked universe.
+/// Other >=5m TFs fetch on demand when viewed and
+/// cache then; 3m stays memory-only. The 1d daily
+/// high/low lookup remains the focus-coin history
+/// exception. Stored 1m is pruned to the newest 24h
+/// per coin (latest 300 always kept).
+///
+/// Load maths (documented weight model, 60-point 5m
+/// window): cold background = 48 x weight(180)=23
+/// + 100 x weight(60)=21 = 1,104 + 2,100 = 3,204
+/// weight (~3.8 min at the ~14/s bucket refill),
+/// vs 2.10.46 full-market ~406 x 23 + ~406 x 21
+/// = 17,864 (~21 min) -- about 82% less. Sustained:
+/// 1m 48 x 21 / 30m = 0.56/s plus 5m 100 x 21 / 30m
+/// = 1.17/s, ~1.7 weight/sec of background inside
+/// the 16/s cap, vs ~4.7/s for 1m alone in 2.10.46.
 pub const DB_MIN_CANDLE_TF_MS: i64 = 300_000; // 5m
 pub const DB_BACKGROUND_TF: &str = "5m";
+pub const DB_BACKGROUND_1M_TF: &str = "1m";
 pub const ONE_MINUTE_VISIBLE_POINTS: usize = 180;
+/// Off-screen 1m refresh cadence: a coin's stored 1m is
+/// re-collected once its newest bar is this old.
+pub const ONE_MINUTE_COLLECT_FRESH_MS: i64 = 1_800_000; // 30m
+/// Stored-1m retention cap (prune): newest 24h per coin.
+pub const ONE_MINUTE_KEEP_MS: i64 = 86_400_000; // 24h
+/// Background-collection tiers by combined 24h-volume
+/// rank (2.10.47): 1m collects the top 48, 5m the
+/// top 100, #101+ is trigger-only. Watchlist coins
+/// collect at the top-48 tier regardless of rank.
+pub const BG_1M_TOP_N: usize = 48;
+pub const BG_5M_TOP_N: usize = 100;
 
-/// Whether candles at `tf` may persist in SQLite.
-pub fn db_stores_candle_tf(tf: &str) -> bool {
-    tf_millis(tf) >= DB_MIN_CANDLE_TF_MS
+/// Whether background/history collection may collect
+/// `tf` for a coin at combined rank `rank` (1-based;
+/// 0 = unranked / universe not loaded). 1m needs
+/// top-48 (or watchlist), 5m top-100 (or watchlist);
+/// 1d is the focus-coin daily lookup exception and
+/// is not rank-tiered. Every other TF never
+/// background-collects (visible lane only). This is
+/// the single tier gate: backfill, the periodic
+/// re-collection scan and predictive prefetch all
+/// pass through it, so a #101+ coin can only ever
+/// arrive via a viewing trigger, and a coin that
+/// falls out of its tier stops being re-queued.
+pub fn bg_collects_rank_tf(rank: usize, tf: &str, watchlist: bool) -> bool {
+    match tf {
+        DB_BACKGROUND_1M_TF => watchlist || (1..=BG_1M_TOP_N).contains(&rank),
+        DB_BACKGROUND_TF => watchlist || (1..=BG_5M_TOP_N).contains(&rank),
+        "1d" => true,
+        _ => false,
+    }
 }
 
-/// Whether a background/history request may collect `tf`:
-/// full-market DB collection is 5m only, plus the focus
-/// coin's on-demand 1d daily lookup. Everything else is
-/// visible-lane on demand, never background-collected.
+/// The two background-collection sets from the ranked
+/// universe (coins in combined-rank order, index+1 =
+/// rank) plus the watchlist: (1m set, 5m set), each
+/// in rank order. Watchlist coins inside the universe
+/// join both sets whatever their rank; watchlist
+/// names outside the universe collect nothing in the
+/// background (no rank trunk entry -- they still
+/// fetch on the visible lane when viewed). Rank
+/// movement falls out naturally: recomputing the sets
+/// after a meta refresh enrols risers and drops
+/// fallers, no per-coin state to go stale.
+pub fn bg_collect_sets(
+    ranked_coins: &[String],
+    watchlist: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut one_m = Vec::new();
+    let mut five_m = Vec::new();
+    for (i, coin) in ranked_coins.iter().enumerate() {
+        let rank = i + 1;
+        let watched = watchlist.iter().any(|w| w == coin);
+        if bg_collects_rank_tf(rank, DB_BACKGROUND_1M_TF, watched) {
+            one_m.push(coin.clone());
+        }
+        if bg_collects_rank_tf(rank, DB_BACKGROUND_TF, watched) {
+            five_m.push(coin.clone());
+        }
+    }
+    (one_m, five_m)
+}
+
+/// Background dispatch band inside the 16/s cap
+/// (2.10.47 priority: visible focus/visible lane --
+/// including #101+ trigger fetches -- first, then
+/// background 1m top-48, then background 5m top-100,
+/// then other background). Lower = sooner; the pump
+/// picks the first affordable request in band order,
+/// so a queued 5m can never jump a queued 1m.
+pub fn history_lane_band(tf: &str) -> u8 {
+    match tf {
+        DB_BACKGROUND_1M_TF => 0,
+        DB_BACKGROUND_TF => 1,
+        _ => 2,
+    }
+}
+
+/// Whether candles at `tf` may persist in SQLite: 1m
+/// (collected off-screen since 2.10.46) and >=5m; 3m
+/// remains memory-only.
+pub fn db_stores_candle_tf(tf: &str) -> bool {
+    tf == DB_BACKGROUND_1M_TF || tf_millis(tf) >= DB_MIN_CANDLE_TF_MS
+}
+
+/// Whether a background/history request may collect `tf`
+/// at all (TF gate; the rank tier gate is
+/// `bg_collects_rank_tf`): tiered 1m, then tiered 5m,
+/// plus the focus coin's on-demand 1d daily lookup.
+/// Everything else is visible-lane on demand.
 pub fn db_background_collects_tf(tf: &str) -> bool {
-    tf == DB_BACKGROUND_TF || tf == "1d"
+    tf == DB_BACKGROUND_1M_TF || tf == DB_BACKGROUND_TF || tf == "1d"
 }
 
 /// In-memory window size for a visible request. 1m tops
@@ -254,32 +363,104 @@ pub fn rate_cooldown_secs(streak: u32) -> u64 {
 /// 1.81s, all 200s — latency, not weight, is what concurrency
 /// buys, and past ~12 the start ramp is already under one
 /// round trip. Background
-/// history may fly 3-wide silently behind it (2.9.37: only
-/// once no visible request is queued or in flight), spending
-/// the budget down to a 1% safety reserve.
+/// history may fly 3-wide silently behind it, spending
+/// only surplus above the reserve (2.10.45: 84 weight,
+/// inside the 16 weight/sec shared-IP guarantee).
 pub const VISIBLE_CANDLE_CONCURRENCY: usize = 12;
 pub const VISIBLE_CANDLE_START_MS: u64 = 35;
 pub const HISTORY_CANDLE_CONCURRENCY: usize = 3;
 pub const HISTORY_CANDLE_START_MS: u64 = 150;
 pub const TOTAL_CANDLE_CONCURRENCY: usize = 12;
-/// 99% of the 1,200 weight/minute IP budget = 1,188/minute
-/// = 19.8 weight/sec (2.9.37). The token bucket capacity is
-/// that full minute; the initial fill leaves room for the
-/// first meta pair (40 weight, charged via the refill share
-/// below rather than the bucket). Background history may
-/// spend down to the 1% safety reserve (12 weight); visible
-/// requests are never blocked by the bucket.
+/// Shared-IP guarantee (2.10.45, Yip: "排隊到16 保障
+/// 電腦開 hl 可以不limited 就好"): the Terminal and the
+/// user's own Hyperliquid web/app on the same PC share
+/// ONE 1,200 weight/minute IP budget, so the Terminal
+/// must not eat it all. The old 99% target (1,188/min,
+/// 19.8/s, bucket capacity a full minute, visible
+/// requests dispatching unconditionally into a -240
+/// deficit) left the browser ~12 weight -- opening HL
+/// beside the Terminal got rate-limited (429).
+///
+/// Now every Terminal REST lane queues under a hard
+/// 16 weight/sec dispatch cap (960/min = 80%): meta is
+/// pre-paid through the refill share below, candles /
+/// Smart Money polls / recentTrades charge the one token
+/// bucket. The remaining 4 weight/sec (240/min, 20%) is
+/// guaranteed headroom for HL on the same machine --
+/// the web app is mostly WebSocket, its REST bursts
+/// (meta 20, candleSnapshot ~23) fit easily in 240/min.
+///
+/// Burst is capped too: bucket capacity 560 is one full
+/// 24-coin Wall page (504) plus the focus coin, so even
+/// a cold-start burst leaves >=640 of HL's bucket for
+/// the browser, and the 4/s reserve rebuilds it. The
+/// initial fill leaves room for the first meta pair
+/// (40 weight, charged via the refill share). Visible
+/// requests keep priority and a bounded overdraft
+/// (below) so rendering stays first, but they QUEUE
+/// past it instead of bursting through the guarantee;
+/// DB cache paints instantly while the refresh queues.
 pub const HL_WEIGHT_PER_MIN: f64 = 1200.0;
-pub const HL_WEIGHT_TARGET_PER_MIN: f64 = 1188.0; // 99%
-pub const CANDLE_BUDGET_CAPACITY: f64 = 1188.0;
-pub const CANDLE_BUDGET_INITIAL: f64 = 1148.0;
-pub const CANDLE_BUDGET_HISTORY_RESERVE: f64 = 12.0;
-/// Visible requests dispatch unconditionally (rendering first),
-/// but their token deficit is floored (2.10.1): an unbounded
-/// deficit (wall rolls + TF/scope switches at 504 weight a
-/// burst) parked history for minutes while refill dug out.
-/// -240 recovers in ~13.5s at the default 17.8/s refill.
-pub const CANDLE_BUDGET_DEFICIT_FLOOR: f64 = -240.0;
+pub const HL_QUEUE_WEIGHT_PER_SEC: f64 = 16.0;
+pub const HL_WEB_RESERVE_PER_MIN: f64 = 240.0; // 20% for HL web/app
+pub const HL_WEIGHT_TARGET_PER_MIN: f64 = 960.0; // 16/s x 60 = 80%
+pub const CANDLE_BUDGET_CAPACITY: f64 = 560.0;
+pub const CANDLE_BUDGET_INITIAL: f64 = 520.0;
+/// Background history / Smart Money / 1m top-up spend
+/// only surplus above this reserve (84 = four cheap
+/// 21-weight requests), so they can never eat the
+/// tokens a visible page flip needs next.
+pub const CANDLE_BUDGET_HISTORY_RESERVE: f64 = 84.0;
+/// Visible overdraft (2.10.45): a page flip may borrow
+/// 168 weight (eight cheap requests) past an empty
+/// bucket so the first cells refresh immediately, then
+/// the rest queue at the 16/s cap. Worst-case Terminal
+/// burst is capacity + overdraft = 728, still leaving
+/// >=472 of HL's 1,200 bucket for the browser. The
+/// deficit floor is the same bound: refill repays the
+/// borrow before background lanes spend again, so the
+/// sustained average never exceeds 16 weight/sec.
+pub const CANDLE_BUDGET_VISIBLE_OVERDRAFT: f64 = 168.0;
+pub const CANDLE_BUDGET_DEFICIT_FLOOR: f64 = -168.0;
+/// Non-candle REST charges against the same bucket
+/// (2.10.45): one Smart Money poll is two info calls
+/// (userFills + clearinghouseState, charged a
+/// conservative 20 + 20); the Data-page recentTrades
+/// seed is one info call. Before this they were
+/// unbudgeted -- 20 tracked addresses polled ~7
+/// weight/sec on top of the candle budget.
+pub const SMART_POLL_WEIGHT: f64 = 40.0;
+pub const RECENT_TRADES_WEIGHT: f64 = 20.0;
+
+/// Whether a visible candle request may dispatch now
+/// under the 16/s guarantee: tokens plus the bounded
+/// overdraft must cover the weight. 1m is no longer
+/// best-effort surplus-only (2.10.46 priority): visible
+/// 1m dispatches on the same terms as every other TF.
+pub fn visible_dispatch_affordable(_tf: &str, tokens: f64, weight: f64) -> bool {
+    tokens + CANDLE_BUDGET_VISIBLE_OVERDRAFT >= weight
+}
+
+/// Whether background history may dispatch now. 1m
+/// collection is first inside the 16/s cap (2.10.46):
+/// it may use the same bounded overdraft as visible
+/// work, so a page flip cannot starve it indefinitely;
+/// sustained spend still cannot pass 16/s because the
+/// refill and deficit floor are unchanged. Other
+/// history (5m, 1d) spends surplus above the reserve.
+pub fn history_dispatch_affordable(tf: &str, tokens: f64, weight: f64) -> bool {
+    if tf == DB_BACKGROUND_1M_TF {
+        tokens + CANDLE_BUDGET_VISIBLE_OVERDRAFT >= weight
+    } else {
+        tokens >= CANDLE_BUDGET_HISTORY_RESERVE + weight
+    }
+}
+
+/// Whether a Smart Money poll may dispatch now: same
+/// surplus rule as history, charged SMART_POLL_WEIGHT.
+pub fn smart_poll_affordable(tokens: f64) -> bool {
+    tokens >= CANDLE_BUDGET_HISTORY_RESERVE + SMART_POLL_WEIGHT
+}
 /// History freshness window (2.10.1): max(2 TF bars, 10 min).
 /// At 1m/3m the old 2-bar window made predictive targets go
 /// stale again ~2 minutes after filling, requeueing forever
@@ -287,7 +468,23 @@ pub const CANDLE_BUDGET_DEFICIT_FLOOR: f64 = -240.0;
 /// Preload is a warm cache; the visible lane still fetches
 /// incrementally on demand for true freshness.
 pub fn history_fresh_window_ms(tf: &str) -> i64 {
-    (tf_millis(tf) * 2).max(600_000)
+    if tf == DB_BACKGROUND_1M_TF {
+        // 30m: top-48 1m refresh maths (2.10.47) --
+        // 48 coins x weight 21 per cycle is 0.56/s,
+        // a small slice of the 16/s cap (2.10.46
+        // full-market ~406 coins needed ~4.7/s).
+        ONE_MINUTE_COLLECT_FRESH_MS
+    } else if tf == DB_BACKGROUND_TF {
+        // 30m (2.10.47): the top-100 5m background tier
+        // refreshes on the same 30m cadence as 1m --
+        // 100 x weight 21 / 1800s = 1.17/s sustained.
+        // The generic 10m window would triple that for
+        // a warm cache the visible lane tops up
+        // instantly on view anyway.
+        ONE_MINUTE_COLLECT_FRESH_MS
+    } else {
+        (tf_millis(tf) * 2).max(600_000)
+    }
 }
 /// Estimated seconds to drain `weight` of queued history at
 /// the candle refill rate (sidebar ETA, 2.10.1). Visible
@@ -305,16 +502,20 @@ pub fn candle_request_weight(points: usize) -> f64 {
     20.0 + points.div_ceil(60) as f64
 }
 
-/// Sustainable candle-budget refill (weight/sec), targeting
-/// 99% of the IP budget (2.9.37): 1,200/minute = 20/sec, 99%
-/// is 19.8/sec total. Two metaAndAssetCtxs calls per refresh
-/// cost 40 weight, so candles get 19.8 minus the meta share:
-/// 17.8/sec at the default 20s refresh, 11.8/sec at 5s,
-/// ~19.67/sec at 300s. Meta + candles together therefore run
-/// at 99% of the documented limit, rendering first.
+/// Sustainable bucket refill (weight/sec) under the
+/// 16/s shared-IP guarantee (2.10.45): HL allows
+/// 1,200/minute = 20/sec per IP; the Terminal queues
+/// at 16/sec total and leaves 4/sec (240/min) for HL
+/// web/app on the same machine. Two metaAndAssetCtxs
+/// calls per refresh cost 40 weight, pre-paid here, so
+/// the bucket (candles + Smart Money + recentTrades)
+/// refills at 16 minus the meta share: 14/sec at the
+/// default 20s refresh, 8/sec at 5s, ~15.87/sec at
+/// 300s. Meta + bucket together therefore never
+/// exceed 16 weight/sec sustained.
 pub fn candle_budget_refill_per_sec(refresh_secs: u64) -> f64 {
     let meta_per_sec = 40.0 / refresh_secs.max(1) as f64;
-    (19.8 - meta_per_sec).clamp(6.0, 19.8)
+    (HL_QUEUE_WEIGHT_PER_SEC - meta_per_sec).clamp(4.0, HL_QUEUE_WEIGHT_PER_SEC)
 }
 
 /// How many newest candles to actually request when `have_len`
@@ -504,20 +705,42 @@ mod tests {
     }
 
     #[test]
-    fn db_candle_collection_policy_5m_floor_1m_180() {
-        // Persistent floor is 5m; 1m/3m memory-only.
-        assert!(!db_stores_candle_tf("1m"));
+    fn db_candle_collection_policy_tiered_top48_top100() {
+        // 1m persists (off-screen collection, 2.10.46);
+        // 3m stays memory-only; >=5m persists.
+        assert!(db_stores_candle_tf("1m"));
         assert!(!db_stores_candle_tf("3m"));
         for tf in ["5m", "15m", "30m", "1h", "4h", "1d"] {
             assert!(db_stores_candle_tf(tf), "{tf}");
         }
-        // Background collection: 5m full-market + 1d daily
-        // focus lookup only; no other TF is pre-collected.
+        // Background collection TF gate: tiered 1m + 5m
+        // + 1d daily focus lookup; no other TF
+        // pre-collects (rank tiers tested separately).
+        assert!(db_background_collects_tf("1m"));
         assert!(db_background_collects_tf("5m"));
         assert!(db_background_collects_tf("1d"));
-        for tf in ["1m", "3m", "15m", "30m", "1h", "4h"] {
+        for tf in ["3m", "15m", "30m", "1h", "4h"] {
             assert!(!db_background_collects_tf(tf), "{tf}");
         }
+        // Refresh cadence maths inside the 16/s cap
+        // (2.10.47 tiers): 1m top-48 and 5m top-100,
+        // incremental weight 21, 30m cycle each.
+        assert_eq!(history_fresh_window_ms("1m"), 1_800_000);
+        assert_eq!(history_fresh_window_ms("5m"), 1_800_000);
+        let bg_per_sec = (48.0 + 100.0) * candle_request_weight(32) / 1800.0;
+        assert!(bg_per_sec < 1.8, "{bg_per_sec}");
+        assert!(bg_per_sec + 2.0 < HL_QUEUE_WEIGHT_PER_SEC);
+        // Cold background (60-point 5m window):
+        // 48 x weight(180) + 100 x weight(60) = 3,204,
+        // vs 2.10.46 full-market ~406 x 23 + ~406 x 21
+        // = 17,864 -- over 80% less cold weight.
+        let cold_new = 48.0 * candle_request_weight(180)
+            + 100.0 * candle_request_weight(60);
+        let cold_old = 406.0 * candle_request_weight(180)
+            + 406.0 * candle_request_weight(60);
+        assert_eq!(cold_new, 3_204.0);
+        assert_eq!(cold_old, 17_864.0);
+        assert!(cold_new < cold_old * 0.2);
         // 1m visible top-up caps at 180 even when the
         // focus lane asks for its usual 300; smaller user
         // point counts are respected, other TFs untouched.
@@ -537,6 +760,98 @@ mod tests {
     }
 
     #[test]
+    fn bg_tier_boundaries_48_49_100_101() {
+        // 1m tier: #48 in, #49 out (5m only there).
+        assert!(bg_collects_rank_tf(1, "1m", false));
+        assert!(bg_collects_rank_tf(48, "1m", false));
+        assert!(!bg_collects_rank_tf(49, "1m", false));
+        assert!(bg_collects_rank_tf(49, "5m", false));
+        // 5m tier: #100 in, #101 trigger-only.
+        assert!(bg_collects_rank_tf(100, "5m", false));
+        assert!(!bg_collects_rank_tf(101, "5m", false));
+        assert!(!bg_collects_rank_tf(101, "1m", false));
+        assert!(!bg_collects_rank_tf(406, "1m", false));
+        assert!(!bg_collects_rank_tf(406, "5m", false));
+        // Unranked (universe not loaded) collects
+        // nothing in the background at either tier.
+        assert!(!bg_collects_rank_tf(0, "1m", false));
+        assert!(!bg_collects_rank_tf(0, "5m", false));
+        // Watchlist = top-48 tier at any rank.
+        assert!(bg_collects_rank_tf(250, "1m", true));
+        assert!(bg_collects_rank_tf(250, "5m", true));
+        assert!(bg_collects_rank_tf(0, "1m", true));
+        // 1d focus daily lookup is not rank-tiered;
+        // other TFs never background-collect, even
+        // for #1 / watchlist (visible lane only).
+        assert!(bg_collects_rank_tf(300, "1d", false));
+        for tf in ["3m", "15m", "30m", "1h", "4h"] {
+            assert!(!bg_collects_rank_tf(1, tf, false), "{tf}");
+            assert!(!bg_collects_rank_tf(1, tf, true), "{tf}");
+        }
+        assert_eq!(BG_1M_TOP_N, 48);
+        assert_eq!(BG_5M_TOP_N, 100);
+    }
+
+    #[test]
+    fn bg_collect_sets_rise_fall_and_watchlist() {
+        let ranked: Vec<String> =
+            (1..=150).map(|i| format!("C{i}")).collect();
+        let (one, five) = bg_collect_sets(&ranked, &[]);
+        assert_eq!(one.len(), 48);
+        assert_eq!(one.first().map(|s| s.as_str()), Some("C1"));
+        assert_eq!(one.last().map(|s| s.as_str()), Some("C48"));
+        assert_eq!(five.len(), 100);
+        assert_eq!(five.last().map(|s| s.as_str()), Some("C100"));
+        // #49-#100: 5m background, no 1m background.
+        assert!(five.contains(&"C49".to_string()));
+        assert!(!one.contains(&"C49".to_string()));
+        // #101+: in neither set (trigger-only); a
+        // triggered fetch cannot enrol it -- the sets
+        // are a pure function of rank + watchlist.
+        assert!(!one.contains(&"C101".to_string()));
+        assert!(!five.contains(&"C101".to_string()));
+        // Watchlist #140 joins both sets, rank order
+        // kept; unknown watchlist names join neither.
+        let wl = vec!["C140".to_string(), "NOPE".to_string()];
+        let (one, five) = bg_collect_sets(&ranked, &wl);
+        assert_eq!(one.len(), 49);
+        assert_eq!(five.len(), 101);
+        assert_eq!(one.last().map(|s| s.as_str()), Some("C140"));
+        assert!(!one.contains(&"NOPE".to_string()));
+        // Rank movement: C49 rises to #48 (swap with
+        // C48) -> enrols in 1m; C48 falls to #49 ->
+        // drops out of 1m, stays in 5m. C101 rises to
+        // #100 -> enrols in 5m; C100 falls out.
+        let mut moved = ranked.clone();
+        moved.swap(47, 48); // C49 <-> C48
+        moved.swap(99, 100); // C101 <-> C100
+        let (one, five) = bg_collect_sets(&moved, &[]);
+        assert!(one.contains(&"C49".to_string()));
+        assert!(!one.contains(&"C48".to_string()));
+        assert!(five.contains(&"C48".to_string()));
+        assert!(five.contains(&"C101".to_string()));
+        assert!(!five.contains(&"C100".to_string()));
+        assert_eq!(one.len(), 48);
+        assert_eq!(five.len(), 100);
+        // Small universe: everything is top tier.
+        let small: Vec<String> =
+            (1..=10).map(|i| format!("S{i}")).collect();
+        let (one, five) = bg_collect_sets(&small, &[]);
+        assert_eq!(one.len(), 10);
+        assert_eq!(five.len(), 10);
+    }
+
+    #[test]
+    fn history_lane_bands_1m_then_5m_then_other() {
+        // Pump priority inside the 16/s cap (2.10.47):
+        // visible lane first (pump order), then
+        // background 1m top-48, 5m top-100, other.
+        assert!(history_lane_band("1m") < history_lane_band("5m"));
+        assert!(history_lane_band("5m") < history_lane_band("1d"));
+        assert_eq!(history_lane_band("1d"), history_lane_band("15m"));
+    }
+
+    #[test]
     fn candle_weight_budget_math() {
         // Documented weight: 20 + 1 per 60 returned candles.
         assert_eq!(candle_request_weight(3), 21.0);
@@ -548,16 +863,76 @@ mod tests {
         // budget regardless of concurrency; refill reserves the
         // meta share (40 weight per refresh).
         assert_eq!(24.0 * candle_request_weight(60), 504.0);
-        // 99% target: 1188/min = 19.8/sec total; candles get
-        // 19.8 minus the meta share (40 weight per refresh).
-        assert_eq!(HL_WEIGHT_TARGET_PER_MIN, HL_WEIGHT_PER_MIN * 0.99);
-        assert!((candle_budget_refill_per_sec(20) - 17.8).abs() < 1e-9);
-        assert!((candle_budget_refill_per_sec(5) - 11.8).abs() < 1e-9);
-        assert!((candle_budget_refill_per_sec(300) - (19.8 - 40.0 / 300.0)).abs() < 1e-9);
-        // Refill + meta share = 19.8/sec = 99% of 1200/min.
-        assert!((candle_budget_refill_per_sec(20) + 2.0 - 19.8).abs() < 1e-9);
-        assert_eq!(CANDLE_BUDGET_CAPACITY, 1188.0);
-        assert_eq!(CANDLE_BUDGET_HISTORY_RESERVE, 12.0);
+        // 16/s guarantee (2.10.45): Terminal queues at
+        // 16 weight/sec = 960/min (80%); 240/min (20%)
+        // stays guaranteed for HL web/app on the same PC.
+        assert_eq!(HL_QUEUE_WEIGHT_PER_SEC, 16.0);
+        assert_eq!(HL_WEIGHT_TARGET_PER_MIN, 960.0);
+        assert_eq!(HL_WEB_RESERVE_PER_MIN, 240.0);
+        assert_eq!(
+            HL_WEIGHT_TARGET_PER_MIN + HL_WEB_RESERVE_PER_MIN,
+            HL_WEIGHT_PER_MIN
+        );
+        // Bucket refill = 16 minus the meta share
+        // (40 weight per refresh).
+        assert!((candle_budget_refill_per_sec(20) - 14.0).abs() < 1e-9);
+        assert!((candle_budget_refill_per_sec(5) - 8.0).abs() < 1e-9);
+        assert!((candle_budget_refill_per_sec(300) - (16.0 - 40.0 / 300.0)).abs() < 1e-9);
+        // Refill + meta share = 16/sec exactly, never more.
+        assert!((candle_budget_refill_per_sec(20) + 2.0 - 16.0).abs() < 1e-9);
+        assert!((candle_budget_refill_per_sec(5) + 8.0 - 16.0).abs() < 1e-9);
+        // Burst cap: one Wall page (504) + focus fits the
+        // bucket; capacity + overdraft still leaves the
+        // browser >=472 of HL's 1,200.
+        assert_eq!(CANDLE_BUDGET_CAPACITY, 560.0);
+        assert_eq!(CANDLE_BUDGET_INITIAL, 520.0);
+        assert!(504.0 + candle_request_weight(300) <= CANDLE_BUDGET_CAPACITY);
+        assert!(
+            HL_WEIGHT_PER_MIN
+                - (CANDLE_BUDGET_CAPACITY + CANDLE_BUDGET_VISIBLE_OVERDRAFT)
+                >= 472.0
+        );
+        assert_eq!(CANDLE_BUDGET_HISTORY_RESERVE, 84.0);
+        assert_eq!(CANDLE_BUDGET_VISIBLE_OVERDRAFT, 168.0);
+        assert_eq!(CANDLE_BUDGET_DEFICIT_FLOOR, -168.0);
+    }
+
+    #[test]
+    fn queue_guarantee_dispatch_rules() {
+        let w = candle_request_weight(60); // 21
+        // Visible: empty bucket still flies on overdraft
+        // (eight cheap requests), then queues.
+        assert!(visible_dispatch_affordable("15m", 0.0, w));
+        assert!(visible_dispatch_affordable("15m", -147.0, w));
+        assert!(!visible_dispatch_affordable("15m", -148.0, w));
+        assert!(!visible_dispatch_affordable("15m", CANDLE_BUDGET_DEFICIT_FLOOR, w));
+        // Visible 1m is priority, not best-effort: same
+        // bounded-overdraft terms as every other TF.
+        assert!(visible_dispatch_affordable("1m", 0.0, w));
+        assert!(visible_dispatch_affordable("1m", -147.0, w));
+        assert!(!visible_dispatch_affordable("1m", -148.0, w));
+        // Background 1m collection may use the bounded
+        // overdraft (first inside the 16/s cap); other
+        // history + Smart Money: surplus above reserve.
+        assert!(history_dispatch_affordable("1m", 0.0, w));
+        assert!(!history_dispatch_affordable("1m", -148.0, w));
+        assert!(history_dispatch_affordable("5m", 105.0, w));
+        assert!(!history_dispatch_affordable("5m", 104.0, w));
+        assert!(!history_dispatch_affordable("5m", 0.0, w));
+        assert!(smart_poll_affordable(124.0));
+        assert!(!smart_poll_affordable(123.0));
+        // Simulated worst case: bucket full, visible
+        // spends capacity + overdraft, background lanes
+        // are parked long before that.
+        let mut tokens = CANDLE_BUDGET_CAPACITY;
+        let mut spent = 0.0;
+        while visible_dispatch_affordable("15m", tokens, w) {
+            tokens -= w;
+            spent += w;
+        }
+        assert!(spent <= CANDLE_BUDGET_CAPACITY + CANDLE_BUDGET_VISIBLE_OVERDRAFT);
+        assert!(!history_dispatch_affordable("5m", tokens, w));
+        assert!(!smart_poll_affordable(tokens));
     }
 
     #[test]

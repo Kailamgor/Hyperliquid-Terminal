@@ -244,9 +244,10 @@ impl App {
                         let frac = prefetch_frac(
                             self.prefetch_done, self.prefetch_total, pending);
                         // ETA floor (2.10.1): queued weight /
-                        // refill rate. Cold 5m-only backfill
-                        // (2.10.43) is ~8.3k weight at 60
-                        // points, ~8 min at the 99% budget.
+                        // refill rate. Cold backfill (2.10.47
+                        // tiers) is 1m top-48 ~1.1k weight
+                        // first, then 5m top-100 ~2.1k,
+                        // inside the 16 weight/sec cap.
                         let queued_weight: f64 = self.history_queue.iter()
                             .map(|r| candle_request_weight(r.fetch_points))
                             .sum();
@@ -267,8 +268,11 @@ impl App {
                             .desired_width(ui.available_width())
                             .desired_height(6.0));
                     } else if self.prefetch_total > 0 {
+                        // 2.10.45 guarantee, visible: Terminal
+                        // REST queues at max 16 weight/sec,
+                        // HL web/app keeps 240/min headroom.
                         ui.label(RichText::new(
-                            if zh { "DB 就緒" } else { "DB ready" },
+                            if zh { "DB 就緒 · HL保障 16/s" } else { "DB ready · HL cap 16/s" },
                         ).color(pal.muted).size(11.0));
                         ui.add(egui::ProgressBar::new(1.0)
                             .desired_width(ui.available_width())

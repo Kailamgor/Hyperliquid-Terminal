@@ -585,6 +585,13 @@ impl App {
             )
             .show(ctx, |ui| {
                 self.picker_rect = Some(ui.max_rect().expand(12.0));
+                // Market selector on the picker header
+                // (2.10.44): the title alone ("2 Crypto")
+                // was not clickable -- pick HL / Crypto /
+                // xyz / watchlist right here, counts and
+                // all, same row as the List page header.
+                self.ui_market_selector(ui, pal, texts);
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let edit = ui.add_sized(
                         Vec2::new(320.0, 36.0),
