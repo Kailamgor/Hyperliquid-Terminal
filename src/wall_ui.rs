@@ -3,6 +3,17 @@
 
 use crate::*;
 
+/// A fired Wall light ripple (2.10.53): coin, direction,
+/// strength, fire time. Rings run WALL_LIGHT_RIPPLE_MS;
+/// no alert card, no marker beyond the existing 1m%
+/// text + anomaly frame.
+pub(crate) struct ActiveWallLight {
+    pub(crate) coin: String,
+    pub(crate) up: bool,
+    pub(crate) strength: f64,
+    pub(crate) fired_at: Instant,
+}
+
 impl App {
     pub(crate) fn ui_wall(&mut self, ui: &mut egui::Ui, pal: &theme::Palette, texts: &i18n::T) {
         // Mouse wheel over the wall adjusts points (2.9.7):
@@ -168,6 +179,63 @@ impl App {
                 .collect();
             shake_amplitudes(&strengths)
         };
+        // Light ripples (2.10.53): Wall 1m violent cells
+        // pulse their own frame/fill once each -- the light tier
+        // under the Grid Ripple alarm tier. Same 1m trunk
+        // as the shake/glow (zero extra fetch), per-coin
+        // 60s cooldown, at most WALL_LIGHT_MAX_SOURCES
+        // rippling at once, strongest first. Shake
+        // amplitude is untouched: ripple never adds shake.
+        // Preview pin: the anomaly shot hook keeps the
+        // pulse alive (age pinned mid-pulse at draw time).
+        let anomaly_pin =
+            std::env::var("HLTERMINAL_ANOMALY").as_deref() == Ok("1");
+        self.wall_light_ripples.retain(|a| {
+            anomaly_pin
+                || a.fired_at.elapsed()
+                    < Duration::from_millis(WALL_LIGHT_RIPPLE_MS as u64)
+        });
+        {
+            let mut cands: Vec<(String, bool, f64)> = Vec::new();
+            for slot in 0..mode.cells() {
+                let i = range.start + slot;
+                let Some(m) = self.markets.get(i) else { continue };
+                let mv = if std::env::var("HLTERMINAL_ANOMALY").as_deref()
+                    == Ok("1")
+                    && (slot == 1 || slot == 2)
+                {
+                    Some(if slot == 1 { 0.62 } else { -0.55 })
+                } else {
+                    self.ticker_signals.get(&m.coin).map(|s| s.1)
+                };
+                if let Some((up, strength)) = wall_light_ripple(mv) {
+                    cands.push((m.coin.clone(), up, strength));
+                }
+            }
+            cands.sort_by(|a, b| {
+                b.2.partial_cmp(&a.2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.0.cmp(&b.0))
+            });
+            let now = now_ms();
+            for (coin, up, strength) in cands {
+                if self.wall_light_ripples.len() >= WALL_LIGHT_MAX_SOURCES {
+                    break;
+                }
+                if self.wall_light_ripples.iter().any(|a| a.coin == coin) {
+                    continue;
+                }
+                if !self.wall_light_gate.admit(&coin, up, now) {
+                    continue;
+                }
+                self.wall_light_ripples.push(ActiveWallLight {
+                    coin,
+                    up,
+                    strength,
+                    fired_at: Instant::now(),
+                });
+            }
+        }
         let mut clicked: Option<usize> = None;
         let mut copy_coin: Option<String> = None;
         let mut pill_hover: Option<i64> = None;
@@ -286,7 +354,7 @@ impl App {
                     // the 1m anomaly frame on cells 2/3 for shots.
                     if std::env::var("HLTERMINAL_ANOMALY").as_deref() == Ok("1")
                         && (slot == 1 || slot == 2) {
-                        if slot == 1 { 0.42 } else { -0.38 }
+                        if slot == 1 { 0.62 } else { -0.55 }
                     } else {
                         self.ticker_signals.get(&m.coin).map(|s| s.1).unwrap_or(0.0)
                     },
@@ -296,6 +364,23 @@ impl App {
                     badge_triggered,
                     load_label.as_deref(),
                     shake_amps.get(slot).copied().unwrap_or(0.0),
+                    self.wall_light_ripples
+                        .iter()
+                        .find(|a| a.coin == m.coin)
+                        .map(|a| {
+                            // Preview pin: the anomaly shot
+                            // hook holds the ring mid-burst
+                            // so it can be photographed.
+                            let age = if std::env::var("HLTERMINAL_ANOMALY")
+                                .as_deref()
+                                == Ok("1")
+                            {
+                                0.35
+                            } else {
+                                a.fired_at.elapsed().as_secs_f32()
+                            };
+                            (a.up, age, a.strength)
+                        }),
                 );
                 if show_bubble {
                     // Bubble spring age (2.10.50): time

@@ -72,7 +72,16 @@ use hyperliquid_terminal::model::{
     ripple_raffle_weight, ripple_ref_close, ripple_resonance,
     ripple_volatility, click_intent, fmt_vol_share, vol_share_pct,
     shake_amplitudes, shake_strength, ripple_effective_scope,
-    ripple_ref_from_candles,
+    ripple_hover_scope, RIPPLE_SCOPE_STATES,
+    ripple_ref_from_candles, ripple_alarm, ripple_alarm_select,
+    ripple_spark_choice, ripple_spark_label, ripple_spark_with_live,
+    ripple_minute_changes, ripple_per_bar_changes, ripple_top_tier,
+    ripple_cell_layout, ripple_hover_alarm_pair, ripple_alarm_corner,
+    RippleSparkKind, RippleTopTier,
+    wall_light_ripple, RippleAlarm, RippleAlarmGate, RippleAlarmKind,
+    WallLightGate, RippleTier,
+    ALARM_MAX_SOURCES, ALARM_RIPPLE_MS, WALL_LIGHT_MAX_SOURCES,
+    WALL_LIGHT_RIPPLE_MS,
     RippleDir, RippleSort, Vol7, Vol7Kind,
     RIPPLE_HORIZONS_MIN,
 };
@@ -512,12 +521,26 @@ pub(crate) struct App {
     pub(crate) ripple_loaded_key: String,
     pub(crate) ripple_refresh_at: Option<Instant>,
     pub(crate) ripple_rx: Option<Receiver<(String, Vec<ripple_ui::RippleRow>)>>,
-    /// Ripple top scope selector hover dwell (2.10.51):
-    /// (market-state index hovered, since when). Hovering
-    /// a scope cell for 250ms switches to it -- hover to
-    /// control, with a dwell so sweeping across the row
-    /// never flicker-switches.
-    pub(crate) ripple_scope_hover: Option<(usize, Instant)>,
+    /// Grid Ripple alarms (2.10.53): cooldown gate, the
+    /// rippling sources, the latest alert for the card,
+    /// 1s evaluation throttle, and the unseen count for
+    /// the sidebar badge when an alarm fires off-page.
+    pub(crate) ripple_alarm_gate: RippleAlarmGate,
+    pub(crate) ripple_alarms: Vec<ripple_ui::ActiveRippleAlarm>,
+    pub(crate) ripple_last_alarm: Option<ripple_ui::ActiveRippleAlarm>,
+    pub(crate) ripple_alarm_check_at: Option<Instant>,
+    pub(crate) ripple_alarm_unseen: usize,
+    /// Hover+alarm pair stickiness (2.10.56): while a
+    /// fresh alarm floats right of the hover card, the
+    /// pointer travelling onto the pair must not switch
+    /// the hovered cell underneath it (the pair would
+    /// jump away from the click). (pool idx, cell rect,
+    /// pair union rect) of the last drawn pair.
+    pub(crate) ripple_pair_sticky: Option<(usize, egui::Rect, egui::Rect)>,
+    /// Wall 1m light ripples (2.10.53): cooldown gate +
+    /// currently rippling cells. No alert card, ever.
+    pub(crate) wall_light_gate: WallLightGate,
+    pub(crate) wall_light_ripples: Vec<wall_ui::ActiveWallLight>,
 }
 
 

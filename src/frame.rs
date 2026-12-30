@@ -39,6 +39,7 @@ impl eframe::App for App {
         if self.frame_anim_or_mini(ctx, &pal, &texts, live, frame_start) {
             return;
         }
+        self.poll_ripple_alarms();
         self.frame_title_ticker(ctx, &pal, &texts);
         self.frame_sidebar(ctx, &pal, &texts, live);
         self.frame_header(ctx, &pal, &texts, live);

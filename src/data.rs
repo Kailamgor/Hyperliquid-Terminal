@@ -225,6 +225,41 @@ impl App {
         focus: bool,
         history: bool,
     ) {
+        self.queue_candles_fetch_ripple(coin, tf, points, fetch_points, focus, history, false)
+    }
+
+    /// Grid Ripple pool 1m fill (2.10.55): last-hour chart
+    /// bars for pool coins outside the 1m top-48 background
+    /// tier. History lane only (surplus above the reserve,
+    /// screen lane never touched, 16 weight/s cap and the
+    /// HL-web reserve unchanged); exempt from the rank-tier
+    /// prune because the pool itself is the bound (top 100
+    /// by 7-day volume). One 60-bar fetch is 21 weight;
+    /// warm DB coverage fetches only the stale tail.
+    pub(crate) fn queue_ripple_1m_fill(&mut self, coin: &str) {
+        let points = 60usize;
+        let (covered, latest) = self.db.candle_coverage(coin, "1m", points * 9 / 10);
+        let fetch = history_fetch_points(
+            covered,
+            (latest > 0).then_some(latest),
+            points,
+            "1m",
+            now_ms(),
+        );
+        self.queue_candles_fetch_ripple(coin, "1m", points, fetch, false, true, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn queue_candles_fetch_ripple(
+        &mut self,
+        coin: &str,
+        tf: &str,
+        points: usize,
+        fetch_points: usize,
+        focus: bool,
+        history: bool,
+        ripple: bool,
+    ) {
         if history && !db_background_collects_tf(tf) {
             return;
         }
@@ -238,6 +273,7 @@ impl App {
             fetch_points: fetch_points.clamp(1, points.max(1)),
             focus,
             history,
+            ripple,
         };
         if self.candle_in_flight_set.contains(&req.key()) {
             return;
@@ -369,7 +405,11 @@ impl App {
             let rank = self.combined_rank(&req.coin).unwrap_or(0);
             let watched =
                 self.settings.watchlist.iter().any(|w| w == &req.coin);
-            if bg_collects_rank_tf(rank, &req.tf, watched) {
+            // Grid Ripple 1m fill (2.10.55) is exempt: the
+            // pool (7d-volume top 100) is wider than the 1m
+            // top-48 background tier; it still rides the
+            // surplus history lane only.
+            if req.ripple || bg_collects_rank_tf(rank, &req.tf, watched) {
                 kept.push(req);
             } else {
                 self.history_queued.remove(&req.key());
@@ -763,6 +803,7 @@ impl App {
                     fetch_points: req.fetch_points,
                     focus: req.focus,
                     history: req.history,
+                    ripple: req.ripple,
                     result,
                 });
             });

@@ -36,8 +36,15 @@ impl App {
                     .and_then(|v| v.parse::<u128>().ok())
                     .map(|ms| process_elapsed_ms() >= ms)
                     .unwrap_or(true);
+                // Preview hook: HLTERMINAL_SHOT_FRAMES=N
+                // lowers the offline frame gate so short
+                // effects (alarm rings, 3.6s) can be caught
+                // mid-burst instead of after they finish.
+                let shot_frames = env_override("SHOT_FRAMES")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(90);
                 let ready = if offline {
-                    self.frames > 90
+                    self.frames > shot_frames
                         && (!self.markets.is_empty() || self.view == View::Settings)
                 } else if self.mini {
                     live && !self.markets.is_empty() && self.frames > 90

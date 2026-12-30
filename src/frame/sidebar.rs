@@ -136,6 +136,28 @@ impl App {
                     };
                     let (c, r, dragged, stopped, pointer) =
                         nav_item(ui, icon, label, sub.as_deref(), active, pal, false);
+                    // Alarm badge (2.10.53): unseen Grid
+                    // Ripple alarms count on the Ripple row
+                    // only -- the sole off-page trace, no
+                    // popup. Clears on entering the page.
+                    if matches!(item, SidebarItem::Ripple)
+                        && self.ripple_alarm_unseen > 0
+                        && self.view != View::Ripple
+                    {
+                        let bp = ui.painter_at(r);
+                        let badge = Rect::from_center_size(
+                            Pos2::new(r.right() - 18.0, r.center().y),
+                            Vec2::new(22.0, 18.0),
+                        );
+                        bp.rect_filled(badge, 8.0, pal.down);
+                        bp.text(
+                            badge.center(),
+                            egui::Align2::CENTER_CENTER,
+                            format!("{}", self.ripple_alarm_unseen.min(9)),
+                            egui::FontId::proportional(11.5),
+                            egui::Color32::WHITE,
+                        );
+                    }
                     if active { fx_active_rect = Some(r); }
                     self.sidebar_item_rects.push(r);
                     if dragged {

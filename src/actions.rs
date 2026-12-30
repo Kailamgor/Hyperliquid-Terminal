@@ -1213,7 +1213,7 @@ impl App {
                         }
                     }
                 }
-                Msg::Candles { gen, coin, tf, points, fetch_points, focus, history, result } => {
+                Msg::Candles { gen, coin, tf, points, fetch_points, focus, history, ripple, result } => {
                     self.candle_in_flight = self.candle_in_flight.saturating_sub(1);
                     if history {
                         self.history_in_flight = self.history_in_flight.saturating_sub(1);
@@ -1227,6 +1227,7 @@ impl App {
                         fetch_points,
                         focus,
                         history,
+                        ripple,
                     };
                     self.candle_in_flight_set.remove(&req.key());
                     // 429 (2.9.7): start/extend the global cooldown

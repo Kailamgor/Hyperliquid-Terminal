@@ -365,25 +365,6 @@ pub fn ripple_raffle_pick(weights: &[f64], u: f64) -> Option<usize> {
     Some(weights.len() - 1)
 }
 
-/// Ripple ring phase: deterministic expanding rings from
-/// the strongest cell. Returns (radius_frac, alpha) pairs
-/// for `rings` rings at time `t_secs`; radius grows
-/// 0..1 over one period, alpha fades to 0 at the edge.
-/// Pure function of time -- no particle state, and the
-/// page only repaints while it is on screen.
-pub fn ripple_rings(t_secs: f64, rings: usize) -> Vec<(f32, f32)> {
-    const PERIOD: f64 = 2.8;
-    (0..rings)
-        .map(|i| {
-            let phase = ((t_secs / PERIOD) + i as f64 / rings.max(1) as f64).fract();
-            let radius = phase as f32;
-            // Fade in fast, out slow; never a hard blink.
-            let alpha = ((phase * 6.0).min(1.0) * (1.0 - phase).powf(1.4)) as f32;
-            (radius, alpha.clamp(0.0, 1.0))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,24 +606,6 @@ mod tests {
         assert_eq!(ripple_raffle_pick(&[], 0.5), None);
     }
 
-    #[test]
-    fn ripple_rings_are_deterministic_and_fade() {
-        let a = ripple_rings(1.234, 3);
-        let b = ripple_rings(1.234, 3);
-        assert_eq!(a, b);
-        for (radius, alpha) in &a {
-            assert!(*radius >= 0.0 && *radius < 1.0);
-            assert!(*alpha >= 0.0 && *alpha <= 1.0);
-        }
-        // One period later the pattern repeats exactly.
-        let c = ripple_rings(1.234 + 2.8, 3);
-        for ((r1, a1), (r2, a2)) in a.iter().zip(c.iter()) {
-            assert!((r1 - r2).abs() < 1e-6);
-            assert!((a1 - a2).abs() < 1e-6);
-        }
-        // Rings are phase-spread, not stacked.
-        assert!(a[0].0 != a[1].0 && a[1].0 != a[2].0);
-    }
 }
 
 /// Violent-move shake (2.10.51, Yip: 有劇烈波動就震動 /
@@ -772,6 +735,23 @@ pub fn ripple_effective_scope(scope: Scope, watch: bool) -> (Scope, bool) {
 /// design on this page only.
 pub const RIPPLE_SCOPE_STATES: [usize; 3] = [1, 2, 3];
 
+/// Hover switch rule (2.10.52, Yip: 用回hover, pinned on
+/// the 3 xyz cell): hovering a scope cell switches to it
+/// immediately on entry -- no dwell, no click. The
+/// 2.10.51 250ms dwell read as click-to-switch in use.
+/// Hovering the active cell, hovering nothing, or a
+/// state this page does not offer (0 = HL combined)
+/// switches nothing. Click / 2/3/4 keys / hover wheel
+/// keep working exactly as before.
+pub fn ripple_hover_scope(cur: usize, hovered: Option<usize>) -> Option<usize> {
+    match hovered {
+        Some(state) if state != cur && RIPPLE_SCOPE_STATES.contains(&state) => {
+            Some(state)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod scope_tests {
     use super::*;
@@ -796,6 +776,18 @@ mod scope_tests {
         );
         assert_eq!(RIPPLE_SCOPE_STATES, [1, 2, 3]);
         assert!(!RIPPLE_SCOPE_STATES.contains(&0));
+    }
+
+    #[test]
+    fn ripple_hover_switches_on_entry_no_dwell() {
+        // Hovering another cell switches at once (2.10.52).
+        assert_eq!(ripple_hover_scope(1, Some(2)), Some(2));
+        assert_eq!(ripple_hover_scope(2, Some(3)), Some(3));
+        assert_eq!(ripple_hover_scope(3, Some(1)), Some(1));
+        // Active cell / no hover / HL combined: no switch.
+        assert_eq!(ripple_hover_scope(1, Some(1)), None);
+        assert_eq!(ripple_hover_scope(2, None), None);
+        assert_eq!(ripple_hover_scope(1, Some(0)), None);
     }
 }
 
@@ -859,5 +851,1205 @@ mod ref_candle_tests {
             Some(103.0)
         );
         assert_eq!(ripple_ref_from_candles(&[], now, 5), None);
+    }
+}
+
+/// Short-horizon opportunity alarms (2.10.53, Yip:
+/// grip ripple 的 1h 內有順勢 反向劇烈波動 等類似的
+/// 就出警報觸發 ripple / 是短線 1-4h 內有交易機會
+/// 的提示): classification + cooldown for violent moves
+/// inside the last hour, read as a short-term (1-4h)
+/// opportunity hint -- never an entry signal, never a
+/// promise that an opportunity exists, no entry price /
+/// stop / size anywhere. Pure logic over the existing
+/// 5m/15m/1h/4h changes; zero extra fetch.
+///
+/// "Violent" reuses the shake line exactly: a horizon is
+/// violent at SHAKE_RATIO (1.5x) its sqrt(minutes)-scaled
+/// anomaly threshold (5m >= ~1.01%, 15m >= ~1.74%,
+/// 1h >= ~3.49%). The 1h change is the trend reference:
+/// |1h| >= ALARM_TREND_MIN_PCT reads as a trend, flatter
+/// than that the hour has no direction to follow or fight.
+/// All thresholds uncalibrated, labelled as such in the UI.
+pub const ALARM_TREND_MIN_PCT: f64 = 0.30;
+/// Same coin + same kind + same direction re-alerts at
+/// most once per cooldown. 15 minutes fits the 1-4h
+/// horizon: this is a short-term hint, not a tick alarm,
+/// so one wave must not re-fire on every refresh.
+pub const ALARM_COOLDOWN_MS: i64 = 15 * 60_000;
+/// A direction flip / kind change, or a strength
+/// escalation of ALARM_ESCALATION_FACTOR, may re-alert
+/// sooner -- but never inside this floor, so chop around
+/// the line cannot spam either.
+pub const ALARM_ESCALATION_MIN_MS: i64 = 5 * 60_000;
+pub const ALARM_ESCALATION_FACTOR: f64 = 1.5;
+/// At most this many alarm ripples animate at once (the
+/// strongest); further candidates wait for a free slot
+/// instead of lighting up the whole grid at once.
+pub const ALARM_MAX_SOURCES: usize = 3;
+/// How long a fired alarm's cell wave runs (two waves,
+/// see RippleTierSpec). The alert card stays readable
+/// longer; the wave does not.
+pub const ALARM_RIPPLE_MS: i64 = 3_600;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RippleAlarmKind {
+    /// Short horizon violent in the 1h trend direction:
+    /// short-term continuation hint along the trend.
+    Trend,
+    /// Short horizon violent against the 1h trend:
+    /// short-term rebound / pullback hint against it.
+    Counter,
+    /// Short horizon violent while the 1h is flat
+    /// (|1h| < trend line): a breakout from a quiet hour.
+    Breakout,
+    /// All four horizons resonate and at least one of
+    /// 5m/15m/1h is violent: aligned violent move.
+    Resonance,
+    /// The 1h itself is violent but no short horizon is:
+    /// an extreme hour with no fresh short push yet.
+    HourExtreme,
+}
+
+impl RippleAlarmKind {
+    /// Tie-break priority when strengths are equal:
+    /// aligned resonance first, then the reversal read
+    /// (counter), then continuation, breakout, hour-only.
+    pub fn priority(self) -> u8 {
+        match self {
+            RippleAlarmKind::Resonance => 4,
+            RippleAlarmKind::Counter => 3,
+            RippleAlarmKind::Trend => 2,
+            RippleAlarmKind::Breakout => 1,
+            RippleAlarmKind::HourExtreme => 0,
+        }
+    }
+}
+
+/// One classified alarm candidate. `up` is the violent
+/// move's direction (the short push, or the hour for
+/// HourExtreme); `strength` is the strongest violent
+/// horizon's ratio to its anomaly line (>= SHAKE_RATIO);
+/// `trigger_horizon` indexes RIPPLE_HORIZONS_MIN.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RippleAlarm {
+    pub kind: RippleAlarmKind,
+    pub up: bool,
+    pub strength: f64,
+    pub trigger_horizon: usize,
+}
+
+fn alarm_ratio(horizon: usize, pct: f64) -> f64 {
+    let thr = ANOMALY_MOVE_PCT as f64
+        * (RIPPLE_HORIZONS_MIN[horizon] as f64).sqrt();
+    if thr > 0.0 { pct.abs() / thr } else { 0.0 }
+}
+
+fn alarm_violent(ratio: f64) -> bool {
+    // Same f32-constant tolerance as shake_amplitude.
+    ratio >= SHAKE_RATIO - 1e-6
+}
+
+/// Classify one coin's horizon changes. The 1h change is
+/// required: without it trend/counter cannot be told
+/// apart, so missing 1h data never alarms (no fake
+/// alerts from partial history). Missing short horizons
+/// only remove those triggers; a violent 1h alone still
+/// classifies as HourExtreme.
+pub fn ripple_alarm(changes: &[Option<f64>; 4]) -> Option<RippleAlarm> {
+    let hour = changes[2]?;
+    let hour_ratio = alarm_ratio(2, hour);
+    // Strongest violent short horizon (5m / 15m), if any.
+    let mut short: Option<(usize, f64, f64)> = None; // (h, pct, ratio)
+    for h in 0..2usize {
+        if let Some(v) = changes[h] {
+            let ratio = alarm_ratio(h, v);
+            if alarm_violent(ratio)
+                && short.map(|(_, _, r)| ratio > r).unwrap_or(true)
+            {
+                short = Some((h, v, ratio));
+            }
+        }
+    }
+    // Resonance first: four aligned horizons with a
+    // violent push inside the hour is its own read, not
+    // just "trend".
+    if let Some(up) = ripple_resonance(changes) {
+        let mut best: Option<(usize, f64)> = None;
+        for h in 0..3usize {
+            if let Some(v) = changes[h] {
+                let ratio = alarm_ratio(h, v);
+                if alarm_violent(ratio)
+                    && best.map(|(_, r)| ratio > r).unwrap_or(true)
+                {
+                    best = Some((h, ratio));
+                }
+            }
+        }
+        if let Some((h, ratio)) = best {
+            return Some(RippleAlarm {
+                kind: RippleAlarmKind::Resonance,
+                up,
+                strength: ratio,
+                trigger_horizon: h,
+            });
+        }
+    }
+    if let Some((h, v, ratio)) = short {
+        let up = v > 0.0;
+        let kind = if hour.abs() < ALARM_TREND_MIN_PCT {
+            RippleAlarmKind::Breakout
+        } else if (hour > 0.0) == up {
+            RippleAlarmKind::Trend
+        } else {
+            RippleAlarmKind::Counter
+        };
+        return Some(RippleAlarm {
+            kind,
+            up,
+            strength: ratio,
+            trigger_horizon: h,
+        });
+    }
+    if alarm_violent(hour_ratio) {
+        return Some(RippleAlarm {
+            kind: RippleAlarmKind::HourExtreme,
+            up: hour > 0.0,
+            strength: hour_ratio,
+            trigger_horizon: 2,
+        });
+    }
+    None
+}
+
+/// Order alarm candidates strongest-first (kind priority
+/// breaks ties, pool index last) and cap the count, so a
+/// market-wide move shows the strongest few ripples, not
+/// a grid full of rings. Input is (pool index, alarm);
+/// output is pool indices in firing order.
+pub fn ripple_alarm_select(
+    candidates: &[(usize, RippleAlarm)],
+    max: usize,
+) -> Vec<usize> {
+    let mut ranked: Vec<&(usize, RippleAlarm)> = candidates.iter().collect();
+    ranked.sort_by(|a, b| {
+        b.1.strength
+            .partial_cmp(&a.1.strength)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(b.1.kind.priority().cmp(&a.1.kind.priority()))
+            .then(a.0.cmp(&b.0))
+    });
+    ranked.iter().take(max).map(|c| c.0).collect()
+}
+
+/// Per-coin cooldown / dedup gate. Time is passed in
+/// (epoch ms) so the logic is pure and testable; the UI
+/// owns the clock. A rejected candidate does not move
+/// the recorded fire time -- the cooldown runs from the
+/// alert the user actually saw, never slides forward on
+/// every refresh and starves the next real alert.
+#[derive(Default)]
+pub struct RippleAlarmGate {
+    last: std::collections::HashMap<String, (RippleAlarmKind, bool, i64, f64)>,
+}
+
+impl RippleAlarmGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Decide whether `alarm` for `coin` may fire at
+    /// `now_ms`; records the fire when admitted.
+    pub fn admit(&mut self, coin: &str, alarm: &RippleAlarm, now_ms: i64) -> bool {
+        // Keep the map bounded over a long session: entries
+        // far past any cooldown carry no information.
+        if self.last.len() > 512 {
+            self.last
+                .retain(|_, (_, _, at, _)| now_ms - *at < ALARM_COOLDOWN_MS * 4);
+        }
+        let fire = match self.last.get(coin) {
+            None => true,
+            Some(&(kind, up, at, strength)) => {
+                let age = now_ms - at;
+                if kind == alarm.kind && up == alarm.up {
+                    age >= ALARM_COOLDOWN_MS
+                        || (age >= ALARM_ESCALATION_MIN_MS
+                            && alarm.strength
+                                >= strength * ALARM_ESCALATION_FACTOR)
+                } else {
+                    // Flip / kind change is a new read, but
+                    // chop inside the floor stays silent.
+                    age >= ALARM_ESCALATION_MIN_MS
+                }
+            }
+        };
+        if fire {
+            self.last.insert(
+                coin.to_string(),
+                (alarm.kind, alarm.up, now_ms, alarm.strength),
+            );
+        }
+        fire
+    }
+}
+
+/// Whether a fired alarm's ripple rings are still
+/// running at `now_ms`.
+pub fn ripple_alarm_rippling(fired_ms: i64, now_ms: i64) -> bool {
+    let age = now_ms - fired_ms;
+    (0..ALARM_RIPPLE_MS).contains(&age)
+}
+
+#[cfg(test)]
+mod alarm_tests {
+    use super::*;
+
+    // Violent lines: 5m ~1.01%, 15m ~1.74%, 1h ~3.49%.
+
+    #[test]
+    fn trend_violent_same_direction_as_hour() {
+        // 1h up trend, fresh 5m violent push up (4h the
+        // other way, so this is trend, not resonance).
+        let a = ripple_alarm(&[Some(1.3), Some(0.8), Some(2.2), Some(-1.0)])
+            .expect("trend alarm");
+        assert_eq!(a.kind, RippleAlarmKind::Trend);
+        assert!(a.up);
+        assert_eq!(a.trigger_horizon, 0);
+        assert!(a.strength >= SHAKE_RATIO);
+        // Down version: 15m violent down inside a down hour.
+        let a = ripple_alarm(&[Some(-0.4), Some(-2.1), Some(-2.6), Some(0.8)])
+            .expect("trend down alarm");
+        assert_eq!(a.kind, RippleAlarmKind::Trend);
+        assert!(!a.up);
+        assert_eq!(a.trigger_horizon, 1);
+    }
+
+    #[test]
+    fn counter_violent_against_hour() {
+        // 1h up, 5m violent down: pullback read.
+        let a = ripple_alarm(&[Some(-1.4), Some(-0.9), Some(2.2), Some(3.0)])
+            .expect("counter alarm");
+        assert_eq!(a.kind, RippleAlarmKind::Counter);
+        assert!(!a.up);
+        // 1h down, 15m violent up: rebound read.
+        let a = ripple_alarm(&[Some(0.3), Some(2.0), Some(-1.8), Some(-2.0)])
+            .expect("counter up alarm");
+        assert_eq!(a.kind, RippleAlarmKind::Counter);
+        assert!(a.up);
+    }
+
+    #[test]
+    fn breakout_resonance_and_hour_extreme() {
+        // Flat hour, violent 5m: breakout, not trend.
+        let a = ripple_alarm(&[Some(1.2), Some(0.5), Some(0.1), Some(-0.4)])
+            .expect("breakout alarm");
+        assert_eq!(a.kind, RippleAlarmKind::Breakout);
+        assert!(a.up);
+        // Four aligned + violent short: resonance wins
+        // over plain trend.
+        let a = ripple_alarm(&[Some(1.3), Some(2.0), Some(3.8), Some(5.0)])
+            .expect("resonance alarm");
+        assert_eq!(a.kind, RippleAlarmKind::Resonance);
+        assert!(a.up);
+        // Violent 1h, quiet shorts: hour extreme only.
+        let a = ripple_alarm(&[Some(0.2), Some(0.6), Some(-3.8), Some(-4.0)])
+            .expect("hour extreme alarm");
+        assert_eq!(a.kind, RippleAlarmKind::HourExtreme);
+        assert!(!a.up);
+        assert_eq!(a.trigger_horizon, 2);
+    }
+
+    #[test]
+    fn not_violent_enough_never_alarms() {
+        // Every horizon moving, none violent: silent.
+        assert_eq!(
+            ripple_alarm(&[Some(0.9), Some(1.5), Some(3.0), Some(6.0)]),
+            None
+        );
+        // Resonance without a violent push is a frame,
+        // not an alarm.
+        assert_eq!(
+            ripple_alarm(&[Some(0.2), Some(0.4), Some(0.9), Some(1.5)]),
+            None
+        );
+        assert_eq!(ripple_alarm(&[Some(0.0); 4]), None);
+    }
+
+    #[test]
+    fn missing_data_never_alarms() {
+        // No 1h reference: trend/counter cannot be told
+        // apart, so even a huge 5m stays silent.
+        assert_eq!(
+            ripple_alarm(&[Some(3.0), Some(4.0), None, Some(5.0)]),
+            None
+        );
+        assert_eq!(ripple_alarm(&[None; 4]), None);
+        // Shorts missing but 1h violent: hour extreme is
+        // still an honest read.
+        let a = ripple_alarm(&[None, None, Some(4.0), None])
+            .expect("hour extreme from 1h alone");
+        assert_eq!(a.kind, RippleAlarmKind::HourExtreme);
+        // One short present is enough to classify.
+        let a = ripple_alarm(&[None, Some(-2.0), Some(1.5), None])
+            .expect("counter from 15m alone");
+        assert_eq!(a.kind, RippleAlarmKind::Counter);
+    }
+
+    fn alarm(kind: RippleAlarmKind, up: bool, strength: f64) -> RippleAlarm {
+        RippleAlarm { kind, up, strength, trigger_horizon: 0 }
+    }
+
+    #[test]
+    fn cooldown_dedups_same_wave() {
+        let mut gate = RippleAlarmGate::new();
+        let a = alarm(RippleAlarmKind::Trend, true, 2.0);
+        assert!(gate.admit("BTC", &a, 0));
+        // Same wave on later refreshes: silent, and the
+        // rejections do not slide the cooldown forward.
+        assert!(!gate.admit("BTC", &a, 60_000));
+        assert!(!gate.admit("BTC", &a, ALARM_COOLDOWN_MS - 1));
+        assert!(gate.admit("BTC", &a, ALARM_COOLDOWN_MS));
+        // Another coin is independent.
+        assert!(gate.admit("ETH", &a, 60_000));
+    }
+
+    #[test]
+    fn escalation_and_flip_realert_after_floor() {
+        let mut gate = RippleAlarmGate::new();
+        let a = alarm(RippleAlarmKind::Trend, true, 2.0);
+        assert!(gate.admit("BTC", &a, 0));
+        // Stronger but inside the 5m floor: still silent.
+        let big = alarm(RippleAlarmKind::Trend, true, 3.5);
+        assert!(!gate.admit("BTC", &big, ALARM_ESCALATION_MIN_MS - 1));
+        // 1.5x escalation after the floor re-alerts.
+        assert!(gate.admit("BTC", &big, ALARM_ESCALATION_MIN_MS));
+        // A flip is a new read after the floor...
+        let flip = alarm(RippleAlarmKind::Counter, false, 2.0);
+        assert!(!gate.admit(
+            "BTC",
+            &flip,
+            ALARM_ESCALATION_MIN_MS + ALARM_ESCALATION_MIN_MS - 1
+        ));
+        assert!(gate.admit(
+            "BTC",
+            &flip,
+            ALARM_ESCALATION_MIN_MS + ALARM_ESCALATION_MIN_MS
+        ));
+        // Modest strengthening (under 1.5x) waits for the
+        // full cooldown.
+        let mut gate = RippleAlarmGate::new();
+        assert!(gate.admit("SOL", &a, 0));
+        let mild = alarm(RippleAlarmKind::Trend, true, 2.5);
+        assert!(!gate.admit("SOL", &mild, ALARM_ESCALATION_MIN_MS));
+        assert!(gate.admit("SOL", &mild, ALARM_COOLDOWN_MS));
+    }
+
+    #[test]
+    fn select_caps_at_strongest_with_priority_ties() {
+        let cands = vec![
+            (0, alarm(RippleAlarmKind::Trend, true, 2.0)),
+            (1, alarm(RippleAlarmKind::Counter, false, 3.0)),
+            (2, alarm(RippleAlarmKind::Resonance, true, 2.0)),
+            (3, alarm(RippleAlarmKind::Breakout, true, 4.0)),
+            (4, alarm(RippleAlarmKind::HourExtreme, true, 1.6)),
+        ];
+        // Strongest first; the 2.0 tie goes to resonance
+        // over trend; capped at ALARM_MAX_SOURCES.
+        assert_eq!(
+            ripple_alarm_select(&cands, ALARM_MAX_SOURCES),
+            [3, 1, 2]
+        );
+        assert!(ripple_alarm_select(&[], 3).is_empty());
+    }
+
+    #[test]
+    fn ripple_window_is_bounded() {
+        assert!(ripple_alarm_rippling(1_000, 1_000));
+        assert!(ripple_alarm_rippling(1_000, 1_000 + ALARM_RIPPLE_MS - 1));
+        assert!(!ripple_alarm_rippling(1_000, 1_000 + ALARM_RIPPLE_MS));
+        assert!(!ripple_alarm_rippling(1_000, 999));
+    }
+}
+
+/// Two ripple tiers (2.10.53 tiers, 2.10.54 cell-wave
+/// drawing, Yip: 不是這種 事grip ripple uiux 裡面看):
+/// Wall 1m violent = light tier (instant-move nudge, no
+/// alert card); Grid Ripple 1h trend/counter violent =
+/// alarm tier (short-term 1-4h opportunity hint, alert
+/// card + cell marker).
+///
+/// The ripple is a wave travelling through the GRID
+/// itself, never circles drawn over the cells: the
+/// source cell lights first (semantic frame glow + pale
+/// fill pulse, radius 8 on the cell rect), then each
+/// Chebyshev ring of neighbours lights after
+/// `ring_delay_ms`, weaker per ring, and fades. Only
+/// the frame and the fill move -- text and numbers stay
+/// fully readable for the whole wave (effects never
+/// cover data; the frame is one concept).
+///
+/// The tiers are separated by a hard gap on every visual
+/// dimension -- spread rings, waves, duration, frame
+/// width, peak alpha -- so they read apart at a glance,
+/// in a screenshot, and without relying on colour
+/// alone. Within a tier the peak alpha scales a little
+/// with strength, capped so the light tier can never
+/// grow into the alarm tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RippleTier {
+    Light,
+    Alarm,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RippleTierSpec {
+    /// Chebyshev rings of neighbours the wave reaches
+    /// beyond the source cell. Light: 0 (own cell only,
+    /// never spreads). Alarm: 2.
+    pub spread_rings: usize,
+    /// Delay before each successive ring lights.
+    pub ring_delay_ms: i64,
+    /// Total wave run time, all waves included.
+    pub duration_ms: i64,
+    pub waves: usize,
+    /// Source-cell frame width at peak, px.
+    pub border_px: f32,
+    /// Peak frame alpha at the source, 0..=255.
+    pub border_alpha: f32,
+    /// Peak fill (pale tint) alpha at the source.
+    pub fill_alpha: f32,
+    /// Whether this tier carries alert information
+    /// (card + cell marker). Light: no. Alarm: yes.
+    pub alert_info: bool,
+}
+
+pub fn ripple_tier_spec(tier: RippleTier) -> RippleTierSpec {
+    match tier {
+        // Own cell only: one soft frame/fill pulse inside
+        // a second, no spread, no alert info -- a nudge.
+        RippleTier::Light => RippleTierSpec {
+            spread_rings: 0,
+            ring_delay_ms: 0,
+            duration_ms: WALL_LIGHT_RIPPLE_MS,
+            waves: 1,
+            border_px: 1.5,
+            border_alpha: 110.0,
+            fill_alpha: 26.0,
+            alert_info: false,
+        },
+        // Source lights strongest and longest, then two
+        // neighbour rings light in turn, two waves over
+        // ~3.6s, with the alert card + cell marker.
+        RippleTier::Alarm => RippleTierSpec {
+            spread_rings: 2,
+            ring_delay_ms: 220,
+            duration_ms: ALARM_RIPPLE_MS,
+            waves: 2,
+            border_px: 2.6,
+            border_alpha: 210.0,
+            fill_alpha: 52.0,
+            alert_info: true,
+        },
+    }
+}
+
+/// Strength scaling inside a tier: (border_alpha,
+/// fill_alpha) peaks at the source cell for a violent
+/// strength (>= SHAKE_RATIO). Both capped per tier with
+/// a hard gap between tiers -- light max border alpha
+/// 110 / fill 26 stays under alarm min 168 / 41.6.
+pub fn ripple_tier_peak(tier: RippleTier, strength: f64) -> (f32, f32) {
+    let spec = ripple_tier_spec(tier);
+    // 0 at the violent line, 1 at 3x the anomaly line.
+    let t = ((strength - SHAKE_RATIO) / (3.0 - SHAKE_RATIO)).clamp(0.0, 1.0) as f32;
+    match tier {
+        RippleTier::Light => (
+            spec.border_alpha * (0.7 + 0.3 * t),
+            spec.fill_alpha * (0.7 + 0.3 * t),
+        ),
+        RippleTier::Alarm => (
+            spec.border_alpha * (0.8 + 0.2 * t),
+            spec.fill_alpha * (0.8 + 0.2 * t),
+        ),
+    }
+}
+
+/// Cell-wave intensity 0..=1 for one cell at Chebyshev
+/// `distance` from the source, `age_ms` after the
+/// trigger fired. Pure function of time -- no state.
+///
+/// Each wave lights the source first, then ring d after
+/// d * ring_delay_ms. A cell's pulse attacks fast
+/// (smoothstep over the first 18%), then decays
+/// ease-out; the source pulse runs longer and every
+/// ring out is weaker (1.0 / 0.62 / 0.38), so the
+/// source stays the strongest, longest-lit cell and
+/// the wave visibly travels outward. The second alarm
+/// wave lands softer (0.7x). Cells beyond spread_rings
+/// never light -- the light tier (spread 0) can never
+/// touch a neighbour.
+pub fn ripple_cell_intensity(tier: RippleTier, age_ms: f32, distance: usize) -> f32 {
+    let spec = ripple_tier_spec(tier);
+    if distance > spec.spread_rings || age_ms < 0.0 || age_ms >= spec.duration_ms as f32 {
+        return 0.0;
+    }
+    let wave_len = spec.duration_ms as f32 / spec.waves.max(1) as f32;
+    // Pulse length: source holds longest; neighbours
+    // flash and fade inside the wave. Light tier's one
+    // pulse spans its whole (single-wave) duration.
+    let pulse_ms = match tier {
+        RippleTier::Light => wave_len,
+        RippleTier::Alarm => {
+            if distance == 0 {
+                wave_len * 0.78
+            } else {
+                wave_len * 0.52
+            }
+        }
+    };
+    let ring_gain = match distance {
+        0 => 1.0,
+        1 => 0.62,
+        _ => 0.38,
+    };
+    let mut best = 0.0f32;
+    for w in 0..spec.waves {
+        let start = w as f32 * wave_len + distance as f32 * spec.ring_delay_ms as f32;
+        let local = age_ms - start;
+        if local < 0.0 || local >= pulse_ms {
+            continue;
+        }
+        let u = local / pulse_ms;
+        let attack = (u / 0.18).clamp(0.0, 1.0);
+        let attack = attack * attack * (3.0 - 2.0 * attack);
+        let decay = (1.0 - u).powf(1.35);
+        let wave_gain = if w == 0 { 1.0 } else { 0.7 };
+        best = best.max(attack * decay * ring_gain * wave_gain);
+    }
+    best.clamp(0.0, 1.0)
+}
+
+/// Wall light ripple (2.10.53): the existing Wall 1m
+/// violent line unchanged -- |1m| >= 0.45% (1.5x the
+/// 0.30% anomaly line, the shake trigger). The 1m%
+/// text, anomaly glow frame and violent shake all stay
+/// exactly as 2.10.52; this only adds the light pulse.
+/// Missing 1m signal (None) never triggers.
+pub const WALL_LIGHT_COOLDOWN_MS: i64 = 60_000;
+pub const WALL_LIGHT_FLIP_MIN_MS: i64 = 20_000;
+pub const WALL_LIGHT_MAX_SOURCES: usize = 3;
+pub const WALL_LIGHT_RIPPLE_MS: i64 = 900;
+
+pub fn wall_light_ripple(move_1m_pct: Option<f32>) -> Option<(bool, f64)> {
+    let mv = move_1m_pct? as f64;
+    let strength = shake_strength(&[(1, mv)]);
+    if alarm_violent(strength) {
+        Some((mv > 0.0, strength))
+    } else {
+        None
+    }
+}
+
+/// Per-coin light-ripple cooldown: same direction at
+/// most once a minute (the 1m window itself), a flip
+/// after a 20s floor. Rejections do not slide the
+/// recorded fire time, same rule as the alarm gate.
+#[derive(Default)]
+pub struct WallLightGate {
+    last: std::collections::HashMap<String, (bool, i64)>,
+}
+
+impl WallLightGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn admit(&mut self, coin: &str, up: bool, now_ms: i64) -> bool {
+        if self.last.len() > 512 {
+            self.last
+                .retain(|_, (_, at)| now_ms - *at < WALL_LIGHT_COOLDOWN_MS * 4);
+        }
+        let fire = match self.last.get(coin) {
+            None => true,
+            Some(&(last_up, at)) => {
+                let age = now_ms - at;
+                if last_up == up {
+                    age >= WALL_LIGHT_COOLDOWN_MS
+                } else {
+                    age >= WALL_LIGHT_FLIP_MIN_MS
+                }
+            }
+        };
+        if fire {
+            self.last.insert(coin.to_string(), (up, now_ms));
+        }
+        fire
+    }
+}
+
+#[cfg(test)]
+mod tier_tests {
+    use super::*;
+
+    #[test]
+    fn tiers_have_a_hard_gap_on_every_dimension() {
+        let light = ripple_tier_spec(RippleTier::Light);
+        let alarm = ripple_tier_spec(RippleTier::Alarm);
+        // Spread is the headline gap: light never leaves
+        // its own cell, alarm reaches two neighbour rings.
+        assert_eq!(light.spread_rings, 0);
+        assert_eq!(alarm.spread_rings, 2);
+        assert!(light.ring_delay_ms < alarm.ring_delay_ms);
+        assert!(light.border_px < alarm.border_px);
+        assert!(light.duration_ms < alarm.duration_ms);
+        assert!(light.waves < alarm.waves);
+        assert!(!light.alert_info && alarm.alert_info);
+        // Even at maximum strength scaling the light
+        // tier's peaks stay under the alarm tier's
+        // minimum on both frame and fill alpha.
+        let (light_b, light_f) = ripple_tier_peak(RippleTier::Light, 99.0);
+        let (alarm_b, alarm_f) = ripple_tier_peak(RippleTier::Alarm, SHAKE_RATIO);
+        assert!(light_b < alarm_b, "{light_b} vs {alarm_b}");
+        assert!(light_f < alarm_f, "{light_f} vs {alarm_f}");
+        // Scaling is monotone inside a tier and capped.
+        let (b0, f0) = ripple_tier_peak(RippleTier::Alarm, SHAKE_RATIO);
+        let (b1, f1) = ripple_tier_peak(RippleTier::Alarm, 3.0);
+        let (b2, f2) = ripple_tier_peak(RippleTier::Alarm, 99.0);
+        assert!(b0 < b1 && f0 < f1);
+        assert_eq!((b1, f1), (b2, f2));
+    }
+
+    #[test]
+    fn cell_wave_travels_outward_and_source_stays_strongest() {
+        // Light tier: neighbours never light, at any age.
+        for age in [0.0, 200.0, 450.0, 899.0] {
+            assert_eq!(ripple_cell_intensity(RippleTier::Light, age, 1), 0.0);
+            assert_eq!(ripple_cell_intensity(RippleTier::Light, age, 2), 0.0);
+        }
+        assert!(ripple_cell_intensity(RippleTier::Light, 250.0, 0) > 0.3);
+        // Alarm: ring 1 is dark until its delay, ring 2
+        // until twice the delay -- the wave travels.
+        assert_eq!(ripple_cell_intensity(RippleTier::Alarm, 100.0, 1), 0.0);
+        assert_eq!(ripple_cell_intensity(RippleTier::Alarm, 300.0, 2), 0.0);
+        assert!(ripple_cell_intensity(RippleTier::Alarm, 450.0, 1) > 0.0);
+        assert!(ripple_cell_intensity(RippleTier::Alarm, 700.0, 2) > 0.0);
+        // Beyond the spread: never.
+        assert_eq!(ripple_cell_intensity(RippleTier::Alarm, 700.0, 3), 0.0);
+        // Peak intensity falls ring by ring.
+        let peak = |d: usize| {
+            (0..3600)
+                .map(|ms| ripple_cell_intensity(RippleTier::Alarm, ms as f32, d))
+                .fold(0.0f32, f32::max)
+        };
+        assert!(peak(0) > peak(1) && peak(1) > peak(2) && peak(2) > 0.0);
+        // Source outlasts its neighbours in wave one:
+        // at 1250ms ring 1 (220+936) is done, source
+        // (1404ms pulse) still lit.
+        assert_eq!(ripple_cell_intensity(RippleTier::Alarm, 1250.0, 1), 0.0);
+        assert!(ripple_cell_intensity(RippleTier::Alarm, 1250.0, 0) > 0.0);
+        // Second wave exists but lands softer; all dark
+        // at/after the duration and before the trigger.
+        assert!(ripple_cell_intensity(RippleTier::Alarm, 2100.0, 0) > 0.0);
+        assert!(peak(0) <= 1.0);
+        assert_eq!(ripple_cell_intensity(RippleTier::Alarm, 3600.0, 0), 0.0);
+        assert_eq!(ripple_cell_intensity(RippleTier::Alarm, -1.0, 0), 0.0);
+        assert_eq!(ripple_cell_intensity(RippleTier::Light, 900.0, 0), 0.0);
+    }
+
+    #[test]
+    fn wall_light_trigger_keeps_1m_violent_line() {
+        // Anomaly (0.30%) glows only; violent (0.45%)
+        // light-ripples -- the 2.10.52 lines unchanged.
+        assert_eq!(wall_light_ripple(Some(0.30)), None);
+        assert_eq!(wall_light_ripple(Some(0.44)), None);
+        let (up, strength) = wall_light_ripple(Some(0.45)).expect("violent up");
+        assert!(up && strength >= SHAKE_RATIO - 1e-6);
+        let (up, _) = wall_light_ripple(Some(-0.62)).expect("violent down");
+        assert!(!up);
+        // Missing signal never triggers.
+        assert_eq!(wall_light_ripple(None), None);
+        assert_eq!(wall_light_ripple(Some(0.0)), None);
+    }
+
+    #[test]
+    fn wall_light_cooldown_dedups() {
+        let mut gate = WallLightGate::new();
+        assert!(gate.admit("BTC", true, 0));
+        assert!(!gate.admit("BTC", true, WALL_LIGHT_COOLDOWN_MS - 1));
+        assert!(gate.admit("BTC", true, WALL_LIGHT_COOLDOWN_MS));
+        // Flip after the floor, not inside it.
+        let mut gate = WallLightGate::new();
+        assert!(gate.admit("ETH", true, 0));
+        assert!(!gate.admit("ETH", false, WALL_LIGHT_FLIP_MIN_MS - 1));
+        assert!(gate.admit("ETH", false, WALL_LIGHT_FLIP_MIN_MS));
+        // Coins are independent.
+        assert!(gate.admit("SOL", true, 1_000));
+    }
+}
+
+// ---- 2.10.55: cell spark (1m x 1h) + hover minute detail ----
+// Yip: "數據收在左邊 右邊出1m 圖 1h" -> "擺上面一列吧" ->
+// "下面出1m圖" -> "懸浮顯示詳細 分鐘變動" -> "一列只出5m".
+// Cell face: one data row on top (identity + price + the
+// 5m change only), the last hour as a 1m chart below;
+// 15m/1h/4h and the per-minute detail live in the hover
+// card. Data honesty: the chart is DB 1m when the trunk
+// holds it fresh, else DB 5m labelled 5m, else a skeleton
+// -- never 5m dressed as 1m, never invented bars.
+
+/// Which trunk series a cell chart is drawn from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RippleSparkKind {
+    OneMin,
+    FiveMin,
+}
+
+impl RippleSparkKind {
+    pub fn bar_min(self) -> i64 {
+        match self {
+            RippleSparkKind::OneMin => 1,
+            RippleSparkKind::FiveMin => 5,
+        }
+    }
+    pub fn tf_label(self) -> &'static str {
+        match self {
+            RippleSparkKind::OneMin => "1m",
+            RippleSparkKind::FiveMin => "5m",
+        }
+    }
+}
+
+/// Pick the chart series for one pool coin from the DB
+/// trunk batches: fresh 1m (last 60 bars = last 1h) wins;
+/// without it, fresh 5m (last 12 bars = last 1h) labelled
+/// as 5m; with neither fresh, the newer of the two if it
+/// has at least 2 bars (stale but real, kind labelled);
+/// otherwise None and the cell draws a skeleton.
+/// Fresh = enough bars to read a shape and the newest bar
+/// inside a few bar-widths of now.
+pub fn ripple_spark_choice(
+    one_min: &[Candle],
+    five_min: &[Candle],
+    now_ms: i64,
+) -> Option<(RippleSparkKind, Vec<Candle>)> {
+    let tail = |cs: &[Candle], n: usize| -> Vec<Candle> {
+        cs[cs.len().saturating_sub(n)..].to_vec()
+    };
+    let latest = |cs: &[Candle]| cs.last().map(|c| c.ts);
+    let one_fresh = one_min.len() >= 8
+        && latest(one_min).map(|t| now_ms - t <= 10 * 60_000).unwrap_or(false);
+    if one_fresh {
+        return Some((RippleSparkKind::OneMin, tail(one_min, 60)));
+    }
+    let five_fresh = five_min.len() >= 4
+        && latest(five_min).map(|t| now_ms - t <= 25 * 60_000).unwrap_or(false);
+    if five_fresh {
+        return Some((RippleSparkKind::FiveMin, tail(five_min, 12)));
+    }
+    // Neither fresh: real-but-stale beats a skeleton, and
+    // the kind label keeps it honest.
+    match (latest(one_min), latest(five_min)) {
+        (Some(a), Some(b)) if one_min.len() >= 2 && five_min.len() >= 2 => {
+            if a >= b {
+                Some((RippleSparkKind::OneMin, tail(one_min, 60)))
+            } else {
+                Some((RippleSparkKind::FiveMin, tail(five_min, 12)))
+            }
+        }
+        (Some(_), _) if one_min.len() >= 2 => {
+            Some((RippleSparkKind::OneMin, tail(one_min, 60)))
+        }
+        (_, Some(_)) if five_min.len() >= 2 => {
+            Some((RippleSparkKind::FiveMin, tail(five_min, 12)))
+        }
+        _ => None,
+    }
+}
+
+/// Chart caption stating the real basis: "1m·1h" for a
+/// full hour of 1m bars, "5m·1h" for the 5m fallback, and
+/// the true span ("1m·23m") when history is shorter --
+/// a 23-minute chart never claims the hour.
+pub fn ripple_spark_label(
+    kind: RippleSparkKind,
+    candles: &[Candle],
+    now_ms: i64,
+) -> String {
+    let span_min = candles
+        .first()
+        .map(|c| ((now_ms - c.ts) / 60_000).clamp(0, 60))
+        .unwrap_or(0);
+    if span_min >= 55 {
+        format!("{}·1h", kind.tf_label())
+    } else {
+        format!("{}·{}m", kind.tf_label(), span_min.max(kind.bar_min()))
+    }
+}
+
+/// Overlay the live mark on the newest bar (real mark,
+/// zero fetch) so the chart's right edge is current
+/// between 60s pool reloads. Only when that bar is still
+/// the current/recent bar -- a stale series is left
+/// untouched rather than drawing a fake slope to now.
+pub fn ripple_spark_with_live(
+    candles: &[Candle],
+    live: f64,
+    now_ms: i64,
+    kind: RippleSparkKind,
+) -> Vec<Candle> {
+    let mut out = candles.to_vec();
+    if live > 0.0 {
+        if let Some(last) = out.last_mut() {
+            if now_ms - last.ts <= 2 * kind.bar_min() * 60_000 {
+                last.close = live;
+                last.high = last.high.max(live);
+                last.low = last.low.min(live);
+            }
+        }
+    }
+    out
+}
+
+/// Hover-card horizon changes from the same spark trunk:
+/// 1/3/5/10/15/30/60m on 1m bars, 5/15/30/60m on the 5m
+/// fallback (a 1m change cannot be read off 5m bars and
+/// is not invented). Live mark vs the close that many
+/// minutes ago, same one-bar hole tolerance as the cell
+/// horizons; missing history reads None (honest dash).
+pub fn ripple_minute_changes(
+    candles: &[Candle],
+    kind: RippleSparkKind,
+    live: f64,
+    now_ms: i64,
+) -> Vec<(i64, Option<f64>)> {
+    let horizons: &[i64] = match kind {
+        RippleSparkKind::OneMin => &[1, 3, 5, 10, 15, 30, 60],
+        RippleSparkKind::FiveMin => &[5, 15, 30, 60],
+    };
+    let bars: Vec<(i64, f64)> = candles.iter().map(|c| (c.ts, c.close)).collect();
+    horizons
+        .iter()
+        .map(|&h| {
+            // The 60m reference sits just outside a 60-bar
+            // window's first close; fall back to the first
+            // bar's open so a full hour still reads ~1h.
+            let reference = ripple_ref_from_candles(&bars, now_ms, h).or_else(|| {
+                if h == 60 {
+                    candles.first().and_then(|c| {
+                        let age_min = (now_ms - c.ts) / 60_000;
+                        if (55..=70).contains(&age_min) && c.open > 0.0 {
+                            Some(c.open)
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                }
+            });
+            (h, ripple_change_pct(live, reference))
+        })
+        .collect()
+}
+
+/// Per-bar % changes for the hover detail strip: close vs
+/// previous close, last `n` bars, oldest first. The first
+/// bar of the window uses its own open. Real bars only.
+pub fn ripple_per_bar_changes(candles: &[Candle], n: usize) -> Vec<f64> {
+    let start = candles.len().saturating_sub(n);
+    let mut out = Vec::with_capacity(candles.len() - start);
+    for i in start..candles.len() {
+        let prev = if i == 0 { candles[i].open } else { candles[i - 1].close };
+        if prev > 0.0 {
+            out.push((candles[i].close / prev - 1.0) * 100.0);
+        } else {
+            out.push(0.0);
+        }
+    }
+    out
+}
+
+/// Top-row content tier by cell inner width (2.10.55:
+/// one row, 5m only). Full adds 24h% + volatility score,
+/// Compact keeps identity + price + 5m, Minimal sheds
+/// the 5m rank and shrinks -- the 5m % itself never sheds
+/// and nothing truncates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RippleTopTier {
+    Full,
+    Compact,
+    Minimal,
+}
+
+pub fn ripple_top_tier(inner_w: f32) -> RippleTopTier {
+    if inner_w >= 252.0 {
+        RippleTopTier::Full
+    } else if inner_w >= 168.0 {
+        RippleTopTier::Compact
+    } else {
+        RippleTopTier::Minimal
+    }
+}
+
+/// Cell geometry: one data row on top, chart below.
+/// Returns (data_row_h, chart_h) inside the inner rect;
+/// chart_h is 0 only when the cell is too short for any
+/// chart (data row still paints, never overlaps).
+pub fn ripple_cell_layout(inner_h: f32, scale: f32) -> (f32, f32) {
+    let data_h = (24.0 * scale).min(inner_h.max(0.0));
+    let gap = 4.0 * scale;
+    let chart_h = (inner_h - data_h - gap).max(0.0);
+    if chart_h < 18.0 {
+        (inner_h.max(0.0), 0.0)
+    } else {
+        (data_h, chart_h)
+    }
+}
+
+#[cfg(test)]
+mod spark_tests {
+    use super::*;
+
+    fn bars(n: i64, bar_min: i64, now: i64, start_px: f64) -> Vec<Candle> {
+        (0..n)
+            .map(|i| {
+                let px = start_px + i as f64;
+                Candle {
+                    ts: now - (n - i) * bar_min * 60_000,
+                    open: px,
+                    high: px + 0.5,
+                    low: px - 0.5,
+                    close: px + 0.25,
+                    volume: 1.0,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn spark_prefers_fresh_1m_then_labelled_5m_then_skeleton() {
+        let now = 1_000_000_000_000i64;
+        let one = bars(60, 1, now, 100.0);
+        let five = bars(12, 5, now, 100.0);
+        let (kind, cs) = ripple_spark_choice(&one, &five, now).unwrap();
+        assert_eq!(kind, RippleSparkKind::OneMin);
+        assert_eq!(cs.len(), 60);
+        assert_eq!(ripple_spark_label(kind, &cs, now), "1m·1h");
+        // No 1m trunk: 5m fallback, labelled 5m.
+        let (kind, cs) = ripple_spark_choice(&[], &five, now).unwrap();
+        assert_eq!(kind, RippleSparkKind::FiveMin);
+        assert_eq!(cs.len(), 12);
+        assert_eq!(ripple_spark_label(kind, &cs, now), "5m·1h");
+        // Stale 1m, fresh 5m: fresh labelled 5m wins.
+        let stale_one = bars(60, 1, now - 40 * 60_000, 100.0);
+        let (kind, _) = ripple_spark_choice(&stale_one, &five, now).unwrap();
+        assert_eq!(kind, RippleSparkKind::FiveMin);
+        // Short history states its true span.
+        let short = bars(23, 1, now, 100.0);
+        let (kind, cs) = ripple_spark_choice(&short, &[], now).unwrap();
+        assert_eq!(ripple_spark_label(kind, &cs, now), "1m·23m");
+        // Nothing at all: skeleton.
+        assert!(ripple_spark_choice(&[], &[], now).is_none());
+        assert!(ripple_spark_choice(&bars(1, 1, now, 100.0), &[], now).is_none());
+    }
+
+    #[test]
+    fn spark_live_overlay_only_on_recent_bar() {
+        let now = 1_000_000_000_000i64;
+        let one = bars(60, 1, now, 100.0);
+        let out = ripple_spark_with_live(&one, 999.0, now, RippleSparkKind::OneMin);
+        assert_eq!(out.last().unwrap().close, 999.0);
+        assert!(out.last().unwrap().high >= 999.0);
+        let stale = bars(60, 1, now - 40 * 60_000, 100.0);
+        let out = ripple_spark_with_live(&stale, 999.0, now, RippleSparkKind::OneMin);
+        assert_ne!(out.last().unwrap().close, 999.0);
+    }
+
+    #[test]
+    fn minute_changes_horizons_and_honesty() {
+        let now = 1_000_000_000_000i64;
+        let one = bars(60, 1, now, 100.0);
+        let live = one.last().unwrap().close;
+        let ch = ripple_minute_changes(&one, RippleSparkKind::OneMin, live, now);
+        let labels: Vec<i64> = ch.iter().map(|c| c.0).collect();
+        assert_eq!(labels, vec![1, 3, 5, 10, 15, 30, 60]);
+        // Rising series: every horizon positive, 60m biggest.
+        assert!(ch.iter().all(|c| c.1.map(|v| v > 0.0).unwrap_or(false)));
+        assert!(ch[6].1.unwrap() > ch[0].1.unwrap());
+        // 5m fallback never invents 1m/3m/10m.
+        let five = bars(12, 5, now, 100.0);
+        let ch = ripple_minute_changes(
+            &five,
+            RippleSparkKind::FiveMin,
+            five.last().unwrap().close,
+            now,
+        );
+        let labels: Vec<i64> = ch.iter().map(|c| c.0).collect();
+        assert_eq!(labels, vec![5, 15, 30, 60]);
+        // Per-bar strip: last 30, all real.
+        let per = ripple_per_bar_changes(&one, 30);
+        assert_eq!(per.len(), 30);
+        assert!(per.iter().all(|v| *v > 0.0));
+    }
+
+    #[test]
+    fn cell_layout_top_row_then_chart_and_tiers() {
+        // Typical 1440x900 cell inner ~184x109.
+        let (data_h, chart_h) = ripple_cell_layout(109.0, 0.85);
+        assert!(data_h > 0.0 && chart_h > 60.0);
+        assert!(data_h + chart_h <= 109.0);
+        // Short cell: chart sheds whole, data never overlaps.
+        let (data_h, chart_h) = ripple_cell_layout(30.0, 0.62);
+        assert_eq!(chart_h, 0.0);
+        assert_eq!(data_h, 30.0);
+        assert_eq!(ripple_top_tier(280.0), RippleTopTier::Full);
+        assert_eq!(ripple_top_tier(184.0), RippleTopTier::Compact);
+        assert_eq!(ripple_top_tier(140.0), RippleTopTier::Minimal);
+    }
+}
+
+/// Hover + alarm card pair placement (2.10.56, Yip:
+/// "警報 擺在hover 右邊" + pin at the top-right "這裏"):
+/// the alert card no longer owns the bottom strip; it
+/// floats immediately right of the hover detail card,
+/// top-aligned with it. When the pair would run past
+/// the content right edge the whole pair shifts left so
+/// the alarm card's right edge lands on the content
+/// right edge (the pair hugs the top-right, the alarm
+/// stays on the hover card's right -- it never flips to
+/// the left and never truncates). Only when the content
+/// is too narrow for the pair side by side does the
+/// alarm stack below the hover card (above it when the
+/// screen bottom is near). Bounds are the content area
+/// (grid left/right, screen top/bottom); cell is the
+/// hovered cell. Returns ((hover_x, hover_y),
+/// (alarm_x, alarm_y)); alarm size (0, 0) = no alarm,
+/// hover placement is then the pre-2.10.56 rule.
+pub fn ripple_hover_alarm_pair(
+    bounds: (f32, f32, f32, f32),
+    cell: (f32, f32, f32, f32),
+    hover: (f32, f32),
+    alarm: (f32, f32),
+) -> ((f32, f32), (f32, f32)) {
+    let (bl, bt, br, bb) = bounds;
+    let (cl, ct, _cr, cb) = cell;
+    let gap = 8.0;
+    // Hover y: below the cell, flipped above near the
+    // screen bottom (2.10.55 rule, unchanged).
+    let below = cb + 6.0;
+    let hover_y = if below + hover.1 <= bb - 8.0 {
+        below
+    } else {
+        (ct - hover.1 - 6.0).max(bt + 8.0)
+    };
+    if alarm.0 <= 0.0 {
+        let x = cl.clamp(bl, (br - hover.0).max(bl));
+        return ((x, hover_y), (0.0, 0.0));
+    }
+    let pair_w = hover.0 + gap + alarm.0;
+    if pair_w <= br - bl {
+        // Side by side: alarm right of hover, tops
+        // aligned; shift the pair left at the right
+        // edge instead of flipping the alarm over.
+        let hover_x = cl.clamp(bl, br - pair_w);
+        ((
+            hover_x,
+            hover_y,
+        ), (
+            hover_x + hover.0 + gap,
+            hover_y,
+        ))
+    } else {
+        // Too narrow for the pair: hover keeps its
+        // clamped spot, alarm stacks under it (or over
+        // it when there is no room below).
+        let hover_x = cl.clamp(bl, (br - hover.0).max(bl));
+        let alarm_x = hover_x.clamp(bl, (br - alarm.0).max(bl));
+        let under = hover_y + hover.1 + gap;
+        let alarm_y = if under + alarm.1 <= bb - 8.0 {
+            under
+        } else {
+            (hover_y - alarm.1 - gap).max(bt + 8.0)
+        };
+        ((hover_x, hover_y), (alarm_x, alarm_y))
+    }
+}
+
+/// Alarm card alone (2.10.56): no hover on screen, the
+/// fresh alert sits in the grid's top-right corner --
+/// right edge on the content right edge, top on the
+/// grid top -- so it is visible without hovering and
+/// never covers the header. Bounds as above; grid_top
+/// is the first cell row's top.
+pub fn ripple_alarm_corner(
+    bounds: (f32, f32, f32, f32),
+    grid_top: f32,
+    alarm: (f32, f32),
+) -> (f32, f32) {
+    let (bl, _bt, br, _bb) = bounds;
+    ((br - alarm.0).max(bl), grid_top)
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::*;
+
+    // Content bounds of a 1440x900 window: sidebar +
+    // padding left, grid right, screen top/bottom.
+    const B: (f32, f32, f32, f32) = (220.0, 0.0, 1424.0, 900.0);
+    const HOVER: (f32, f32) = (324.0, 270.0);
+    const ALARM: (f32, f32) = (300.0, 270.0);
+
+    #[test]
+    fn alarm_sits_right_of_hover_top_aligned() {
+        // Top-left cell: pair below it, alarm right.
+        let cell = (220.0, 150.0, 412.0, 284.0);
+        let (h, a) = ripple_hover_alarm_pair(B, cell, HOVER, ALARM);
+        assert_eq!(h, (220.0, 290.0));
+        assert_eq!(a, (220.0 + 324.0 + 8.0, 290.0));
+    }
+
+    #[test]
+    fn right_edge_shifts_pair_left_alarm_stays_right() {
+        // Rightmost cell: pair hugs the content right
+        // edge, alarm still on the hover card's right.
+        let cell = (1232.0, 150.0, 1424.0, 284.0);
+        let (h, a) = ripple_hover_alarm_pair(B, cell, HOVER, ALARM);
+        assert_eq!(a.0 + ALARM.0, B.2);
+        assert_eq!(a.0, h.0 + HOVER.0 + 8.0);
+        assert_eq!(a.1, h.1);
+        assert!(h.0 >= B.0);
+    }
+
+    #[test]
+    fn bottom_cell_flips_pair_above_alarm_top_aligned() {
+        let cell = (620.0, 620.0, 812.0, 754.0);
+        let (h, a) = ripple_hover_alarm_pair(B, cell, HOVER, ALARM);
+        assert_eq!(h.1, 620.0 - 270.0 - 6.0);
+        assert_eq!(a.1, h.1);
+        assert!(a.1 + ALARM.1 <= B.3 - 8.0);
+    }
+
+    #[test]
+    fn narrow_content_stacks_alarm_under_hover() {
+        let narrow = (220.0, 0.0, 760.0, 900.0);
+        let cell = (220.0, 150.0, 412.0, 284.0);
+        let (h, a) = ripple_hover_alarm_pair(narrow, cell, HOVER, ALARM);
+        assert_eq!(a.1, h.1 + HOVER.1 + 8.0);
+        assert!(a.0 + ALARM.0 <= narrow.2);
+        // No room under (short screen): stacks above.
+        let short = (220.0, 0.0, 760.0, 700.0);
+        let low = (220.0, 560.0, 412.0, 694.0);
+        let (h, a) = ripple_hover_alarm_pair(short, low, HOVER, ALARM);
+        assert!(a.1 + ALARM.1 <= h.1);
+        assert!(a.1 >= 8.0);
+    }
+
+    #[test]
+    fn no_alarm_keeps_old_hover_placement_and_corner_is_top_right() {
+        let cell = (1232.0, 150.0, 1424.0, 284.0);
+        let (h, a) = ripple_hover_alarm_pair(B, cell, HOVER, (0.0, 0.0));
+        assert_eq!(h.0 + HOVER.0, B.2);
+        assert_eq!(a, (0.0, 0.0));
+        assert_eq!(ripple_alarm_corner(B, 150.0, ALARM), (B.2 - 300.0, 150.0));
     }
 }

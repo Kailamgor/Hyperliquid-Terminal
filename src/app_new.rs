@@ -707,7 +707,14 @@ impl App {
             ripple_loaded_key: String::new(),
             ripple_refresh_at: None,
             ripple_rx: None,
-            ripple_scope_hover: None,
+            ripple_alarm_gate: RippleAlarmGate::new(),
+            ripple_alarms: Vec::new(),
+            ripple_last_alarm: None,
+            ripple_alarm_check_at: None,
+            ripple_alarm_unseen: 0,
+            ripple_pair_sticky: None,
+            wall_light_gate: WallLightGate::new(),
+            wall_light_ripples: Vec::new(),
         };
         // Offline preview seed (2.9.45, env-gated): with no
         // network the ticker/list/dock pools never arrive, so

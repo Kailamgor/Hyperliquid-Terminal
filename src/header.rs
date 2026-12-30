@@ -1269,15 +1269,17 @@ impl App {
 }
 
 impl App {
-    /// Grid Ripple top scope selector (2.10.51): three
-    /// segmented cells -- 2 Crypto / 3 xyz / 4 watchlist,
-    /// no 1 HL combined cell on this page. Hover to
-    /// control (Yip: 用Hover): resting on a cell for
-    /// 250ms switches to it, so sweeping across the row
-    /// never flicker-switches; click and 2/3/4 keys switch
-    /// immediately. Radius 8, hover frame on the cell
-    /// rect, exactly one active cell (active tint +
-    /// accent border/text, never a solid fill).
+    /// Grid Ripple top scope selector (2.10.51; hover
+    /// rule 2.10.52, Yip: 用回hover): three segmented
+    /// cells -- 2 Crypto / 3 xyz / 4 watchlist, no 1 HL
+    /// combined cell on this page. Hover to control:
+    /// entering a cell switches to it immediately, no
+    /// dwell and no click (the 2.10.51 250ms dwell read
+    /// as click-to-switch in use). Click, 2/3/4 keys and
+    /// the hover wheel switch exactly as before. Radius
+    /// 8, hover frame on the cell rect, exactly one
+    /// active cell (active tint + accent border/text,
+    /// never a solid fill).
     pub(crate) fn ui_ripple_scope_selector(
         &mut self,
         ui: &mut egui::Ui,
@@ -1298,16 +1300,18 @@ impl App {
         let cell_w = (width - gap * 2.0) / 3.0;
         let mut hovered_state: Option<usize> = None;
         let mut clicked_state: Option<usize> = None;
-        for (i, state) in [1usize, 2, 3].into_iter().enumerate() {
+        for (i, state) in RIPPLE_SCOPE_STATES.into_iter().enumerate() {
             let rect = Rect::from_min_size(
                 Pos2::new(row.left() + i as f32 * (cell_w + gap), row.top()),
                 Vec2::new(cell_w, 28.0),
             );
-            let resp = ui.interact(
-                rect,
-                ui.id().with(("ripple-scope", state)),
-                egui::Sense::click(),
-            );
+            let resp = ui
+                .interact(
+                    rect,
+                    ui.id().with(("ripple-scope", state)),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
             let active = cur == state;
             let painter = ui.painter_at(rect);
             painter.rect(
@@ -1351,42 +1355,21 @@ impl App {
             let next = (cur as i32 + steps).clamp(1, 3) as usize;
             if next != cur {
                 self.set_market_state(next);
-                self.ripple_scope_hover = None;
             }
             return;
         }
         if let Some(state) = clicked_state {
-            self.ripple_scope_hover = None;
             if state != cur {
                 self.set_market_state(state);
             }
             return;
         }
-        // Hover dwell: 250ms resting on a non-active cell
-        // switches; moving off or onto the active cell
-        // cancels, so a sweep across the row is inert.
-        match hovered_state {
-            Some(state) if state != cur => {
-                match self.ripple_scope_hover {
-                    Some((s, since)) if s == state => {
-                        if since.elapsed() >= Duration::from_millis(250) {
-                            self.ripple_scope_hover = None;
-                            self.set_market_state(state);
-                        } else {
-                            ui.ctx().request_repaint_after(
-                                Duration::from_millis(40),
-                            );
-                        }
-                    }
-                    _ => {
-                        self.ripple_scope_hover = Some((state, Instant::now()));
-                        ui.ctx().request_repaint_after(Duration::from_millis(40));
-                    }
-                }
-            }
-            _ => {
-                self.ripple_scope_hover = None;
-            }
+        // Hover switch (2.10.52): entering a non-active
+        // cell switches immediately -- hover is the
+        // control, click is only a fallback. Hovering
+        // the active cell or off the row changes nothing.
+        if let Some(state) = ripple_hover_scope(cur, hovered_state) {
+            self.set_market_state(state);
         }
         let _ = zh;
     }

@@ -460,6 +460,7 @@ pub(crate) enum Msg {
         fetch_points: usize,
         focus: bool,
         history: bool,
+        ripple: bool,
         result: Result<Vec<Candle>, String>,
     },
     /// Self-update (2.9.19): GitHub Releases check result.
@@ -525,10 +526,16 @@ pub(crate) struct CandleReq {
     /// Background long-history / other-TF cache fill (low priority,
     /// DB only — never blocks the visible wall).
     pub(crate) history: bool,
+    /// Grid Ripple pool 1m fill (2.10.55): history lane
+    /// (surplus only, reserve-protected) but exempt from
+    /// the background rank-tier prune -- the pool is the
+    /// 7-day-volume top 100, wider than the 1m top-48
+    /// background tier, and its cells chart the last hour.
+    pub(crate) ripple: bool,
 }
 impl CandleReq {
     pub(crate) fn key(&self) -> String {
-        format!("{}|{}|{}|{}|{}|{}", self.coin, self.tf, self.points, self.fetch_points, self.focus, self.history)
+        format!("{}|{}|{}|{}|{}|{}|{}", self.coin, self.tf, self.points, self.fetch_points, self.focus, self.history, self.ripple)
     }
 }
 

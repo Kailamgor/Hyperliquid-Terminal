@@ -30,6 +30,35 @@
 //! estimate) and queued for surplus-only history fill
 //! under the existing 16 weight/s budget -- the screen
 //! lane and the HL-web reserve are never touched.
+//!
+//! Cell face (2.10.55, Yip: "擺上面一列吧" / "下面出1m圖"
+//! / "一列只出5m" / "懸浮顯示詳細 分鐘變動"): one data
+//! row on top -- #rank, coin, price, the 5m change only
+//! (24h% + volatility score join only on wide cells) --
+//! and the last hour as a 1m candle chart below it,
+//! captioned with its real basis ("1m·1h", the labelled
+//! "5m·1h" fallback, the true span when short, or a
+//! skeleton). 15m/1h/4h, 7-day volume and the detailed
+//! per-minute changes (1/3/5/10/15/30/60m + per-minute
+//! bars) live in the hover card. Chart bars come from
+//! the same DB trunk on the pool-load thread (1m batch +
+//! the 5m batch already loaded for references); pool
+//! coins without fresh 1m queue a surplus-only 1m fill
+//! (history lane, reserve-protected) and the next 60s
+//! reload picks it up. Rendering never fetches and never
+//! queries the DB.
+//!
+//! Alert card placement (2.10.56, Yip: "警報 擺在hover
+//! 右邊" + top-right pin "這裏"): the fresh-alarm card
+//! leaves the bottom strip (the raffle event card owns
+//! the strip again full-time) and floats immediately
+//! right of the hover detail card, top-aligned; at the
+//! right edge the pair shifts left so the alarm hugs
+//! the content right edge, still on the hover card's
+//! right. With no hover it sits in the grid's top-right
+//! corner. Same Foreground layer + picker/dropdown/
+//! popup suppression as the hover card; click still
+//! selects the coin and jumps to its page.
 
 use crate::*;
 use std::sync::mpsc::channel;
@@ -45,6 +74,9 @@ pub(crate) struct RippleRow {
     pub(crate) vol7: Vol7,
     pub(crate) score: f64,
     pub(crate) refs: [Option<f64>; 4],
+    /// Last-hour chart series (2.10.55): fresh DB 1m x60,
+    /// else labelled DB 5m x12, else None (skeleton).
+    pub(crate) spark: Option<(RippleSparkKind, Vec<Candle>)>,
 }
 
 /// Per-frame computed cell data (live mark applied).
@@ -82,6 +114,88 @@ pub(crate) fn ripple_sort_label(sort: RippleSort, zh: bool) -> String {
 
 fn horizon_label(h: usize) -> &'static str {
     ["5m", "15m", "1h", "4h"][h]
+}
+
+/// A fired Grid Ripple alarm (2.10.53): the coin, its
+/// classification, the horizon snapshot at fire time
+/// (the card re-reads live numbers when the coin is
+/// still in the pool), and when it fired. Rings run
+/// ALARM_RIPPLE_MS; the cell marker + card stay readable
+/// for ALARM_CARD_SECS so the user can see which cell
+/// fired after the rings finish.
+#[derive(Clone)]
+pub(crate) struct ActiveRippleAlarm {
+    pub(crate) coin: String,
+    pub(crate) alarm: RippleAlarm,
+    pub(crate) changes: [Option<f64>; 4],
+    pub(crate) fired_at: Instant,
+}
+
+pub(crate) const ALARM_CARD_SECS: u64 = 90;
+
+pub(crate) fn alarm_kind_label(kind: RippleAlarmKind, zh: bool) -> &'static str {
+    match (kind, zh) {
+        (RippleAlarmKind::Trend, true) => "順勢劇烈",
+        (RippleAlarmKind::Counter, true) => "反向劇烈",
+        (RippleAlarmKind::Breakout, true) => "突破劇烈",
+        (RippleAlarmKind::Resonance, true) => "共振劇烈",
+        (RippleAlarmKind::HourExtreme, true) => "1h劇烈",
+        (RippleAlarmKind::Trend, false) => "Trend surge",
+        (RippleAlarmKind::Counter, false) => "Counter surge",
+        (RippleAlarmKind::Breakout, false) => "Breakout surge",
+        (RippleAlarmKind::Resonance, false) => "Resonance surge",
+        (RippleAlarmKind::HourExtreme, false) => "1h extreme",
+    }
+}
+
+/// One-line intro per class + direction (user rule:
+/// everything shown gets a plain intro). Every line
+/// states the 1-4h short-term horizon and reads as an
+/// opportunity hint -- never an entry instruction,
+/// never a promise.
+pub(crate) fn alarm_intro(kind: RippleAlarmKind, up: bool, zh: bool) -> &'static str {
+    match (kind, up, zh) {
+        (RippleAlarmKind::Trend, true, true) =>
+            "1h升勢入面短線再急升，短線1–4h順勢延續機會提示",
+        (RippleAlarmKind::Trend, false, true) =>
+            "1h跌勢入面短線再急跌，短線1–4h順勢延續機會提示",
+        (RippleAlarmKind::Counter, true, true) =>
+            "1h跌勢入面短線急彈，短線1–4h反彈機會提示",
+        (RippleAlarmKind::Counter, false, true) =>
+            "1h升勢入面短線急回，短線1–4h回調機會提示",
+        (RippleAlarmKind::Breakout, true, true) =>
+            "1h平靜下短線急升突破，短線1–4h機會提示",
+        (RippleAlarmKind::Breakout, false, true) =>
+            "1h平靜下短線急跌突破，短線1–4h機會提示",
+        (RippleAlarmKind::Resonance, true, true) =>
+            "四周期同向向上兼劇烈，短線1–4h順勢機會提示",
+        (RippleAlarmKind::Resonance, false, true) =>
+            "四周期同向向下兼劇烈，短線1–4h順勢機會提示",
+        (RippleAlarmKind::HourExtreme, true, true) =>
+            "1h本身急升，短線1–4h機會提示（短周期未跟上）",
+        (RippleAlarmKind::HourExtreme, false, true) =>
+            "1h本身急跌，短線1–4h機會提示（短周期未跟上）",
+        (RippleAlarmKind::Trend, true, false) =>
+            "Sharp rise inside a rising 1h - short-term 1-4h continuation hint",
+        (RippleAlarmKind::Trend, false, false) =>
+            "Sharp fall inside a falling 1h - short-term 1-4h continuation hint",
+        (RippleAlarmKind::Counter, true, false) =>
+            "Sharp bounce against a falling 1h - short-term 1-4h rebound hint",
+        (RippleAlarmKind::Counter, false, false) =>
+            "Sharp pullback against a rising 1h - short-term 1-4h pullback hint",
+        (RippleAlarmKind::Breakout, true, false) =>
+            "Sharp rise breaking out of a flat 1h - short-term 1-4h hint",
+        (RippleAlarmKind::Breakout, false, false) =>
+            "Sharp fall breaking out of a flat 1h - short-term 1-4h hint",
+        (RippleAlarmKind::Resonance, true, false) =>
+            "All horizons aligned up and violent - short-term 1-4h trend hint",
+        (RippleAlarmKind::Resonance, false, false) =>
+            "All horizons aligned down and violent - short-term 1-4h trend hint",
+        (RippleAlarmKind::HourExtreme, true, false) =>
+            "The 1h itself surged - short-term 1-4h hint (short horizons not yet)",
+        (RippleAlarmKind::HourExtreme, false, false) =>
+            "The 1h itself dropped hard - short-term 1-4h hint (short horizons not yet)",
+    }
 }
 
 /// Horizon % with adaptive precision: two decimals under
@@ -215,8 +329,12 @@ impl App {
                 let coins: Vec<String> =
                     pool.iter().map(|r| r.0.market.coin.clone()).collect();
                 // 60 x 5m bars cover the 4h reference with
-                // room for the tolerance check.
+                // room for the tolerance check; the same
+                // batch is the labelled 5m chart fallback.
                 let batch = db.load_candles_batch(&coins, "5m", 60);
+                // 60 x 1m bars = the cell chart's last hour
+                // (2.10.55), same DB trunk, same thread.
+                let batch_1m = db.load_candles_batch(&coins, "1m", 60);
                 pool.into_iter()
                     .map(|(item, v, score)| {
                         let empty: Vec<Candle> = Vec::new();
@@ -225,7 +343,9 @@ impl App {
                         for h in 0..4 {
                             refs[h] = ripple_ref_close(cs, now, RIPPLE_HORIZONS_MIN[h]);
                         }
-                        RippleRow { item, vol7: v, score, refs }
+                        let one = batch_1m.get(&item.market.coin).unwrap_or(&empty);
+                        let spark = ripple_spark_choice(one, cs, now);
+                        RippleRow { item, vol7: v, score, refs, spark }
                     })
                     .collect()
             })();
@@ -291,7 +411,7 @@ impl App {
                 let f = i as f64;
                 let base = ((f * 0.618_034).fract() - 0.5) * 2.0;
                 let amp = if i % 17 == 3 {
-                    4.4
+                    2.2
                 } else if i % 7 == 2 {
                     1.6
                 } else {
@@ -312,6 +432,19 @@ impl App {
                         }
                     }
                 }
+                // Alarm seed (2.10.53, synthetic shots):
+                // the first three pool coins pin one
+                // resonance, one counter and one trend
+                // alarm so the alert card + wave + cell
+                // markers can be photographed offline.
+                // Every other seed coin stays under the
+                // violent lines above.
+                match i {
+                    0 => changes = [1.3, 2.0, 3.8, 5.0],
+                    1 => changes = [-1.4, -2.1, 2.2, 3.0],
+                    2 => changes = [-1.2, -1.9, -2.6, 0.8],
+                    _ => {}
+                }
                 let mut refs = [None; 4];
                 for h in 0..4 {
                     // A couple of honest dashes in the seed.
@@ -319,7 +452,44 @@ impl App {
                         refs[h] = Some(item.market.price / (1.0 + changes[h] / 100.0));
                     }
                 }
-                RippleRow { item, vol7: v, score, refs }
+                // Synthetic last-hour chart (2.10.55 shots):
+                // deterministic walk ending at the mark,
+                // drift matching the seeded 1h change. Most
+                // rows chart 1m; every 13th is the labelled
+                // 5m fallback and every 29th a skeleton, so
+                // all three honesty states photograph.
+                let spark = if i == 23 || i % 29 == 11 {
+                    None
+                } else {
+                    let five = i % 13 == 6;
+                    let (kind, n, bar_ms) = if five {
+                        (RippleSparkKind::FiveMin, 12i64, 300_000i64)
+                    } else {
+                        (RippleSparkKind::OneMin, 60i64, 60_000i64)
+                    };
+                    let now = now_ms();
+                    let drift = changes[2] / 100.0;
+                    let cs: Vec<Candle> = (0..n)
+                        .map(|j| {
+                            let t = j as f64 / (n - 1) as f64;
+                            let wave = ((j as f64 * 0.55 + f * 1.7).sin()
+                                + (j as f64 * 0.21 + f).sin() * 0.6)
+                                * 0.0018;
+                            let px = item.market.price
+                                * (1.0 - drift * (1.0 - t) + wave * (1.0 - t * 0.5));
+                            Candle {
+                                ts: now - (n - j) * bar_ms,
+                                open: px,
+                                high: px * 1.0012,
+                                low: px * 0.9988,
+                                close: px * (1.0 + drift / n as f64),
+                                volume: 1000.0,
+                            }
+                        })
+                        .collect();
+                    Some((kind, cs))
+                };
+                RippleRow { item, vol7: v, score, refs, spark }
             })
             .collect();
         self.ripple_loaded_key = "synthetic".to_string();
@@ -362,6 +532,28 @@ impl App {
                     for coin in missing {
                         self.queue_candles_tf(&coin, "5m", 60, false, true);
                     }
+                    // Last-hour chart fill (2.10.55): pool
+                    // coins whose chart is not fresh 1m
+                    // queue a surplus-only 1m x60 fill; the
+                    // next 60s reload charts it. Coins
+                    // already charting fresh 1m queue
+                    // nothing.
+                    let now = now_ms();
+                    let need_1m: Vec<String> = self
+                        .ripple_rows
+                        .iter()
+                        .filter(|r| match &r.spark {
+                            Some((RippleSparkKind::OneMin, cs)) => cs
+                                .last()
+                                .map(|c| now - c.ts > 10 * 60_000)
+                                .unwrap_or(true),
+                            _ => true,
+                        })
+                        .map(|r| r.item.market.coin.clone())
+                        .collect();
+                    for coin in need_1m {
+                        self.queue_ripple_1m_fill(&coin);
+                    }
                 }
             }
         }
@@ -386,6 +578,102 @@ impl App {
                 self.ripple_cursor = 0;
             }
             self.spawn_ripple_load(key);
+        }
+    }
+
+    /// Alarm evaluation (2.10.53), called every frame
+    /// from frame.rs but throttled to 1s here: classify
+    /// the whole pool from the existing snapshot trunk
+    /// (zero extra fetch), fire the strongest candidates
+    /// through the cooldown gate, cap simultaneous
+    /// rippling sources at ALARM_MAX_SOURCES. Off-page
+    /// it only evaluates while the loaded pool is still
+    /// fresh (inside its 60s reload window and matching
+    /// the current scope) -- stale reference closes would
+    /// misread horizons, so no badge is ever raised from
+    /// stale data; the badge is the only off-page trace,
+    /// no popups anywhere else.
+    pub(crate) fn poll_ripple_alarms(&mut self) {
+        self.ripple_alarms.retain(|a| {
+            a.fired_at.elapsed() < Duration::from_secs(ALARM_CARD_SECS)
+        });
+        if self
+            .ripple_alarm_check_at
+            .map(|t| t.elapsed() < Duration::from_secs(1))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.ripple_alarm_check_at = Some(Instant::now());
+        let on_page = self.view == View::Ripple;
+        if on_page {
+            self.ripple_alarm_unseen = 0;
+        }
+        let fresh = self.ripple_loaded_key == "synthetic"
+            || (self.ripple_loaded_key == self.ripple_key()
+                && self
+                    .ripple_refresh_at
+                    .map(|t| Instant::now() < t)
+                    .unwrap_or(false));
+        if self.ripple_rows.is_empty() || !fresh {
+            return;
+        }
+        let cells = self.ripple_snapshot();
+        let candidates: Vec<(usize, RippleAlarm)> = cells
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| ripple_alarm(&c.changes).map(|a| (i, a)))
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let order = ripple_alarm_select(&candidates, candidates.len());
+        let now = now_ms();
+        let mut batch_first: Option<ActiveRippleAlarm> = None;
+        for idx in order {
+            let rippling = self
+                .ripple_alarms
+                .iter()
+                .filter(|a| {
+                    a.fired_at.elapsed()
+                        < Duration::from_millis(ALARM_RIPPLE_MS as u64)
+                })
+                .count();
+            if rippling >= ALARM_MAX_SOURCES {
+                break;
+            }
+            let Some((_, alarm)) =
+                candidates.iter().find(|(i, _)| *i == idx)
+            else {
+                continue;
+            };
+            let alarm = *alarm;
+            let coin = self.ripple_rows[idx].item.market.coin.clone();
+            if self.ripple_alarms.iter().any(|a| a.coin == coin) {
+                continue;
+            }
+            if !self.ripple_alarm_gate.admit(&coin, &alarm, now) {
+                continue;
+            }
+            let active = ActiveRippleAlarm {
+                coin,
+                alarm,
+                changes: cells[idx].changes,
+                fired_at: Instant::now(),
+            };
+            self.ripple_alarms.push(active.clone());
+            // The card shows the strongest of a batch
+            // (first in firing order), not the weakest
+            // one the loop happened to end on.
+            if batch_first.is_none() {
+                batch_first = Some(active);
+            }
+            if !on_page {
+                self.ripple_alarm_unseen += 1;
+            }
+        }
+        if let Some(first) = batch_first {
+            self.ripple_last_alarm = Some(first);
         }
     }
 
@@ -428,7 +716,6 @@ impl App {
         let pages = wall_page_count(pool_len);
         self.ripple_page = wall_page_clamp(self.ripple_page, pool_len);
         let range = wall_page_range(self.ripple_page, pool_len);
-        let vol_total = self.vol_total();
 
         // Raffle: every 5s while the page is on screen,
         // volatility-weighted over the whole pool. The
@@ -516,7 +803,10 @@ impl App {
             resp: egui::Response,
         }
         let mut geoms: Vec<Geom> = Vec::new();
-        let mut source: Option<(usize, f64)> = None; // (geom idx, volatility)
+        // Alarm lookup for frames / markers / rings.
+        let alarm_of = |coin: &str| -> Option<&ActiveRippleAlarm> {
+            self.ripple_alarms.iter().find(|a| a.coin == coin)
+        };
         for slot in 0..24usize {
             let Some(&pool_idx) = order.get(range.start + slot) else {
                 break;
@@ -568,10 +858,18 @@ impl App {
                     egui::StrokeKind::Inside,
                 );
             }
-            if let Some(v) = cell.volatility {
-                if source.map(|(_, sv)| v > sv).unwrap_or(true) {
-                    source = Some((geoms.len(), v));
-                }
+            if let Some(active) = alarm_of(&cell.market.coin) {
+                // Alarm frame: 2px semantic frame inside
+                // the cell rect (radius 8 language, no
+                // second ring outside), stays while the
+                // alert card is readable.
+                let col = if active.alarm.up { pal.up } else { pal.down };
+                painter.rect_stroke(
+                    rect.shrink(1.0),
+                    7.0,
+                    egui::Stroke::new(2.0_f32, col),
+                    egui::StrokeKind::Inside,
+                );
             }
             geoms.push(Geom { rect, pool_idx, resp });
         }
@@ -601,26 +899,48 @@ impl App {
             }
         }
 
-        // Ripple rings from the strongest cell on this
-        // page, under the text layer, clipped to the grid.
-        // Repaint only while this page is drawn.
-        if let Some((gi, vol)) = source {
-            let center = geoms[gi].rect.center();
-            let cell = &cells[geoms[gi].pool_idx];
-            let col = match cell.direction {
-                RippleDir::Long => pal.up,
-                RippleDir::Short => pal.down,
-                RippleDir::Neutral => pal.accent,
+        // Alarm cell wave (2.10.54): the wave travels
+        // through the grid itself -- source cell frame +
+        // fill lights first, then Chebyshev neighbour
+        // rings light in turn, weaker per ring, two
+        // waves. Painted over the cell backgrounds and
+        // under the pass-2 text, so numbers stay fully
+        // readable; no circles over the cells (the
+        // 2.10.53 concentric rings are retired -- Yip:
+        // 不是這種 事grip ripple uiux 裡面看). A wave on
+        // this page still always means an alarm fired.
+        // Repaint only while a wave is running.
+        let mut any_rippling = false;
+        for active in &self.ripple_alarms {
+            let age = active.fired_at.elapsed();
+            if age >= Duration::from_millis(ALARM_RIPPLE_MS as u64) {
+                continue;
+            }
+            let Some(src_slot) = geoms
+                .iter()
+                .position(|g| cells[g.pool_idx].market.coin == active.coin)
+            else {
+                continue;
             };
-            let painter = ui.painter_at(grid_rect);
-            anim::ripple_wave(
-                &painter,
-                center,
-                cell_w * 2.3,
-                ui.ctx().input(|i| i.time),
-                col,
-                (vol / 2.0).clamp(0.2, 1.0) as f32,
-            );
+            any_rippling = true;
+            let col = if active.alarm.up { pal.up } else { pal.down };
+            let (src_r, src_c) = (src_slot / cols, src_slot % cols);
+            for (slot, geom) in geoms.iter().enumerate() {
+                let (r, c) = (slot / cols, slot % cols);
+                let distance = r.abs_diff(src_r).max(c.abs_diff(src_c));
+                let painter = ui.painter_at(geom.rect);
+                anim::ripple_cell_glow(
+                    &painter,
+                    geom.rect,
+                    age.as_secs_f32(),
+                    col,
+                    RippleTier::Alarm,
+                    active.alarm.strength,
+                    distance,
+                );
+            }
+        }
+        if any_rippling {
             ui.ctx().request_repaint();
         }
 
@@ -643,9 +963,16 @@ impl App {
                 .collect();
             shake_amplitudes(&strengths)
         };
-        // Pass 2: text + interaction per cell.
+        // Pass 2: one data row on top, last-hour chart
+        // below (2.10.55), interaction per cell. The row
+        // shows the 5m change only; 15m/1h/4h and the
+        // per-minute detail are in the hover card.
         let mut action: Option<(wall::CellAction, usize)> = None;
         let raffle_coin = self.ripple_raffle.as_ref().map(|(c, _)| c.clone());
+        let hover_env = std::env::var("HLTERMINAL_RIPPLE_HOVER").ok();
+        let force_hover = hover_env.as_deref() == Some("1");
+        let suppress_hover = hover_env.as_deref() == Some("0");
+        let mut hovered: Option<(usize, Rect)> = None;
         for (gi, geom) in geoms.iter().enumerate() {
             let pool_idx = geom.pool_idx;
             let cell = &cells[pool_idx];
@@ -670,23 +997,104 @@ impl App {
                     .x
                 })
             };
-            // Row 1: #7d-rank COIN [resonance] ... vol score
-            let y1 = inner.top() + 10.0 * sc;
+            let (data_h, chart_h) = ripple_cell_layout(inner.height(), sc);
+            let tier = ripple_top_tier(inner.width());
+            let y1 = inner.top() + data_h / 2.0;
+            // --- Top row: #rank COIN [pill] price [24h%]
+            //     [vol score] ... 5m % #rank (right) ---
+            // Measured shedding: vol score first, then
+            // 24h%, then the resonance pill, then the 5m
+            // rank; coin auto-fits; price and the 5m %
+            // never shed, nothing truncates.
             let rank_text = format!("#{}", pool_idx + 1);
             let coin_text = cell.market.short_name().to_string();
+            let price_text = fmt_price(cell.market.price);
+            let ch24 = cell.market.change_24h_pct();
+            let ch24_text = format!("24h {}", fmt_pct(ch24));
             let vol_text = match cell.volatility {
                 Some(v) => {
-                    if zh {
-                        format!("波動 {v:.2}")
-                    } else {
-                        format!("vol {v:.2}")
-                    }
+                    if zh { format!("波動 {v:.2}") } else { format!("vol {v:.2}") }
                 }
                 None => {
                     if zh { "波動 —".to_string() } else { "vol —".to_string() }
                 }
             };
-            let vol_w = measure(&vol_text, 11.0 * sc);
+            let cell_alarm = alarm_of(&cell.market.coin);
+            let pill: Option<(String, egui::Color32, bool)> =
+                if let Some(active) = cell_alarm {
+                    Some((
+                        alarm_kind_label(active.alarm.kind, zh).to_string(),
+                        if active.alarm.up { pal.up } else { pal.down },
+                        true,
+                    ))
+                } else if let Some(up) = cell.resonance {
+                    Some((
+                        if zh { "共振".to_string() } else { "resonance".to_string() },
+                        if up { pal.up } else { pal.down },
+                        false,
+                    ))
+                } else {
+                    None
+                };
+            let five_text = match cell.changes[0] {
+                Some(v) => format!("5m {}", fmt_horizon_pct(v)),
+                None => "5m —".to_string(),
+            };
+            let five_rank_text = cell.ranks[0].map(|r| format!("#{r}"));
+            let gap = 7.0 * sc;
+            let w_rank = measure(&rank_text, 11.5 * sc);
+            let w_price = measure(&price_text, 13.0 * sc);
+            let w_ch24 = measure(&ch24_text, 11.0 * sc);
+            let w_vol = measure(&vol_text, 10.5 * sc);
+            let w_five = measure(&five_text, 12.5 * sc);
+            let w_five_rank = five_rank_text
+                .as_ref()
+                .map(|t| measure(t, 10.0 * sc) + 4.0 * sc)
+                .unwrap_or(0.0);
+            let w_pill = pill
+                .as_ref()
+                .map(|(label, _, _)| measure(label, 10.0 * sc) + 10.0)
+                .unwrap_or(0.0);
+            // Alarm marker outranks the price (2.10.55):
+            // the class label is the alarm's identity on
+            // the cell; price is in the header/hover card.
+            // With an alarm pill the row reserves pill
+            // width instead of price width and the coin
+            // auto-fits against that; the resonance pill
+            // still sheds first when space is tight.
+            let alarm_pill = pill
+                .as_ref()
+                .map(|(_, _, is_alarm)| *is_alarm)
+                .unwrap_or(false);
+            let reserve = if alarm_pill { w_pill } else { w_price };
+            let fixed = w_rank + gap + reserve + gap + w_five + w_five_rank;
+            let mut coin_size = 15.0 * sc;
+            while coin_size > 9.5
+                && fixed + gap + measure(&coin_text, coin_size) > inner.width()
+            {
+                coin_size -= 0.5;
+            }
+            let w_coin = measure(&coin_text, coin_size);
+            let mut used = fixed + gap + w_coin;
+            let show_price = !alarm_pill;
+            let show_pill = if alarm_pill {
+                true
+            } else {
+                pill.is_some() && used + gap + w_pill <= inner.width()
+            };
+            if show_pill && !alarm_pill {
+                used += gap + w_pill;
+            }
+            let show_ch24 = tier == RippleTopTier::Full
+                && used + gap + w_ch24 <= inner.width();
+            if show_ch24 {
+                used += gap + w_ch24;
+            }
+            let show_vol = tier == RippleTopTier::Full
+                && used + gap + w_vol <= inner.width();
+            let show_five_rank = tier != RippleTopTier::Minimal
+                && five_rank_text.is_some()
+                && used <= inner.width();
             let mut x = inner.left();
             painter.text(
                 Pos2::new(x, y1),
@@ -695,15 +1103,7 @@ impl App {
                 egui::FontId::proportional(11.5 * sc),
                 pal.faint,
             );
-            x += measure(&rank_text, 11.5 * sc) + 6.0 * sc;
-            // Coin name auto-fits: shrink before anything
-            // truncates (Wall rule).
-            let mut coin_size = 15.0 * sc;
-            while coin_size > 10.0
-                && x + measure(&coin_text, coin_size) > inner.right() - vol_w - 8.0
-            {
-                coin_size -= 0.5;
-            }
+            x += w_rank + gap;
             painter.text(
                 Pos2::new(x, y1),
                 egui::Align2::LEFT_CENTER,
@@ -711,237 +1111,192 @@ impl App {
                 egui::FontId::proportional(coin_size),
                 pal.text,
             );
-            x += measure(&coin_text, coin_size) + 6.0 * sc;
-            if let Some(up) = cell.resonance {
-                let label = if zh { "共振" } else { "resonance" };
-                let lw = measure(label, 10.0 * sc) + 10.0;
-                if x + lw < inner.right() - vol_w - 4.0 {
-                    let col = if up { pal.up } else { pal.down };
-                    let pill = Rect::from_min_size(
+            x += w_coin + gap;
+            if show_pill {
+                if let Some((label, col, is_alarm)) = &pill {
+                    let pill_rect = Rect::from_min_size(
                         Pos2::new(x, y1 - 8.0 * sc),
-                        Vec2::new(lw, 16.0 * sc),
+                        Vec2::new(w_pill, 16.0 * sc),
                     );
                     painter.rect_filled(
-                        pill,
+                        pill_rect,
                         8.0,
                         egui::Color32::from_rgba_unmultiplied(
                             col.r(),
                             col.g(),
                             col.b(),
-                            if pal.dark { 46 } else { 34 },
+                            if pal.dark {
+                                if *is_alarm { 64 } else { 46 }
+                            } else if *is_alarm {
+                                48
+                            } else {
+                                34
+                            },
                         ),
                     );
+                    if *is_alarm {
+                        painter.rect_stroke(
+                            pill_rect,
+                            8.0,
+                            egui::Stroke::new(1.0_f32, *col),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                     painter.text(
-                        pill.center(),
+                        pill_rect.center(),
                         egui::Align2::CENTER_CENTER,
                         label,
                         egui::FontId::proportional(10.0 * sc),
-                        col,
+                        *col,
                     );
+                    x += w_pill + gap;
                 }
             }
-            painter.text(
-                Pos2::new(inner.right(), y1),
-                egui::Align2::RIGHT_CENTER,
-                &vol_text,
-                egui::FontId::proportional(11.0 * sc),
-                pal.muted,
-            );
-            // Row 2: price, 24h%, vol $ + share (Wall row,
-            // measured tiers shed share, then vol, never
-            // the price or the %).
-            let y2 = y1 + 21.0 * sc;
-            let ch24 = cell.market.change_24h_pct();
-            let ch24_col = if ch24 >= 0.0 { pal.up } else { pal.down };
-            let price_text = fmt_price(cell.market.price);
-            let ch24_text = format!("24h {}", fmt_pct(ch24));
-            let share = vol_share_pct(cell.market.day_volume, vol_total)
-                .map(fmt_vol_share)
-                .unwrap_or_else(|| "—".to_string());
-            let vol_full = format!(
-                "{} {} · {}",
-                texts.vol_inline,
-                fmt_usd(cell.market.day_volume),
-                share
-            );
-            let vol_compact = format!("{} · {}", fmt_usd(cell.market.day_volume), share);
-            // Measured tiers: full vol, compact vol, then
-            // shed the 24h label (value stays) before
-            // shedding vol -- Wall row rule.
-            let ch24_bare = fmt_pct(ch24);
-            let price_w = measure(&price_text, 13.5 * sc);
-            let mut chosen: Option<(&str, Option<&str>)> = None;
-            for (label, vol) in [
-                (ch24_text.as_str(), Some(vol_full.as_str())),
-                (ch24_text.as_str(), Some(vol_compact.as_str())),
-                (ch24_bare.as_str(), Some(vol_compact.as_str())),
-                (ch24_text.as_str(), None),
-            ] {
-                let need = price_w
-                    + 8.0 * sc
-                    + measure(label, 11.5 * sc)
-                    + vol.map(|v| 8.0 * sc + measure(v, 11.0 * sc)).unwrap_or(0.0);
-                if need <= inner.width() {
-                    chosen = Some((label, vol));
-                    break;
-                }
-            }
-            let (ch24_label, vol_label) =
-                chosen.unwrap_or((ch24_bare.as_str(), None));
-            let mut x = inner.left();
-            painter.text(
-                Pos2::new(x, y2),
-                egui::Align2::LEFT_CENTER,
-                &price_text,
-                egui::FontId::proportional(13.5 * sc),
-                pal.text,
-            );
-            x += price_w + 8.0 * sc;
-            painter.text(
-                Pos2::new(x, y2),
-                egui::Align2::LEFT_CENTER,
-                ch24_label,
-                egui::FontId::proportional(11.5 * sc),
-                ch24_col,
-            );
-            x += measure(ch24_label, 11.5 * sc) + 8.0 * sc;
-            if let Some(vol) = vol_label {
+            if show_price {
                 painter.text(
-                    Pos2::new(x, y2),
+                    Pos2::new(x, y1),
                     egui::Align2::LEFT_CENTER,
-                    vol,
+                    &price_text,
+                    egui::FontId::proportional(13.0 * sc),
+                    pal.text,
+                );
+                x += w_price + gap;
+            }
+            if show_ch24 {
+                painter.text(
+                    Pos2::new(x, y1),
+                    egui::Align2::LEFT_CENTER,
+                    &ch24_text,
                     egui::FontId::proportional(11.0 * sc),
+                    if ch24 >= 0.0 { pal.up } else { pal.down },
+                );
+                x += w_ch24 + gap;
+            }
+            if show_vol {
+                painter.text(
+                    Pos2::new(x, y1),
+                    egui::Align2::LEFT_CENTER,
+                    &vol_text,
+                    egui::FontId::proportional(10.5 * sc),
                     pal.muted,
                 );
             }
-            // Rows 3-4: horizon changes, two per row, each
-            // with its amplitude rank inside the pool.
-            // Narrow cells shed the rank first, then shrink.
-            for h in 0..4usize {
-                let col_x = inner.left() + (h % 2) as f32 * (inner.width() / 2.0);
-                let y = y2 + (22.0 + (h / 2) as f32 * 20.0) * sc;
-                let seg_w = inner.width() / 2.0 - 4.0;
-                let label = horizon_label(h);
-                painter.text(
-                    Pos2::new(col_x, y),
-                    egui::Align2::LEFT_CENTER,
-                    label,
-                    egui::FontId::proportional(10.5 * sc),
-                    pal.faint,
+            // 5m block right-aligned: the one horizon on
+            // the cell face.
+            let five_col = match cell.changes[0] {
+                Some(v) if v >= 0.0 => pal.up,
+                Some(_) => pal.down,
+                None => pal.faint,
+            };
+            let mut rx = inner.right();
+            if show_five_rank {
+                if let Some(t) = &five_rank_text {
+                    painter.text(
+                        Pos2::new(rx, y1),
+                        egui::Align2::RIGHT_CENTER,
+                        t,
+                        egui::FontId::proportional(10.0 * sc),
+                        pal.faint,
+                    );
+                    rx -= measure(t, 10.0 * sc) + 4.0 * sc;
+                }
+            }
+            painter.text(
+                Pos2::new(rx, y1),
+                egui::Align2::RIGHT_CENTER,
+                &five_text,
+                egui::FontId::proportional(12.5 * sc),
+                five_col,
+            );
+            // --- Chart below: last hour, 1m candles ---
+            if chart_h > 0.0 {
+                let chart_rect = Rect::from_min_size(
+                    Pos2::new(inner.left(), inner.top() + data_h + 4.0 * sc),
+                    Vec2::new(inner.width(), chart_h),
                 );
-                let lx = col_x + measure(label, 10.5 * sc) + 5.0 * sc;
-                match cell.changes[h] {
-                    Some(v) => {
-                        let pct = fmt_horizon_pct(v);
-                        let col = if v >= 0.0 { pal.up } else { pal.down };
+                painter.rect(
+                    chart_rect,
+                    8.0,
+                    pal.inset_bg,
+                    egui::Stroke::new(1.0_f32, pal.hairline),
+                    egui::StrokeKind::Inside,
+                );
+                let cap_h = (14.0 * sc).min(chart_h * 0.4);
+                let now = now_ms();
+                match &row.spark {
+                    Some((kind, cs)) => {
+                        let label = ripple_spark_label(*kind, cs, now);
                         painter.text(
-                            Pos2::new(lx, y),
+                            Pos2::new(chart_rect.left() + 6.0, chart_rect.top() + cap_h / 2.0),
                             egui::Align2::LEFT_CENTER,
-                            &pct,
-                            egui::FontId::proportional(11.5 * sc),
-                            col,
+                            &label,
+                            egui::FontId::proportional(9.5 * sc),
+                            pal.faint,
                         );
-                        if let Some(rank) = cell.ranks[h] {
-                            let rank_text = format!("#{rank}");
-                            let rx = lx + measure(&pct, 11.5 * sc) + 5.0 * sc;
-                            if rx + measure(&rank_text, 10.0 * sc) <= col_x + seg_w {
+                        // Window change of the chart itself,
+                        // right of the caption.
+                        if let (Some(first), Some(last)) = (cs.first(), cs.last()) {
+                            if first.open > 0.0 {
+                                let win = (cell.market.price / first.open - 1.0) * 100.0;
+                                let _ = last;
                                 painter.text(
-                                    Pos2::new(rx, y),
-                                    egui::Align2::LEFT_CENTER,
-                                    &rank_text,
-                                    egui::FontId::proportional(10.0 * sc),
-                                    pal.faint,
+                                    Pos2::new(
+                                        chart_rect.right() - 6.0,
+                                        chart_rect.top() + cap_h / 2.0,
+                                    ),
+                                    egui::Align2::RIGHT_CENTER,
+                                    fmt_horizon_pct(win),
+                                    egui::FontId::proportional(9.5 * sc),
+                                    if win >= 0.0 { pal.up } else { pal.down },
                                 );
                             }
                         }
+                        let plot = Rect::from_min_max(
+                            Pos2::new(chart_rect.left() + 4.0, chart_rect.top() + cap_h),
+                            Pos2::new(chart_rect.right() - 4.0, chart_rect.bottom() - 3.0),
+                        );
+                        if plot.height() >= 10.0 {
+                            let live_cs = ripple_spark_with_live(
+                                cs,
+                                cell.market.price,
+                                now,
+                                *kind,
+                            );
+                            chart::draw_mini_candles(&painter, plot, &live_cs, pal);
+                        }
                     }
                     None => {
+                        // Skeleton: caption + honest empty
+                        // state, no invented line.
                         painter.text(
-                            Pos2::new(lx, y),
+                            Pos2::new(chart_rect.left() + 6.0, chart_rect.top() + cap_h / 2.0),
                             egui::Align2::LEFT_CENTER,
-                            "—",
-                            egui::FontId::proportional(11.5 * sc),
+                            "1m·1h",
+                            egui::FontId::proportional(9.5 * sc),
                             pal.faint,
                         );
-                    }
-                }
-            }
-            // Row 5: 7-day volume figure with its honesty
-            // label, 24h combined rank at the right.
-            let y5 = y2 + 64.0 * sc;
-            if y5 < inner.bottom() - 4.0 {
-                let kind_label = match row.vol7.kind() {
-                    Vol7Kind::Measured => String::new(),
-                    Vol7Kind::Partial => {
-                        if zh {
-                            format!("（已有{:.1}日）", row.vol7.coverage_days)
-                        } else {
-                            format!(" ({:.1}d data)", row.vol7.coverage_days)
+                        let mid_y = chart_rect.top() + cap_h
+                            + (chart_rect.height() - cap_h) / 2.0;
+                        for dy in [-8.0_f32, 0.0, 8.0] {
+                            let y = mid_y + dy * sc;
+                            if y > chart_rect.top() + cap_h && y < chart_rect.bottom() - 2.0 {
+                                painter.line_segment(
+                                    [
+                                        Pos2::new(chart_rect.left() + 10.0, y),
+                                        Pos2::new(chart_rect.right() - 10.0, y),
+                                    ],
+                                    egui::Stroke::new(1.0_f32, pal.hairline),
+                                );
+                            }
                         }
+                        painter.text(
+                            Pos2::new(chart_rect.center().x, mid_y),
+                            egui::Align2::CENTER_CENTER,
+                            if zh { "未有分鐘數據·補緊" } else { "no minute data yet" },
+                            egui::FontId::proportional(10.0 * sc),
+                            pal.muted,
+                        );
                     }
-                    Vol7Kind::Estimate24h => {
-                        if zh {
-                            "（估算24h×7）".to_string()
-                        } else {
-                            " (est. 24h×7)".to_string()
-                        }
-                    }
-                };
-                let text7 = if zh {
-                    format!("7日量 {}{}", fmt_usd(row.score), kind_label)
-                } else {
-                    format!("7d vol {}{}", fmt_usd(row.score), kind_label)
-                };
-                let rank24 = self.combined_rank(&cell.market.coin);
-                let rank24_text = rank24.map(|r| {
-                    if zh {
-                        format!("24h量#{r}")
-                    } else {
-                        format!("24h vol #{r}")
-                    }
-                });
-                // Honesty label outranks the 24h rank: a
-                // partial/estimate 7-day figure must never
-                // print bare. Shed the rank first, then
-                // (only at extreme narrow) the label.
-                let reserve = rank24_text
-                    .as_ref()
-                    .map(|t| measure(t, 10.5 * sc) + 8.0)
-                    .unwrap_or(0.0);
-                let show_rank24 =
-                    measure(&text7, 11.0 * sc) + reserve <= inner.width();
-                if measure(&text7, 11.0 * sc) <= inner.width() {
-                    painter.text(
-                        Pos2::new(inner.left(), y5),
-                        egui::Align2::LEFT_CENTER,
-                        &text7,
-                        egui::FontId::proportional(11.0 * sc),
-                        pal.muted,
-                    );
-                } else {
-                    // Shed the kind label's words, keep the
-                    // figure; the full label is on hover.
-                    let short = if zh {
-                        format!("7日量 {}", fmt_usd(row.score))
-                    } else {
-                        format!("7d vol {}", fmt_usd(row.score))
-                    };
-                    painter.text(
-                        Pos2::new(inner.left(), y5),
-                        egui::Align2::LEFT_CENTER,
-                        &short,
-                        egui::FontId::proportional(11.0 * sc),
-                        pal.muted,
-                    );
-                }
-                if let Some(t) = rank24_text.as_ref().filter(|_| show_rank24) {
-                    painter.text(
-                        Pos2::new(inner.right(), y5),
-                        egui::Align2::RIGHT_CENTER,
-                        t,
-                        egui::FontId::proportional(10.5 * sc),
-                        pal.faint,
-                    );
                 }
             }
             // Watchlist star, Wall position.
@@ -966,6 +1321,11 @@ impl App {
                     6.5,
                     egui::Stroke::new(1.4_f32, pal.accent),
                 );
+            }
+            if force_hover && gi == 0 {
+                hovered = Some((pool_idx, rect));
+            } else if !force_hover && !suppress_hover && geom.resp.hovered() {
+                hovered = Some((pool_idx, rect));
             }
             // Interaction: same contract as a Wall cell.
             let starred = self.settings.watchlist.iter().any(|c| c == &cell.market.coin);
@@ -1004,6 +1364,95 @@ impl App {
             }
         }
 
+        // Hover detail card + alert card pair (2.10.55
+        // hover, 2.10.56 alarm on its right): Foreground
+        // layer, clamped inside the content area,
+        // suppressed while a picker / dropdown / popup
+        // layer is open (same gate as the ticker hover
+        // card). The alarm floats right of the hover
+        // card top-aligned; the pair shifts left at the
+        // right edge so the alarm hugs the top-right.
+        // No hover: the alarm alone takes the grid's
+        // top-right corner. While the pair is up, the
+        // pointer travelling onto it keeps the hovered
+        // cell (sticky) instead of switching to the cell
+        // underneath the cards -- otherwise the pair
+        // would jump away from the alarm click.
+        let mut alarm_clicked = false;
+        let alarm_fresh = self
+            .ripple_last_alarm
+            .as_ref()
+            .map(|a| {
+                a.fired_at.elapsed() < Duration::from_secs(ALARM_CARD_SECS)
+                    && self.ripple_rows.iter().any(|r| r.item.market.coin == a.coin)
+            })
+            .unwrap_or(false);
+        if !alarm_fresh {
+            self.ripple_pair_sticky = None;
+        }
+        if alarm_fresh && !force_hover {
+            if let Some((s_idx, s_cell, s_pair)) = self.ripple_pair_sticky {
+                let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
+                if pointer.map(|pt| s_pair.contains(pt)).unwrap_or(false)
+                    && geoms.iter().any(|g| g.pool_idx == s_idx)
+                {
+                    hovered = Some((s_idx, s_cell));
+                }
+            }
+        }
+        if !floating_layer_open(ui.ctx()) {
+            let screen = ui.ctx().screen_rect();
+            let bounds = (grid_rect.left(), screen.top(), grid_rect.right(), screen.bottom());
+            let hover_w = 324.0f32.min(screen.width() - 16.0);
+            let alarm_w = 300.0f32.min(screen.width() - 16.0);
+            let card_h = 270.0f32;
+            match hovered {
+                Some((pool_idx, cell_rect)) => {
+                    let cell_t = (
+                        cell_rect.left(),
+                        cell_rect.top(),
+                        cell_rect.right(),
+                        cell_rect.bottom(),
+                    );
+                    let alarm_size = if alarm_fresh {
+                        (alarm_w, card_h)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let (h_xy, a_xy) = ripple_hover_alarm_pair(
+                        bounds,
+                        cell_t,
+                        (hover_w, card_h),
+                        alarm_size,
+                    );
+                    let hover_card =
+                        Rect::from_min_size(Pos2::new(h_xy.0, h_xy.1), Vec2::new(hover_w, card_h));
+                    self.ui_ripple_hover_card(ui, pal, texts, hover_card, pool_idx, &cells);
+                    if alarm_fresh {
+                        let alarm_card = Rect::from_min_size(
+                            Pos2::new(a_xy.0, a_xy.1),
+                            Vec2::new(alarm_w, card_h),
+                        );
+                        self.ripple_pair_sticky =
+                            Some((pool_idx, cell_rect, hover_card.union(alarm_card)));
+                        alarm_clicked =
+                            self.ui_ripple_alarm_card(ui, pal, alarm_card, &cells, &order);
+                    }
+                }
+                None => {
+                    self.ripple_pair_sticky = None;
+                    if alarm_fresh {
+                        let (ax, ay) =
+                            ripple_alarm_corner(bounds, grid_rect.top(), (alarm_w, card_h));
+                        let alarm_card =
+                            Rect::from_min_size(Pos2::new(ax, ay), Vec2::new(alarm_w, card_h));
+                        alarm_clicked =
+                            self.ui_ripple_alarm_card(ui, pal, alarm_card, &cells, &order);
+                    }
+                }
+            }
+        }
+
         // Selection frame (Wall language, idle-faded).
         if cursor_alpha > 0.01 {
             if let Some(geom) = geoms.iter().find(|g| g.pool_idx == self.ripple_cursor) {
@@ -1037,6 +1486,9 @@ impl App {
         );
         self.ui_ripple_note(ui, pal, texts, note_rect, pool_len, pages);
 
+        // An alarm-card click already selected its coin;
+        // never let the cell underneath it act as well.
+        if !alarm_clicked {
         if let Some((cell_action, pool_idx)) = action {
             let coin = self.ripple_rows[pool_idx].item.market.coin.clone();
             match cell_action {
@@ -1058,6 +1510,304 @@ impl App {
                 wall::CellAction::None => {}
             }
         }
+        }
+    }
+
+    /// Hover detail card (2.10.55, Yip: "懸浮顯示詳細
+    /// 分鐘變動" + "一列只出5m"): everything the one-row
+    /// cell face no longer prints -- 15m/1h/4h changes with
+    /// pool ranks, volatility score, 7-day volume with its
+    /// honesty label, 24h volume rank/share -- plus the
+    /// detailed minute changes from the same spark trunk
+    /// as the cell chart: 1/3/5/10/15/30/60m on 1m bars
+    /// (5/15/30/60m, labelled, on the 5m fallback; an
+    /// honest empty state with no bars) and a per-minute
+    /// % bar strip for the last 30 minutes. Anchored to
+    /// the hovered cell, flipped above when the screen
+    /// bottom is near, clamped inside the screen.
+    fn ui_ripple_hover_card(
+        &self,
+        ui: &mut egui::Ui,
+        pal: &theme::Palette,
+        texts: &i18n::T,
+        card: Rect,
+        pool_idx: usize,
+        cells: &[RippleCell],
+    ) {
+        let zh = self.settings.lang == Lang::Zh;
+        let Some(cell) = cells.get(pool_idx) else { return };
+        let Some(row) = self.ripple_rows.get(pool_idx) else { return };
+        let card_w = card.width();
+        let p = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("ripple_hover_card"),
+        ));
+        p.rect(
+            card,
+            8.0,
+            pal.raised_bg,
+            egui::Stroke::new(1.0_f32, pal.border),
+            egui::StrokeKind::Inside,
+        );
+        let lx = card.left() + 12.0;
+        let rx = card.right() - 12.0;
+        // Title: #rank COIN ... price 24h%
+        let ch24 = cell.market.change_24h_pct();
+        p.text(
+            Pos2::new(lx, card.top() + 16.0),
+            egui::Align2::LEFT_CENTER,
+            format!("#{} {}", pool_idx + 1, cell.market.short_name()),
+            egui::FontId::proportional(15.0),
+            pal.text,
+        );
+        p.text(
+            Pos2::new(rx, card.top() + 16.0),
+            egui::Align2::RIGHT_CENTER,
+            format!("{} 24h {}", fmt_price(cell.market.price), fmt_pct(ch24)),
+            egui::FontId::proportional(12.5),
+            if ch24 >= 0.0 { pal.up } else { pal.down },
+        );
+        // Horizons the cell face no longer prints.
+        let mut hy = card.top() + 40.0;
+        for h in 1..4usize {
+            let label = horizon_label(h);
+            let (val, col) = match cell.changes[h] {
+                Some(v) => (
+                    fmt_horizon_pct(v),
+                    if v >= 0.0 { pal.up } else { pal.down },
+                ),
+                None => ("—".to_string(), pal.faint),
+            };
+            let rank = cell.ranks[h]
+                .map(|r| {
+                    if zh {
+                        format!("池內幅度#{r}")
+                    } else {
+                        format!("pool #{r}")
+                    }
+                })
+                .unwrap_or_default();
+            p.text(
+                Pos2::new(lx, hy),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(11.5),
+                pal.faint,
+            );
+            p.text(
+                Pos2::new(lx + 34.0, hy),
+                egui::Align2::LEFT_CENTER,
+                val,
+                egui::FontId::proportional(12.5),
+                col,
+            );
+            p.text(
+                Pos2::new(rx, hy),
+                egui::Align2::RIGHT_CENTER,
+                rank,
+                egui::FontId::proportional(11.0),
+                pal.faint,
+            );
+            hy += 19.0;
+        }
+        // Volatility score + 7-day volume (honesty label
+        // always attached) + 24h volume rank/share.
+        let vol_score = match cell.volatility {
+            Some(v) => {
+                if zh { format!("波動 {v:.2}") } else { format!("volatility {v:.2}") }
+            }
+            None => {
+                if zh { "波動 —".to_string() } else { "volatility —".to_string() }
+            }
+        };
+        let kind_label = match row.vol7.kind() {
+            Vol7Kind::Measured => String::new(),
+            Vol7Kind::Partial => {
+                if zh {
+                    format!("（已有{:.1}日）", row.vol7.coverage_days)
+                } else {
+                    format!(" ({:.1}d data)", row.vol7.coverage_days)
+                }
+            }
+            Vol7Kind::Estimate24h => {
+                if zh { "（估算24h×7）".to_string() } else { " (est. 24h×7)".to_string() }
+            }
+        };
+        let share = vol_share_pct(cell.market.day_volume, self.vol_total())
+            .map(fmt_vol_share)
+            .unwrap_or_else(|| "—".to_string());
+        let rank24 = self
+            .combined_rank(&cell.market.coin)
+            .map(|r| {
+                if zh { format!("24h量#{r}") } else { format!("24h vol #{r}") }
+            })
+            .unwrap_or_default();
+        p.text(
+            Pos2::new(lx, hy),
+            egui::Align2::LEFT_CENTER,
+            format!(
+                "{} · {} {}{}",
+                vol_score,
+                if zh { "7日量" } else { "7d vol" },
+                fmt_usd(row.score),
+                kind_label
+            ),
+            egui::FontId::proportional(11.5),
+            pal.muted,
+        );
+        hy += 19.0;
+        p.text(
+            Pos2::new(lx, hy),
+            egui::Align2::LEFT_CENTER,
+            format!(
+                "{} {} · {} {}",
+                texts.vol_inline,
+                fmt_usd(cell.market.day_volume),
+                share,
+                rank24
+            ),
+            egui::FontId::proportional(11.5),
+            pal.muted,
+        );
+        hy += 14.0;
+        p.line_segment(
+            [Pos2::new(lx, hy), Pos2::new(rx, hy)],
+            egui::Stroke::new(1.0_f32, pal.hairline),
+        );
+        hy += 14.0;
+        // Detailed minute changes, same trunk as the chart.
+        let now = now_ms();
+        match &row.spark {
+            Some((kind, cs)) => {
+                let basis = match kind {
+                    RippleSparkKind::OneMin => {
+                        if zh { "分鐘變動（1m·最近1h）" } else { "Minute changes (1m, last 1h)" }
+                    }
+                    RippleSparkKind::FiveMin => {
+                        if zh {
+                            "分鐘變動（未有1m·用5m·最近1h）"
+                        } else {
+                            "Minute changes (no 1m yet, 5m, last 1h)"
+                        }
+                    }
+                };
+                p.text(
+                    Pos2::new(lx, hy),
+                    egui::Align2::LEFT_CENTER,
+                    basis,
+                    egui::FontId::proportional(11.5),
+                    pal.muted,
+                );
+                hy += 20.0;
+                let changes =
+                    ripple_minute_changes(cs, *kind, cell.market.price, now);
+                let col_w = (card_w - 24.0) / 4.0;
+                for (i, (mins, val)) in changes.iter().enumerate() {
+                    let cx = lx + (i % 4) as f32 * col_w;
+                    let cy = hy + (i / 4) as f32 * 20.0;
+                    let (txt, col) = match val {
+                        Some(v) => (
+                            fmt_horizon_pct(*v),
+                            if *v >= 0.0 { pal.up } else { pal.down },
+                        ),
+                        None => ("—".to_string(), pal.faint),
+                    };
+                    p.text(
+                        Pos2::new(cx, cy),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{mins}m"),
+                        egui::FontId::proportional(10.5),
+                        pal.faint,
+                    );
+                    p.text(
+                        Pos2::new(cx + 30.0, cy),
+                        egui::Align2::LEFT_CENTER,
+                        txt,
+                        egui::FontId::proportional(11.5),
+                        col,
+                    );
+                }
+                hy += ((changes.len() + 3) / 4) as f32 * 20.0 + 4.0;
+                // Per-bar % strip: last 30 minutes on 1m,
+                // last hour of 5m bars on the fallback.
+                let n = match kind {
+                    RippleSparkKind::OneMin => 30,
+                    RippleSparkKind::FiveMin => 12,
+                };
+                let per = ripple_per_bar_changes(cs, n);
+                let strip = Rect::from_min_max(
+                    Pos2::new(lx, hy),
+                    Pos2::new(rx, card.bottom() - 22.0),
+                );
+                if strip.height() >= 16.0 && !per.is_empty() {
+                    let max_abs = per.iter().fold(0.05f64, |a, v| a.max(v.abs()));
+                    let zero_y = strip.center().y;
+                    p.line_segment(
+                        [Pos2::new(strip.left(), zero_y), Pos2::new(strip.right(), zero_y)],
+                        egui::Stroke::new(1.0_f32, pal.hairline),
+                    );
+                    let step = strip.width() / per.len() as f32;
+                    for (i, v) in per.iter().enumerate() {
+                        let h = (*v / max_abs) as f32 * (strip.height() / 2.0 - 2.0);
+                        let bx = strip.left() + step * (i as f32 + 0.5);
+                        let col = if *v >= 0.0 { pal.up } else { pal.down };
+                        p.line_segment(
+                            [Pos2::new(bx, zero_y), Pos2::new(bx, zero_y - h)],
+                            egui::Stroke::new((step * 0.55).max(1.0), col),
+                        );
+                    }
+                    let span_label = match kind {
+                        RippleSparkKind::OneMin => "-30m",
+                        RippleSparkKind::FiveMin => "-60m",
+                    };
+                    p.text(
+                        Pos2::new(strip.left(), card.bottom() - 11.0),
+                        egui::Align2::LEFT_CENTER,
+                        span_label,
+                        egui::FontId::proportional(9.5),
+                        pal.faint,
+                    );
+                    p.text(
+                        Pos2::new(strip.right(), card.bottom() - 11.0),
+                        egui::Align2::RIGHT_CENTER,
+                        if zh { "而家" } else { "now" },
+                        egui::FontId::proportional(9.5),
+                        pal.faint,
+                    );
+                    if let Some((idx, v)) = per
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+                    {
+                        let ago = (per.len() - idx) as i64 * kind.bar_min();
+                        p.text(
+                            Pos2::new(strip.center().x, card.bottom() - 11.0),
+                            egui::Align2::CENTER_CENTER,
+                            if zh {
+                                format!("最勁 {}m前 {}", ago, fmt_horizon_pct(*v))
+                            } else {
+                                format!("strongest {}m ago {}", ago, fmt_horizon_pct(*v))
+                            },
+                            egui::FontId::proportional(9.5),
+                            pal.muted,
+                        );
+                    }
+                }
+            }
+            None => {
+                p.text(
+                    Pos2::new(lx, hy),
+                    egui::Align2::LEFT_CENTER,
+                    if zh {
+                        "分鐘變動：未有分鐘數據，盈餘隊補緊1m"
+                    } else {
+                        "Minute changes: no minute data yet, 1m fill queued"
+                    },
+                    egui::FontId::proportional(11.5),
+                    pal.muted,
+                );
+            }
+        }
     }
 
     fn ui_ripple_event_card(
@@ -1069,6 +1819,10 @@ impl App {
         cells: &[RippleCell],
         order: &[usize],
     ) {
+        // The strip is the raffle card full-time again
+        // (2.10.56): the fresh-alarm card floats right of
+        // the hover card / in the top-right corner, it no
+        // longer takes this strip over.
         let zh = self.settings.lang == Lang::Zh;
         let resp = ui.allocate_rect(rect, egui::Sense::click());
         let painter = ui.painter_at(rect.expand(2.0));
@@ -1323,6 +2077,320 @@ impl App {
         }
     }
 
+
+    /// Alert card (2.10.53 content, 2.10.56 placement):
+    /// coin, class pill, plain intro with the 1-4h
+    /// horizon, live 5m/15m/1h numbers with pool ranks,
+    /// price/24h, and the uncalibrated label -- the
+    /// information layer that separates the alarm tier
+    /// from the Wall light ring. Floats right of the
+    /// hover card top-aligned (grid top-right corner
+    /// with no hover; caller places it), Foreground
+    /// layer, radius 8, semantic border. Click selects
+    /// the coin and jumps the grid to its page, same
+    /// contract as the old strip card. Returns clicked.
+    fn ui_ripple_alarm_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &theme::Palette,
+        card: Rect,
+        cells: &[RippleCell],
+        order: &[usize],
+    ) -> bool {
+        let zh = self.settings.lang == Lang::Zh;
+        let Some(active) = self.ripple_last_alarm.clone() else {
+            return false;
+        };
+        if active.fired_at.elapsed() >= Duration::from_secs(ALARM_CARD_SECS) {
+            return false;
+        }
+        let Some(pool_idx) = self
+            .ripple_rows
+            .iter()
+            .position(|r| r.item.market.coin == active.coin)
+        else {
+            return false;
+        };
+        let cell = &cells[pool_idx];
+        let col = if active.alarm.up { pal.up } else { pal.down };
+        let mut clicked = false;
+        // Foreground Area so the card takes its own click
+        // above the grid cells it floats over.
+        egui::Area::new(egui::Id::new("ripple_alarm_card"))
+            .fixed_pos(card.min)
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                let (rect, resp) =
+                    ui.allocate_exact_size(card.size(), egui::Sense::click());
+                if resp.clicked() {
+                    clicked = true;
+                }
+                let painter = ui.painter_at(rect.expand(2.0));
+                // Spring entrance on fire (2.10.50 language):
+                // settles from a slight shrink; the interact
+                // rect never moves, numbers never move once
+                // settled.
+                let age = active.fired_at.elapsed().as_secs_f32();
+                let pop = anim::spring_pop(age);
+                if age < 0.6 {
+                    ui.ctx().request_repaint();
+                }
+                let draw = Rect::from_center_size(
+                    rect.center(),
+                    Vec2::new(
+                        rect.width() * (0.985 + 0.015 * pop.min(1.0)),
+                        rect.height() * (0.92 + 0.08 * pop.min(1.0)),
+                    ),
+                );
+                painter.rect(
+                    draw,
+                    8.0,
+                    if resp.hovered() { pal.hover_bg } else { pal.raised_bg },
+                    egui::Stroke::new(1.5_f32, col),
+                    egui::StrokeKind::Inside,
+                );
+                let measure = |text: &str, size: f32| -> f32 {
+                    ui.ctx().fonts(|f| {
+                        f.layout_no_wrap(
+                            text.to_string(),
+                            egui::FontId::proportional(size),
+                            pal.text,
+                        )
+                        .size()
+                        .x
+                    })
+                };
+                let lx = draw.left() + 12.0;
+                let rx = draw.right() - 12.0;
+                // Label + fired-ago, coin + class pill.
+                let label = if zh {
+                    "警報 · 短線1–4h機會提示"
+                } else {
+                    "Alert - short-term 1-4h opportunity hint"
+                };
+                painter.text(
+                    Pos2::new(lx, draw.top() + 16.0),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    egui::FontId::proportional(11.0),
+                    col,
+                );
+                let ago = age as u64;
+                painter.text(
+                    Pos2::new(rx, draw.top() + 16.0),
+                    egui::Align2::RIGHT_CENTER,
+                    if zh {
+                        format!("{ago}秒前")
+                    } else {
+                        format!("{ago}s ago")
+                    },
+                    egui::FontId::proportional(10.5),
+                    pal.faint,
+                );
+                let title = format!("#{} {}", pool_idx + 1, cell.market.short_name());
+                let kind_label = alarm_kind_label(active.alarm.kind, zh);
+                let pill_w = measure(kind_label, 12.5) + 20.0;
+                // Coin auto-fits beside the pill; the pill
+                // (the alarm's identity) never sheds.
+                let mut title_size = 17.0f32;
+                while title_size > 11.0
+                    && measure(&title, title_size) + 10.0 + pill_w > rx - lx
+                {
+                    title_size -= 0.5;
+                }
+                painter.text(
+                    Pos2::new(lx, draw.top() + 40.0),
+                    egui::Align2::LEFT_CENTER,
+                    &title,
+                    egui::FontId::proportional(title_size),
+                    pal.text,
+                );
+                let pill = Rect::from_min_size(
+                    Pos2::new(rx - pill_w, draw.top() + 28.0),
+                    Vec2::new(pill_w, 24.0),
+                );
+                painter.rect_filled(
+                    pill,
+                    8.0,
+                    egui::Color32::from_rgba_unmultiplied(
+                        col.r(),
+                        col.g(),
+                        col.b(),
+                        if pal.dark { 64 } else { 48 },
+                    ),
+                );
+                painter.rect_stroke(
+                    pill,
+                    8.0,
+                    egui::Stroke::new(1.0_f32, col),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    pill.center(),
+                    egui::Align2::CENTER_CENTER,
+                    kind_label,
+                    egui::FontId::proportional(12.5),
+                    col,
+                );
+                // Price + 24h under the title.
+                let ch24 = cell.market.change_24h_pct();
+                painter.text(
+                    Pos2::new(lx, draw.top() + 62.0),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{} 24h {}", fmt_price(cell.market.price), fmt_pct(ch24)),
+                    egui::FontId::proportional(12.5),
+                    if ch24 >= 0.0 { pal.up } else { pal.down },
+                );
+                let mut y = draw.top() + 78.0;
+                painter.line_segment(
+                    [Pos2::new(lx, y), Pos2::new(rx, y)],
+                    egui::Stroke::new(1.0_f32, pal.hairline),
+                );
+                y += 12.0;
+                // Plain intro, wrapped whole -- never
+                // truncated (the strip card shed it when
+                // narrow; the floating card has the height).
+                let intro = alarm_intro(active.alarm.kind, active.alarm.up, zh);
+                let galley = ui.ctx().fonts(|f| {
+                    f.layout(
+                        intro.to_string(),
+                        egui::FontId::proportional(12.5),
+                        pal.text,
+                        rx - lx,
+                    )
+                });
+                let intro_h = galley.size().y;
+                painter.galley(Pos2::new(lx, y), galley, pal.text);
+                y += intro_h + 14.0;
+                // Live horizons with pool amplitude ranks,
+                // same row language as the hover card. 4h
+                // joins the strip card's 5m/15m/1h: the
+                // floating card has the height, and 4h is
+                // part of the resonance read. Row spacing
+                // adapts to the wrapped intro height so a
+                // long English intro never pushes rows
+                // into the bottom honesty lines.
+                let rows_bottom = draw.bottom() - 56.0;
+                let row_h = ((rows_bottom - y) / 5.0).clamp(17.0, 22.0);
+                for h in 0..4usize {
+                    let (val, vcol) = match cell.changes[h] {
+                        Some(v) => (
+                            fmt_horizon_pct(v),
+                            if v >= 0.0 { pal.up } else { pal.down },
+                        ),
+                        None => ("—".to_string(), pal.faint),
+                    };
+                    let mut rank = cell.ranks[h]
+                        .map(|r| {
+                            if zh {
+                                format!("池內幅度#{r}")
+                            } else {
+                                format!("pool #{r}")
+                            }
+                        })
+                        .unwrap_or_default();
+                    if h == active.alarm.trigger_horizon {
+                        if zh {
+                            rank.push_str(" · 觸發");
+                        } else {
+                            rank.push_str(" - trigger");
+                        }
+                    }
+                    painter.text(
+                        Pos2::new(lx, y),
+                        egui::Align2::LEFT_CENTER,
+                        horizon_label(h),
+                        egui::FontId::proportional(11.5),
+                        pal.faint,
+                    );
+                    painter.text(
+                        Pos2::new(lx + 34.0, y),
+                        egui::Align2::LEFT_CENTER,
+                        val,
+                        egui::FontId::proportional(12.5),
+                        vcol,
+                    );
+                    painter.text(
+                        Pos2::new(rx, y),
+                        egui::Align2::RIGHT_CENTER,
+                        rank,
+                        egui::FontId::proportional(11.0),
+                        if h == active.alarm.trigger_horizon {
+                            col
+                        } else {
+                            pal.faint
+                        },
+                    );
+                    y += row_h;
+                }
+                // Trigger strength vs the anomaly line the
+                // classification already uses (uncalibrated,
+                // labelled as such below).
+                if y + 8.0 <= rows_bottom {
+                    painter.text(
+                        Pos2::new(lx, y),
+                        egui::Align2::LEFT_CENTER,
+                        if zh {
+                            format!(
+                                "觸發強度 {:.1}× 異動線",
+                                active.alarm.strength
+                            )
+                        } else {
+                            format!(
+                                "Trigger strength {:.1}x anomaly line",
+                                active.alarm.strength
+                            )
+                        },
+                        egui::FontId::proportional(11.0),
+                        pal.muted,
+                    );
+                }
+                // Honesty + anti-spam terms pinned to the
+                // card bottom, always visible.
+                let disclaimer = if zh {
+                    "未校準·純指標·唔係投資建議"
+                } else {
+                    "Uncalibrated - indicator only - not investment advice"
+                };
+                let terms = if zh {
+                    "同一幣冷卻15分鐘 · 同時最多3格"
+                } else {
+                    "15m cooldown per coin - max 3 cells"
+                };
+                painter.line_segment(
+                    [
+                        Pos2::new(lx, draw.bottom() - 48.0),
+                        Pos2::new(rx, draw.bottom() - 48.0),
+                    ],
+                    egui::Stroke::new(1.0_f32, pal.hairline),
+                );
+                painter.text(
+                    Pos2::new(lx, draw.bottom() - 34.0),
+                    egui::Align2::LEFT_CENTER,
+                    disclaimer,
+                    egui::FontId::proportional(11.5),
+                    pal.muted,
+                );
+                painter.text(
+                    Pos2::new(lx, draw.bottom() - 16.0),
+                    egui::Align2::LEFT_CENTER,
+                    terms,
+                    egui::FontId::proportional(10.5),
+                    pal.faint,
+                );
+            });
+        if clicked {
+            self.ripple_cursor = pool_idx;
+            if let Some(pos) = order.iter().position(|&i| i == pool_idx) {
+                self.ripple_page = pos / 24;
+            }
+            self.select_focus_coin(&active.coin);
+            self.wall_mouse_input_at = Some(Instant::now());
+        }
+        clicked
+    }
+
+
     fn ui_ripple_note(
         &mut self,
         ui: &mut egui::Ui,
@@ -1342,12 +2410,12 @@ impl App {
         };
         let note = if zh {
             format!(
-                "池＝{scope_label}最近7日量頭{} · #＝7日量排名（排序唔改號）· 順位＝池內幅度排名 · 變化＝現價 vs 約N分鐘前收市（DB 5m）· 單擊選定 · 雙擊入單圖",
+                "池＝{scope_label}7日量頭{} · #＝7日量排名 · 一列只出5m · 下圖1m最近1h（標明口徑）· 懸浮分鐘詳情 · 雙擊入單圖",
                 pool_len.min(100)
             )
         } else {
             format!(
-                "Pool = {scope_label} top {} by 7d volume - # = 7d-volume rank (sort never renumbers) - horizon rank = pool amplitude - change = mark vs close ~N min ago (DB 5m) - click selects, double-click opens Single",
+                "Pool = {scope_label} top {} 7d volume - # = 7d rank - top row 5m only - 1m last-1h chart below - hover minute detail - double-click Single",
                 pool_len.min(100)
             )
         };
@@ -1370,7 +2438,20 @@ impl App {
         let next_w = measure(next_label) + 16.0;
         let label_w = measure(&page_label);
         let pager_w = prev_w + 8.0 + label_w + 8.0 + next_w;
-        let note_w = (rect.width() - pager_w - 16.0).max(60.0);
+        // Two-tier legend (2.10.53 tiers, 2.10.54 cell
+        // wave): light own-cell pulse vs alarm wave
+        // spreading cell to cell, drawn as vector mini
+        // cell frames + one short line. Reserved width
+        // -- the pool note sheds first, the legend never
+        // truncates.
+        let legend = if zh {
+            "輕脈動＝Wall 1m即時提示 · 警報波逐格擴散＝短線1–4h機會提示"
+        } else {
+            "Light pulse = Wall 1m nudge - Alarm wave spreads cell to cell = 1-4h hint"
+        };
+        let legend_icons_w = 46.0;
+        let legend_w = legend_icons_w + measure(legend);
+        let note_w = (rect.width() - pager_w - legend_w - 24.0).max(60.0);
         let mut note_text = note;
         if measure(&note_text) > note_w {
             while !note_text.is_empty()
@@ -1385,6 +2466,65 @@ impl App {
             Pos2::new(rect.left(), rect.center().y),
             egui::Align2::LEFT_CENTER,
             &note_text,
+            font.clone(),
+            pal.muted,
+        );
+        // Legend mini cells: one faint single frame
+        // (light: own cell only) beside a 3x3 mini grid
+        // with the centre strongest and neighbours lit
+        // weaker (alarm: wave spreads cell to cell) --
+        // the same encoding the cells use, no circles.
+        let legend_x = rect.right() - pager_w - 12.0 - legend_w;
+        let cy = rect.center().y;
+        painter.rect_stroke(
+            Rect::from_center_size(Pos2::new(legend_x + 8.0, cy), Vec2::new(13.0, 13.0)),
+            3.0,
+            egui::Stroke::new(1.2_f32, pal.muted),
+            egui::StrokeKind::Inside,
+        );
+        for dr in -1i32..=1 {
+            for dc in -1i32..=1 {
+                let centre = dr == 0 && dc == 0;
+                let (w, a) = if centre { (1.8_f32, 255u8) } else { (1.0, 110) };
+                let cell = Rect::from_center_size(
+                    Pos2::new(
+                        legend_x + 30.0 + dc as f32 * 7.0,
+                        cy + dr as f32 * 7.0,
+                    ),
+                    Vec2::new(6.0, 6.0),
+                );
+                if centre {
+                    painter.rect_filled(
+                        cell,
+                        1.5,
+                        egui::Color32::from_rgba_unmultiplied(
+                            pal.accent.r(),
+                            pal.accent.g(),
+                            pal.accent.b(),
+                            60,
+                        ),
+                    );
+                }
+                painter.rect_stroke(
+                    cell,
+                    1.5,
+                    egui::Stroke::new(
+                        w,
+                        egui::Color32::from_rgba_unmultiplied(
+                            pal.accent.r(),
+                            pal.accent.g(),
+                            pal.accent.b(),
+                            a,
+                        ),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        painter.text(
+            Pos2::new(legend_x + legend_icons_w, cy),
+            egui::Align2::LEFT_CENTER,
+            legend,
             font.clone(),
             pal.muted,
         );

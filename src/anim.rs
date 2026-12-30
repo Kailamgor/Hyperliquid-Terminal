@@ -22,7 +22,10 @@
 
 use crate::theme::Palette;
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, Vec2};
-use hyperliquid_terminal::model::{beam_tail_len, ease_out_cubic, firework_fade, ripple_rings, OrbMotion};
+use hyperliquid_terminal::model::{
+    beam_tail_len, ease_out_cubic, firework_fade, ripple_cell_intensity, ripple_tier_peak,
+    ripple_tier_spec, OrbMotion, RippleTier,
+};
 
 fn rgba(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a.clamp(0.0, 255.0) as u8)
@@ -774,37 +777,68 @@ mod spring_tests {
     }
 }
 
-/// Grid Ripple rings (2.10.51): concentric arcs expanding
-/// from the strongest-volatility cell across its
-/// neighbours, deterministic phase from model::ripple_rings
-/// (no particle state). Drawn under the cell text layer by
-/// the caller with a grid-sized clip; alpha caps low so
-/// numbers stay readable in both themes, and the caller
-/// only repaints while the page is on screen.
-pub fn ripple_wave(
+/// Tiered cell-wave ripple (2.10.54, Yip: 不是這種
+/// 事grip ripple uiux 裡面看): ONE drawing point for
+/// both ripple tiers -- Wall 1m violent light pulse and
+/// Grid Ripple alarm wave -- parameterised by
+/// model::RippleTierSpec so the tiers can never drift
+/// into lookalikes.
+///
+/// The wave travels through the grid itself: each cell
+/// at Chebyshev `distance` from the source lights its
+/// own frame (semantic colour, radius 8 on the cell
+/// rect -- the frame is one concept) plus a pale fill
+/// pulse, delayed and weakened per ring by
+/// model::ripple_cell_intensity. NO circles are drawn
+/// over the cells; callers paint this over the cell
+/// background and under the text layer, so numbers stay
+/// fully readable for the whole wave. Deterministic in
+/// `age_secs`; silent outside the tier duration and
+/// beyond the tier's spread. No particle state; callers
+/// repaint only while a wave is running.
+pub fn ripple_cell_glow(
     painter: &egui::Painter,
-    center: Pos2,
-    max_radius: f32,
-    time: f64,
+    rect: Rect,
+    age_secs: f32,
     color: Color32,
-    strength: f32,
+    tier: RippleTier,
+    strength: f64,
+    distance: usize,
 ) {
-    let strength = strength.clamp(0.15, 1.0);
-    for (radius_frac, alpha) in ripple_rings(time, 3) {
-        let r = 14.0 + radius_frac * max_radius;
-        let a = alpha * 90.0 * strength;
-        if a < 2.0 {
-            continue;
-        }
-        // Soft double stroke: wide faint halo + thin core,
-        // the same falloff language as the border beam.
-        painter.circle_stroke(center, r, Stroke::new(5.0_f32, rgba(color, a * 0.35)));
-        painter.circle_stroke(center, r, Stroke::new(1.6_f32, rgba(color, a)));
+    let intensity = ripple_cell_intensity(tier, age_secs * 1000.0, distance);
+    if intensity <= 0.003 {
+        return;
     }
-    // Source marker: steady dot + short ring on the
-    // strongest cell itself.
-    painter.circle_filled(center, 3.0, rgba(color, 200.0 * strength));
-    painter.circle_stroke(center, 8.0, Stroke::new(1.4_f32, rgba(color, 150.0 * strength)));
+    let spec = ripple_tier_spec(tier);
+    let (border_peak, fill_peak) = ripple_tier_peak(tier, strength);
+    // Pale fill pulse over the cell background (under
+    // the text layer): alpha caps keep numbers readable
+    // in both themes even at the source peak.
+    painter.rect_filled(rect, 8.0, rgba(color, fill_peak * intensity));
+    // Frame glow on the cell rect itself: soft halo +
+    // core, the border-beam falloff language, both
+    // stroked inside the rect so the frame never leaves
+    // the cell or doubles. Width steps down per ring so
+    // the source frame reads thickest.
+    let width_gain = match distance {
+        0 => 1.0,
+        1 => 0.8,
+        _ => 0.65,
+    };
+    let core_px = spec.border_px * width_gain;
+    let border_a = border_peak * intensity;
+    painter.rect_stroke(
+        rect.shrink(core_px),
+        (8.0 - core_px).max(2.0),
+        Stroke::new(core_px * 2.2, rgba(color, border_a * 0.28)),
+        StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        rect.shrink(core_px / 2.0),
+        (8.0 - core_px / 2.0).max(2.0),
+        Stroke::new(core_px, rgba(color, border_a)),
+        StrokeKind::Inside,
+    );
 }
 
 /// Violent-move shake offset (2.10.51): deterministic

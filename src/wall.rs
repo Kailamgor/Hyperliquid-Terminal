@@ -165,6 +165,14 @@ pub fn draw_cell(
     // Content inside the frame shakes; the frame, glow
     // and hit rect stay exactly on the cell rect.
     shake_amp: f32,
+    // Light ripple (2.10.53 tier, 2.10.54 cell pulse):
+    // (up, age secs, strength) when this cell's 1m
+    // violent move fired the light pulse. Own cell
+    // frame + fill only, never spreads to neighbours,
+    // drawn over the cell background under every number
+    // and the chart; the 1m% text, anomaly glow frame
+    // and shake are unchanged.
+    light_ripple: Option<(bool, f32, f64)>,
 ) -> (CellAction, Option<i64>, bool) {
     let resp = ui.allocate_rect(rect, Sense::click());
     let painter = ui.painter_at(rect);
@@ -192,6 +200,19 @@ pub fn draw_cell(
         Stroke::new(1.0_f32, pal.hairline),
         egui::StrokeKind::Inside,
     );
+    if let Some((up, age, strength)) = light_ripple {
+        let col = if up { pal.up } else { pal.down };
+        crate::anim::ripple_cell_glow(
+            &painter,
+            rect,
+            age,
+            col,
+            hyperliquid_terminal::model::RippleTier::Light,
+            strength,
+            0,
+        );
+        ui.ctx().request_repaint();
+    }
     let shake = crate::anim::shake_offset(
         ui.ctx().input(|i| i.time),
         shake_amp,
