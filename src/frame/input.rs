@@ -501,19 +501,7 @@ impl App {
                     (egui::Key::Num3, Scope::Xyz),
                 ] {
                     if pressed(key) {
-                        if self.view == View::Ripple && scope == Scope::Hl {
-                            // No HL combined pool on Grid
-                            // Ripple (2.10.51): 1 does not
-                            // silently jump to a scope the
-                            // top selector does not show.
-                            self.status_msg =
-                                if self.settings.lang == Lang::Zh {
-                                    "漣漪格冇 HL 合併池，用 2/3/4".to_string()
-                                } else {
-                                    "Grid Ripple has no HL combined pool - use 2/3/4"
-                                        .to_string()
-                                };
-                        } else if in_list {
+                        if in_list {
                             self.top48_scope = scope;
                             self.list_watch_tab = false;
                             self.list_sel = 0;

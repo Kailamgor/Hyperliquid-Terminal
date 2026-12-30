@@ -155,37 +155,13 @@ impl App {
                 );
             }
         }
-        // Violent-move shake (2.10.51, wall也震動): same
-        // trigger as Grid Ripple -- 1m move at 1.5x the
-        // 0.30% anomaly line (>= 0.45%) shakes, general
-        // anomaly keeps the glow frame only. At most the
-        // strongest 4 cells on the page shake.
-        let shake_amps = {
-            let strengths: Vec<f64> = (0..mode.cells())
-                .map(|slot| {
-                    let i = range.start + slot;
-                    let mv = if std::env::var("HLTERMINAL_ANOMALY").as_deref() == Ok("1")
-                        && (slot == 1 || slot == 2) {
-                        if slot == 1 { 0.62 } else { -0.55 }
-                    } else {
-                        self.markets
-                            .get(i)
-                            .and_then(|m| self.ticker_signals.get(&m.coin))
-                            .map(|s| s.1)
-                            .unwrap_or(0.0)
-                    };
-                    shake_strength(&[(1, mv as f64)])
-                })
-                .collect();
-            shake_amplitudes(&strengths)
-        };
         // Light ripples (2.10.53): Wall 1m violent cells
         // pulse their own frame/fill once each -- the light tier
         // under the Grid Ripple alarm tier. Same 1m trunk
-        // as the shake/glow (zero extra fetch), per-coin
+        // as the glow (zero extra fetch), per-coin
         // 60s cooldown, at most WALL_LIGHT_MAX_SOURCES
-        // rippling at once, strongest first. Shake
-        // amplitude is untouched: ripple never adds shake.
+        // rippling at once, strongest first. No shake
+        // on either page (2.10.57).
         // Preview pin: the anomaly shot hook keeps the
         // pulse alive (age pinned mid-pulse at draw time).
         let anomaly_pin =
@@ -363,7 +339,6 @@ impl App {
                     badge_selected,
                     badge_triggered,
                     load_label.as_deref(),
-                    shake_amps.get(slot).copied().unwrap_or(0.0),
                     self.wall_light_ripples
                         .iter()
                         .find(|a| a.coin == m.coin)

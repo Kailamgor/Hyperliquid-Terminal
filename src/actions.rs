@@ -424,18 +424,11 @@ impl App {
             return market_selector_index(Some((scope, self.picker_watch)), 0);
         }
         match self.view {
-            View::Wall if self.wall_watch => 3,
-            // Ripple top selector has no HL combined
-            // item (2.10.51): HL scope reads as Crypto.
-            View::Ripple => {
-                if self.wall_watch {
-                    3
-                } else if self.scope == Scope::Hl {
-                    Scope::Crypto.index()
-                } else {
-                    self.scope.index()
-                }
-            }
+            // Wall and Grid Ripple share the pool state
+            // (2.10.57: Ripple market button is the
+            // universal one again, 1 HL included -- the
+            // true scope, never HL-read-as-Crypto).
+            View::Wall | View::Ripple if self.wall_watch => 3,
             View::List if self.list_watch_tab => 3,
             View::List => self.top48_scope.index(),
             _ => self.scope.index(),
@@ -504,12 +497,6 @@ impl App {
         }
         match self.view {
             View::Wall | View::Ripple => {
-                // Ripple has no HL combined pool (2.10.51):
-                // a stray HL request there is ignored, the
-                // selector never shows a hidden scope.
-                if self.view == View::Ripple && next == 0 {
-                    return;
-                }
                 if next == 3 {
                     self.switch_wall_watch();
                 } else {

@@ -899,10 +899,11 @@ impl App {
             }
         }
 
-        // Alarm cell wave (2.10.54): the wave travels
-        // through the grid itself -- source cell frame +
-        // fill lights first, then Chebyshev neighbour
-        // rings light in turn, weaker per ring, two
+        // Alarm cell wave (2.10.54; spring propagation
+        // 2.10.57): the wave travels through the grid
+        // itself -- source cell frame + fill lights
+        // first, then Manhattan steps light in turn
+        // (75ms/step, diamond), weaker per step, two
         // waves. Painted over the cell backgrounds and
         // under the pass-2 text, so numbers stay fully
         // readable; no circles over the cells (the
@@ -927,7 +928,7 @@ impl App {
             let (src_r, src_c) = (src_slot / cols, src_slot % cols);
             for (slot, geom) in geoms.iter().enumerate() {
                 let (r, c) = (slot / cols, slot % cols);
-                let distance = r.abs_diff(src_r).max(c.abs_diff(src_c));
+                let distance = r.abs_diff(src_r) + c.abs_diff(src_c);
                 let painter = ui.painter_at(geom.rect);
                 anim::ripple_cell_glow(
                     &painter,
@@ -944,25 +945,6 @@ impl App {
             ui.ctx().request_repaint();
         }
 
-        // Violent-move shake (2.10.51): any horizon at
-        // 1.5x its sqrt-scaled anomaly line shakes; at
-        // most the strongest 4 cells on the page, content
-        // offset only, frames stay on the cell rect.
-        let shake_amps = {
-            let strengths: Vec<f64> = geoms
-                .iter()
-                .map(|g| {
-                    let moves: Vec<(i64, f64)> = cells[g.pool_idx]
-                        .changes
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(h, c)| c.map(|v| (RIPPLE_HORIZONS_MIN[h], v)))
-                        .collect();
-                    shake_strength(&moves)
-                })
-                .collect();
-            shake_amplitudes(&strengths)
-        };
         // Pass 2: one data row on top, last-hour chart
         // below (2.10.55), interaction per cell. The row
         // shows the 5m change only; 15m/1h/4h and the
@@ -979,12 +961,9 @@ impl App {
             let row = &self.ripple_rows[pool_idx];
             let rect = geom.rect;
             let painter = ui.painter_at(rect);
-            let shake = anim::shake_offset(
-                ui.ctx().input(|i| i.time),
-                shake_amps.get(gi).copied().unwrap_or(0.0),
-                pool_idx as f32 * 1.37,
-            );
-            let inner = rect.shrink(8.0).translate(shake);
+            // No shake (2.10.57): content never offsets;
+            // the alarm cell wave above is the signal.
+            let inner = rect.shrink(8.0);
             let sc = (rect.height() / 134.0).min(rect.width() / 200.0).clamp(0.62, 1.15);
             let measure = |text: &str, size: f32| -> f32 {
                 ui.ctx().fonts(|f| {

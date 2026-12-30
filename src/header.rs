@@ -231,6 +231,8 @@ impl App {
                 }
                 // Market is three tiers only (2.9.34):
                 // HL / Crypto / xyz; watchlist stays on key 4.
+                // (Grid Ripple picks market on its top
+                // four-cell selector row instead, 2.10.57.)
             }
             2 => {
                 for (i, tf) in TIMEFRAMES.iter().enumerate() {
@@ -423,6 +425,24 @@ impl App {
     }
 
     pub(crate) fn ui_header(&mut self, ui: &mut egui::Ui, pal: &theme::Palette, texts: &i18n::T, live: bool) {
+        // Grid Ripple market selector (2.10.57, Yip:
+        // 漣漪牆左上角 Hoover 用翻原本嗰一套 + 呢個列表
+        // 向上移動 1 HL 406): the four-cell selector row
+        // (1 HL / 2 Crypto / 3 xyz / 4 watchlist, counts
+        // from the one all_markets trunk -- the same
+        // ui_market_selector as the List/picker header)
+        // sits on the TOP row of the Ripple header, above
+        // the coin/price row, never down in row 2. Click
+        // picks, hover wheel steps with end stops,
+        // 1/2/3/4 keys; hover alone never switches (the
+        // 2.10.51/52 three-cell hover-to-switch selector
+        // is retired). 1 HL is the real combined pool.
+        // Narrow windows keep it on top too, full width,
+        // above the three boxes.
+        if self.view == View::Ripple {
+            self.ui_market_selector(ui, pal, texts);
+            ui.add_space(6.0);
+        }
         let current = self
             .markets
             .get(self.focus_idx)
@@ -565,15 +585,15 @@ impl App {
                 let steps = self.zone_side_wheel(ui, box3.response.rect, 3, pal);
                 self.apply_zone_steps(3, steps);
             });
-            // Narrow Grid Ripple keeps its sort button as
-            // a compact second row (same rule as the
-            // funding chip below): never squeezed into the
-            // three boxes.
+            // Narrow Grid Ripple (2.10.57): the four-cell
+            // market selector already sits on the top row
+            // (above these three boxes, full width, counts
+            // auto-fit never truncated); only the sort
+            // button keeps its compact row under the
+            // boxes (same rule as the funding chip below):
+            // never squeezed into the three boxes.
             if self.view == View::Ripple {
                 let zh = self.settings.lang == Lang::Zh;
-                ui.add_space(4.0);
-                let sel_w = ui.available_width();
-                self.ui_ripple_scope_selector(ui, pal, texts, sel_w);
                 ui.add_space(4.0);
                 let resp = ui.add(
                     egui::Button::new(
@@ -898,16 +918,12 @@ impl App {
         // List and Single; 1/2/3/4, T and G keys unchanged. ----
         ui.horizontal(|ui| {
             let zh = self.settings.lang == Lang::Zh;
-            // Grid Ripple top selector (2.10.51, Yip:
-            // tab 2 頂部移除1 / 用Hover / 移除此欄): the
-            // "1 HL" combined cell is removed on this page
-            // only -- Crypto / xyz / watchlist remain as a
-            // hover segmented row. Every other page keeps
-            // the one-button market selector with 1 HL.
-            if self.view == View::Ripple {
-                self.ui_ripple_scope_selector(ui, pal, texts, 300.0);
-            } else {
             // Market: one button, face = current market.
+            // Grid Ripple has no market button in this
+            // row (2.10.57): its four-cell selector row
+            // on the header top row owns market picking,
+            // no duplicate control.
+            if self.view != View::Ripple {
             let mstate = self.market_state();
             let mlabel = match mstate {
                 3 => format!("{} 4 {}", if zh { "市場" } else { "Market" }, texts.watchlist),
@@ -935,8 +951,8 @@ impl App {
             } else if resp.clicked() {
                 self.toggle_header_menu(1, resp.rect);
             }
-            }
             ui.separator();
+            }
             // TF: one button, face = current timeframe.
             let resp = ui
                 .add(
@@ -1269,119 +1285,18 @@ impl App {
 }
 
 impl App {
-    /// Grid Ripple top scope selector (2.10.51; hover
-    /// rule 2.10.52, Yip: 用回hover): three segmented
-    /// cells -- 2 Crypto / 3 xyz / 4 watchlist, no 1 HL
-    /// combined cell on this page. Hover to control:
-    /// entering a cell switches to it immediately, no
-    /// dwell and no click (the 2.10.51 250ms dwell read
-    /// as click-to-switch in use). Click, 2/3/4 keys and
-    /// the hover wheel switch exactly as before. Radius
-    /// 8, hover frame on the cell rect, exactly one
-    /// active cell (active tint + accent border/text,
-    /// never a solid fill).
-    pub(crate) fn ui_ripple_scope_selector(
-        &mut self,
-        ui: &mut egui::Ui,
-        pal: &theme::Palette,
-        texts: &i18n::T,
-        width: f32,
-    ) {
-        let zh = self.settings.lang == Lang::Zh;
-        let cur = self.market_state();
-        let labels = [
-            format!("2 {}", Scope::Crypto.label()),
-            format!("3 {}", Scope::Xyz.label()),
-            format!("4 {}", texts.watchlist),
-        ];
-        let (row, _) =
-            ui.allocate_exact_size(Vec2::new(width, 28.0), egui::Sense::hover());
-        let gap = 4.0;
-        let cell_w = (width - gap * 2.0) / 3.0;
-        let mut hovered_state: Option<usize> = None;
-        let mut clicked_state: Option<usize> = None;
-        for (i, state) in RIPPLE_SCOPE_STATES.into_iter().enumerate() {
-            let rect = Rect::from_min_size(
-                Pos2::new(row.left() + i as f32 * (cell_w + gap), row.top()),
-                Vec2::new(cell_w, 28.0),
-            );
-            let resp = ui
-                .interact(
-                    rect,
-                    ui.id().with(("ripple-scope", state)),
-                    egui::Sense::click(),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            let active = cur == state;
-            let painter = ui.painter_at(rect);
-            painter.rect(
-                rect,
-                8.0,
-                if active {
-                    pal.active_bg
-                } else if resp.hovered() {
-                    pal.raised_bg
-                } else {
-                    pal.inset_bg
-                },
-                egui::Stroke::new(
-                    1.0_f32,
-                    if active || resp.hovered() {
-                        pal.accent
-                    } else {
-                        pal.border
-                    },
-                ),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                &labels[i],
-                egui::FontId::proportional(13.0),
-                if active { pal.accent } else { pal.text },
-            );
-            if resp.hovered() {
-                hovered_state = Some(state);
-            }
-            if resp.clicked() {
-                clicked_state = Some(state);
-            }
-        }
-        // Wheel over the row steps scope, ends stop,
-        // never reaching the removed HL state.
-        let steps = self.zone_side_wheel(ui, row, 27, pal);
-        if steps != 0 {
-            let next = (cur as i32 + steps).clamp(1, 3) as usize;
-            if next != cur {
-                self.set_market_state(next);
-            }
-            return;
-        }
-        if let Some(state) = clicked_state {
-            if state != cur {
-                self.set_market_state(state);
-            }
-            return;
-        }
-        // Hover switch (2.10.52): entering a non-active
-        // cell switches immediately -- hover is the
-        // control, click is only a fallback. Hovering
-        // the active cell or off the row changes nothing.
-        if let Some(state) = ripple_hover_scope(cur, hovered_state) {
-            self.set_market_state(state);
-        }
-        let _ = zh;
-    }
-}
-
-impl App {
-    /// Scope label for the header coin button: on Grid
-    /// Ripple the effective scope (no HL combined cell
-    /// there), everywhere else the shared scope.
+    /// Scope label for the header coin button: the true
+    /// shared scope (2.10.57 -- Grid Ripple shows 1 HL
+    /// as HL again, the real combined pool, never
+    /// HL-read-as-Crypto); the Wall/Ripple watchlist
+    /// pool reads as watchlist, matching the pool note.
     pub(crate) fn header_scope_label(&self) -> &'static str {
-        if self.view == View::Ripple {
-            ripple_effective_scope(self.scope, self.wall_watch).0.label()
+        if matches!(self.view, View::Wall | View::Ripple) && self.wall_watch {
+            if self.settings.lang == Lang::Zh {
+                "自選"
+            } else {
+                "Watchlist"
+            }
         } else {
             self.scope.label()
         }

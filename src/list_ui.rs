@@ -13,7 +13,9 @@ impl App {
     /// market the same way (click, hover wheel with end
     /// stops, or the 1/2/3/4 keys). Selected = active tint
     /// + accent border + accent text; radius 8; 36px tall
-    /// like the sort/search row under it.
+    /// like the sort/search row under it. Also the Grid
+    /// Ripple header top row (2.10.57) -- one drawing
+    /// point for all three, hover alone never switches.
     pub(crate) fn ui_market_selector(
         &mut self,
         ui: &mut egui::Ui,
@@ -35,16 +37,47 @@ impl App {
         // Pixel-reverse: four equal cells + three gaps fill
         // the header width exactly (floor, never overflow).
         let cell_w = ((avail - gap * 3.0) / 4.0).floor().max(64.0);
+        // Auto-fit (2.10.57, Ripple top row incl. narrow
+        // windows): measure the longest label+count and
+        // shrink the font just enough that it fits the
+        // cell -- counts complete, never truncated.
+        let texts_full: Vec<String> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| {
+                if loaded {
+                    format!("{} \u{b7} {}", label, counts[i])
+                } else {
+                    label.clone()
+                }
+            })
+            .collect();
+        let max_w = texts_full
+            .iter()
+            .map(|t| {
+                ui.ctx().fonts(|f| {
+                    f.layout_no_wrap(
+                        t.clone(),
+                        egui::FontId::proportional(13.5),
+                        pal.text,
+                    )
+                    .size()
+                    .x
+                })
+            })
+            .fold(0.0f32, f32::max);
+        let font_size = if max_w > cell_w - 16.0 && max_w > 0.0 {
+            (13.5 * (cell_w - 16.0) / max_w).max(8.0)
+        } else {
+            13.5
+        };
         let mut picked: Option<usize> = None;
         let row = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for (i, label) in labels.iter().enumerate() {
                 let selected = i == current;
-                let text = if loaded {
-                    format!("{} \u{b7} {}", label, counts[i])
-                } else {
-                    label.clone()
-                };
+                let text = texts_full[i].clone();
+                let _ = label;
                 let (fill, stroke, color) = if selected {
                     (pal.active_bg, egui::Stroke::new(1.5_f32, pal.accent), pal.accent)
                 } else {
@@ -54,7 +87,7 @@ impl App {
                     .add_sized(
                         Vec2::new(cell_w, 36.0),
                         egui::Button::new(
-                            RichText::new(text).size(13.5).strong().color(color),
+                            RichText::new(text).size(font_size).strong().color(color),
                         )
                         .fill(fill)
                         .stroke(stroke),

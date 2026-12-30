@@ -806,6 +806,19 @@ pub fn ripple_cell_glow(
     distance: usize,
 ) {
     let intensity = ripple_cell_intensity(tier, age_secs * 1000.0, distance);
+    // Source mark (spring picked-cell outline, 2.10.57):
+    // the alarm source keeps a solid 2px direction-colour
+    // inset frame for the whole wave, even between pulse
+    // phases, so the origin never reads ambiguous. Alarm
+    // tier only; the light tier stays a soft nudge.
+    if tier == RippleTier::Alarm && distance == 0 {
+        painter.rect_stroke(
+            rect.shrink(1.0),
+            7.0,
+            Stroke::new(2.0_f32, rgba(color, 235.0)),
+            StrokeKind::Inside,
+        );
+    }
     if intensity <= 0.003 {
         return;
     }
@@ -823,7 +836,8 @@ pub fn ripple_cell_glow(
     let width_gain = match distance {
         0 => 1.0,
         1 => 0.8,
-        _ => 0.65,
+        2 => 0.65,
+        _ => 0.55,
     };
     let core_px = spec.border_px * width_gain;
     let border_a = border_peak * intensity;
@@ -839,21 +853,4 @@ pub fn ripple_cell_glow(
         Stroke::new(core_px, rgba(color, border_a)),
         StrokeKind::Inside,
     );
-}
-
-/// Violent-move shake offset (2.10.51): deterministic
-/// high-frequency jitter, amplitude capped by
-/// model::shake_amplitude. One drawing point shared by
-/// the Wall and Grid Ripple cells; the cell frame and
-/// hit rect never move -- only the content inside shakes,
-/// so frames stay aligned and neighbours never collide.
-pub fn shake_offset(time: f64, amplitude: f32, seed: f32) -> Vec2 {
-    if amplitude <= 0.0 {
-        return Vec2::ZERO;
-    }
-    let t = time as f32;
-    Vec2::new(
-        amplitude * (t * 47.0 + seed).sin(),
-        amplitude * 0.6 * (t * 59.0 + seed * 1.7).sin(),
-    )
 }

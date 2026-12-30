@@ -161,17 +161,14 @@ pub fn draw_cell(
     // label while the cell has no candles yet; None
     // once data is in. Never the old big loading text.
     load_label: Option<&str>,
-    // Violent-move shake amplitude (2.10.51): 0 = still.
-    // Content inside the frame shakes; the frame, glow
-    // and hit rect stay exactly on the cell rect.
-    shake_amp: f32,
     // Light ripple (2.10.53 tier, 2.10.54 cell pulse):
     // (up, age secs, strength) when this cell's 1m
     // violent move fired the light pulse. Own cell
     // frame + fill only, never spreads to neighbours,
     // drawn over the cell background under every number
-    // and the chart; the 1m% text, anomaly glow frame
-    // and shake are unchanged.
+    // and the chart; the 1m% text and anomaly glow
+    // frame are unchanged. No cell shake (2.10.57):
+    // content never offsets.
     light_ripple: Option<(bool, f32, f64)>,
 ) -> (CellAction, Option<i64>, bool) {
     let resp = ui.allocate_rect(rect, Sense::click());
@@ -213,15 +210,7 @@ pub fn draw_cell(
         );
         ui.ctx().request_repaint();
     }
-    let shake = crate::anim::shake_offset(
-        ui.ctx().input(|i| i.time),
-        shake_amp,
-        slot as f32 * 1.37,
-    );
-    if shake_amp > 0.0 {
-        ui.ctx().request_repaint();
-    }
-    let inner = rect.shrink(8.0).translate(shake);
+    let inner = rect.shrink(8.0);
     // Text scales with the cell both ways: big-cell modes scale up,
     // narrow cells scale DOWN (to 0.62) so coin/window%/price/24h%
     // never overlap; secondary labels drop out when very narrow.

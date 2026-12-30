@@ -608,29 +608,25 @@ mod tests {
 
 }
 
-/// Violent-move shake (2.10.51, Yip: 有劇烈波動就震動 /
-/// wall也震動): one trigger rule for Grid Ripple and the
-/// Wall. The existing 1m anomaly threshold is
-/// |move| >= 0.30% (ANOMALY_MOVE_PCT, glow frame only);
-/// scaled by sqrt(minutes) it gives the per-horizon
-/// anomaly line (5m 0.67%, 15m 1.16%, 1h 2.32%, 4h
-/// 4.65%). A move is "violent" -- and shakes -- at 1.5x
+/// Violent-move line (2.10.51 trigger, shake removed
+/// 2.10.57 Yip: 不要震動 -- neither Grid Ripple nor the
+/// Wall offsets cell content any more; the cell wave /
+/// Wall light pulse / alarm card / glow frame stay).
+/// One trigger rule for the alarm classification and
+/// the Wall light pulse: the existing 1m anomaly
+/// threshold is |move| >= 0.30% (ANOMALY_MOVE_PCT, glow
+/// frame only); scaled by sqrt(minutes) it gives the
+/// per-horizon anomaly line (5m 0.67%, 15m 1.16%,
+/// 1h 2.32%, 4h 4.65%). A move is "violent" at 1.5x
 /// that line (Wall 1m >= 0.45%, Ripple 5m >= 1.01% /
-/// 15m >= 1.74% / 1h >= 3.49% / 4h >= 6.97%). Thresholds
-/// are uncalibrated and labelled as such.
-pub const SHAKE_RATIO: f64 = 1.5;
-/// At most this many cells shake at once per page (the
-/// strongest ones), so a market-wide move never turns
-/// the whole grid unreadable.
-pub const SHAKE_MAX_CELLS: usize = 4;
-/// Shake amplitude cap in points: visible, never wild,
-/// never pushing into the 8px grid gap.
-pub const SHAKE_MAX_PX: f32 = 2.5;
+/// 15m >= 1.74% / 1h >= 3.49% / 4h >= 6.97%).
+/// Thresholds are uncalibrated and labelled as such.
+pub const VIOLENT_RATIO: f64 = 1.5;
 
 /// Violent-move strength: max over horizons of
-/// |change| / scaled-anomaly-threshold. >= SHAKE_RATIO
-/// shakes. `moves` is (horizon minutes, change %).
-pub fn shake_strength(moves: &[(i64, f64)]) -> f64 {
+/// |change| / scaled-anomaly-threshold. >= VIOLENT_RATIO
+/// is violent. `moves` is (horizon minutes, change %).
+pub fn violent_strength(moves: &[(i64, f64)]) -> f64 {
     moves
         .iter()
         .map(|(min, pct)| {
@@ -640,116 +636,45 @@ pub fn shake_strength(moves: &[(i64, f64)]) -> f64 {
         .fold(0.0f64, f64::max)
 }
 
-/// Shake amplitude in points for a strength: 0 below the
-/// violent line, then growing with strength, capped.
-pub fn shake_amplitude(strength: f64) -> f32 {
-    // 1e-6 tolerance: the 0.30% anomaly constant is f32,
-    // so an exact 0.45% 1m move lands a hair under 1.5x.
-    if strength < SHAKE_RATIO - 1e-6 {
-        0.0
-    } else {
-        (0.8 + (strength - SHAKE_RATIO) as f32 * 0.9).min(SHAKE_MAX_PX)
-    }
-}
-
-/// Which of the page's cells shake: the strongest
-/// SHAKE_MAX_CELLS at/over the violent line. Returns
-/// per-cell amplitude (0 = still).
-pub fn shake_amplitudes(strengths: &[f64]) -> Vec<f32> {
-    let mut ranked: Vec<usize> = (0..strengths.len())
-        .filter(|&i| strengths[i] >= SHAKE_RATIO - 1e-6)
-        .collect();
-    ranked.sort_by(|&a, &b| {
-        strengths[b]
-            .partial_cmp(&strengths[a])
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.cmp(&b))
-    });
-    let mut out = vec![0.0f32; strengths.len()];
-    for &i in ranked.iter().take(SHAKE_MAX_CELLS) {
-        out[i] = shake_amplitude(strengths[i]);
-    }
-    out
-}
-
 #[cfg(test)]
-mod shake_tests {
+mod violent_tests {
     use super::*;
 
     #[test]
-    fn shake_trigger_scales_from_1m_anomaly() {
+    fn violent_line_scales_from_1m_anomaly() {
         // Wall: 1m anomaly 0.30% glows only; violent at
-        // 1.5x = 0.45% shakes.
-        assert!(shake_strength(&[(1, 0.30)]) < SHAKE_RATIO);
-        assert!(shake_amplitude(shake_strength(&[(1, -0.45)])) > 0.0);
+        // 1.5x = 0.45% (light pulse, no shake).
+        assert!(violent_strength(&[(1, 0.30)]) < VIOLENT_RATIO);
+        assert!(violent_strength(&[(1, -0.45)]) >= VIOLENT_RATIO - 1e-6);
         // Ripple horizons scale by sqrt(minutes).
-        assert!(shake_strength(&[(5, 0.9)]) < SHAKE_RATIO);
-        assert!(shake_strength(&[(5, 1.05)]) >= SHAKE_RATIO);
-        assert!(shake_strength(&[(240, 6.0)]) < SHAKE_RATIO);
-        assert!(shake_strength(&[(240, 7.2)]) >= SHAKE_RATIO);
+        assert!(violent_strength(&[(5, 0.9)]) < VIOLENT_RATIO);
+        assert!(violent_strength(&[(5, 1.05)]) >= VIOLENT_RATIO);
+        assert!(violent_strength(&[(240, 6.0)]) < VIOLENT_RATIO);
+        assert!(violent_strength(&[(240, 7.2)]) >= VIOLENT_RATIO);
         // Any one horizon can trigger.
         assert!(
-            shake_strength(&[(5, 0.1), (15, 0.2), (60, 3.6), (240, 1.0)])
-                >= SHAKE_RATIO
+            violent_strength(&[(5, 0.1), (15, 0.2), (60, 3.6), (240, 1.0)])
+                >= VIOLENT_RATIO
         );
-        assert_eq!(shake_strength(&[]), 0.0);
-    }
-
-    #[test]
-    fn shake_amplitude_capped_and_cell_count_limited() {
-        assert_eq!(shake_amplitude(1.49), 0.0);
-        assert!(shake_amplitude(1.5) >= 0.8);
-        assert_eq!(shake_amplitude(100.0), SHAKE_MAX_PX);
-        // Six violent cells: only the strongest four shake.
-        let strengths = [2.0, 5.0, 1.6, 4.0, 3.0, 1.0];
-        let amps = shake_amplitudes(&strengths);
-        assert_eq!(amps.iter().filter(|a| **a > 0.0).count(), 4);
-        assert_eq!(amps[2], 0.0); // weakest violent stays still
-        assert_eq!(amps[5], 0.0); // below the line
-        assert!(amps.iter().all(|a| *a <= SHAKE_MAX_PX));
+        assert_eq!(violent_strength(&[]), 0.0);
     }
 }
 
-/// Grid Ripple scope (2.10.51, Yip: tab 2 頂部移除1 /
-/// 用Hover): the Ripple top selector carries only
-/// Crypto / xyz / watchlist -- no HL combined pool on
-/// this page. Other pages keep 1 HL / 2 Crypto / 3 xyz /
-/// 4 watchlist unchanged. Entering Ripple while the
-/// shared scope is HL therefore reads as Crypto here
-/// (the shared scope itself is not mutated, so Wall
-/// still returns to HL); watchlist wins as on the Wall.
-/// Returns (effective scope, watch).
+/// Grid Ripple scope (2.10.57, Yip: 漣漪牆左上角 Hoover
+/// 用翻原本嗰一套 + 呢個列表向上移動 1 HL 406): the
+/// Ripple header top row is the four-cell market
+/// selector again -- 1 HL / 2 Crypto / 3 xyz /
+/// 4 watchlist with counts, click picks, hover wheel
+/// steps with end stops, 1/2/3/4 keys, hover alone
+/// never switches. The
+/// 2.10.51/52 three-cell hover-to-switch selector (no
+/// 1 HL, HL silently read as Crypto) is retired: the
+/// effective scope is the true shared scope, so 1 HL is
+/// the real combined Crypto+xyz pool (7-day-volume
+/// top 100 across both). Watchlist still wins over
+/// scope, mirroring the Wall pool. Returns (scope, watch).
 pub fn ripple_effective_scope(scope: Scope, watch: bool) -> (Scope, bool) {
-    if watch {
-        (scope, true)
-    } else if scope == Scope::Hl {
-        (Scope::Crypto, false)
-    } else {
-        (scope, false)
-    }
-}
-
-/// Market-state indices offered on the Ripple top
-/// selector (1 Crypto / 2 xyz in Scope::index terms,
-/// 3 watchlist). Index 0 (HL combined) is absent by
-/// design on this page only.
-pub const RIPPLE_SCOPE_STATES: [usize; 3] = [1, 2, 3];
-
-/// Hover switch rule (2.10.52, Yip: 用回hover, pinned on
-/// the 3 xyz cell): hovering a scope cell switches to it
-/// immediately on entry -- no dwell, no click. The
-/// 2.10.51 250ms dwell read as click-to-switch in use.
-/// Hovering the active cell, hovering nothing, or a
-/// state this page does not offer (0 = HL combined)
-/// switches nothing. Click / 2/3/4 keys / hover wheel
-/// keep working exactly as before.
-pub fn ripple_hover_scope(cur: usize, hovered: Option<usize>) -> Option<usize> {
-    match hovered {
-        Some(state) if state != cur && RIPPLE_SCOPE_STATES.contains(&state) => {
-            Some(state)
-        }
-        _ => None,
-    }
+    (scope, watch)
 }
 
 #[cfg(test)]
@@ -757,10 +682,12 @@ mod scope_tests {
     use super::*;
 
     #[test]
-    fn ripple_scope_has_no_hl_combined() {
+    fn ripple_scope_is_the_true_scope_including_hl() {
+        // 2.10.57: 1 HL is back and means the real
+        // combined pool -- never silently Crypto.
         assert_eq!(
             ripple_effective_scope(Scope::Hl, false),
-            (Scope::Crypto, false)
+            (Scope::Hl, false)
         );
         assert_eq!(
             ripple_effective_scope(Scope::Crypto, false),
@@ -770,24 +697,15 @@ mod scope_tests {
             ripple_effective_scope(Scope::Xyz, false),
             (Scope::Xyz, false)
         );
+        // Watchlist still wins over scope.
         assert_eq!(
             ripple_effective_scope(Scope::Hl, true),
             (Scope::Hl, true)
         );
-        assert_eq!(RIPPLE_SCOPE_STATES, [1, 2, 3]);
-        assert!(!RIPPLE_SCOPE_STATES.contains(&0));
-    }
-
-    #[test]
-    fn ripple_hover_switches_on_entry_no_dwell() {
-        // Hovering another cell switches at once (2.10.52).
-        assert_eq!(ripple_hover_scope(1, Some(2)), Some(2));
-        assert_eq!(ripple_hover_scope(2, Some(3)), Some(3));
-        assert_eq!(ripple_hover_scope(3, Some(1)), Some(1));
-        // Active cell / no hover / HL combined: no switch.
-        assert_eq!(ripple_hover_scope(1, Some(1)), None);
-        assert_eq!(ripple_hover_scope(2, None), None);
-        assert_eq!(ripple_hover_scope(1, Some(0)), None);
+        assert_eq!(
+            ripple_effective_scope(Scope::Crypto, true),
+            (Scope::Crypto, true)
+        );
     }
 }
 
@@ -864,8 +782,8 @@ mod ref_candle_tests {
 /// stop / size anywhere. Pure logic over the existing
 /// 5m/15m/1h/4h changes; zero extra fetch.
 ///
-/// "Violent" reuses the shake line exactly: a horizon is
-/// violent at SHAKE_RATIO (1.5x) its sqrt(minutes)-scaled
+/// "Violent" is the violent line above: a horizon is
+/// violent at VIOLENT_RATIO (1.5x) its sqrt(minutes)-scaled
 /// anomaly threshold (5m >= ~1.01%, 15m >= ~1.74%,
 /// 1h >= ~3.49%). The 1h change is the trend reference:
 /// |1h| >= ALARM_TREND_MIN_PCT reads as a trend, flatter
@@ -929,7 +847,7 @@ impl RippleAlarmKind {
 /// One classified alarm candidate. `up` is the violent
 /// move's direction (the short push, or the hour for
 /// HourExtreme); `strength` is the strongest violent
-/// horizon's ratio to its anomaly line (>= SHAKE_RATIO);
+/// horizon's ratio to its anomaly line (>= VIOLENT_RATIO);
 /// `trigger_horizon` indexes RIPPLE_HORIZONS_MIN.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RippleAlarm {
@@ -946,8 +864,9 @@ fn alarm_ratio(horizon: usize, pct: f64) -> f64 {
 }
 
 fn alarm_violent(ratio: f64) -> bool {
-    // Same f32-constant tolerance as shake_amplitude.
-    ratio >= SHAKE_RATIO - 1e-6
+    // f32-constant tolerance: an exact 0.45% 1m move
+    // lands a hair under 1.5x the f32 anomaly constant.
+    ratio >= VIOLENT_RATIO - 1e-6
 }
 
 /// Classify one coin's horizon changes. The 1h change is
@@ -1115,7 +1034,7 @@ mod alarm_tests {
         assert_eq!(a.kind, RippleAlarmKind::Trend);
         assert!(a.up);
         assert_eq!(a.trigger_horizon, 0);
-        assert!(a.strength >= SHAKE_RATIO);
+        assert!(a.strength >= VIOLENT_RATIO);
         // Down version: 15m violent down inside a down hour.
         let a = ripple_alarm(&[Some(-0.4), Some(-2.1), Some(-2.6), Some(0.8)])
             .expect("trend down alarm");
@@ -1281,9 +1200,10 @@ mod alarm_tests {
 /// The ripple is a wave travelling through the GRID
 /// itself, never circles drawn over the cells: the
 /// source cell lights first (semantic frame glow + pale
-/// fill pulse, radius 8 on the cell rect), then each
-/// Chebyshev ring of neighbours lights after
-/// `ring_delay_ms`, weaker per ring, and fades. Only
+/// fill pulse, radius 8 on the cell rect, solid 2px
+/// inset outline marking the origin), then each
+/// Manhattan step of neighbours lights after
+/// `ring_delay_ms`, weaker per step, and fades. Only
 /// the frame and the fill move -- text and numbers stay
 /// fully readable for the whole wave (effects never
 /// cover data; the frame is one concept).
@@ -1303,11 +1223,11 @@ pub enum RippleTier {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RippleTierSpec {
-    /// Chebyshev rings of neighbours the wave reaches
+    /// Manhattan steps of neighbours the wave reaches
     /// beyond the source cell. Light: 0 (own cell only,
-    /// never spreads). Alarm: 2.
+    /// never spreads). Alarm: 3.
     pub spread_rings: usize,
-    /// Delay before each successive ring lights.
+    /// Delay before each successive step lights.
     pub ring_delay_ms: i64,
     /// Total wave run time, all waves included.
     pub duration_ms: i64,
@@ -1337,12 +1257,21 @@ pub fn ripple_tier_spec(tier: RippleTier) -> RippleTierSpec {
             fill_alpha: 26.0,
             alert_info: false,
         },
-        // Source lights strongest and longest, then two
-        // neighbour rings light in turn, two waves over
-        // ~3.6s, with the alert card + cell marker.
+        // Source lights strongest and longest, then the
+        // wave steps outward cell by cell, two waves
+        // over ~3.6s, with the alert card + cell marker.
+        // Propagation follows the spring page grid
+        // ripple (2.10.57 reference: Manhattan distance,
+        // per-step delay, peak at 35% of the pulse --
+        // adapted, not copied: 75ms/step here vs their
+        // 55ms on 40 tiny cells, spread capped at 3
+        // steps with decaying gain instead of the whole
+        // grid at equal strength, so the source stays
+        // unambiguous over data cells; no scale transform
+        // -- content never moves or distorts).
         RippleTier::Alarm => RippleTierSpec {
-            spread_rings: 2,
-            ring_delay_ms: 220,
+            spread_rings: 3,
+            ring_delay_ms: 75,
             duration_ms: ALARM_RIPPLE_MS,
             waves: 2,
             border_px: 2.6,
@@ -1355,13 +1284,13 @@ pub fn ripple_tier_spec(tier: RippleTier) -> RippleTierSpec {
 
 /// Strength scaling inside a tier: (border_alpha,
 /// fill_alpha) peaks at the source cell for a violent
-/// strength (>= SHAKE_RATIO). Both capped per tier with
+/// strength (>= VIOLENT_RATIO). Both capped per tier with
 /// a hard gap between tiers -- light max border alpha
 /// 110 / fill 26 stays under alarm min 168 / 41.6.
 pub fn ripple_tier_peak(tier: RippleTier, strength: f64) -> (f32, f32) {
     let spec = ripple_tier_spec(tier);
     // 0 at the violent line, 1 at 3x the anomaly line.
-    let t = ((strength - SHAKE_RATIO) / (3.0 - SHAKE_RATIO)).clamp(0.0, 1.0) as f32;
+    let t = ((strength - VIOLENT_RATIO) / (3.0 - VIOLENT_RATIO)).clamp(0.0, 1.0) as f32;
     match tier {
         RippleTier::Light => (
             spec.border_alpha * (0.7 + 0.3 * t),
@@ -1374,20 +1303,22 @@ pub fn ripple_tier_peak(tier: RippleTier, strength: f64) -> (f32, f32) {
     }
 }
 
-/// Cell-wave intensity 0..=1 for one cell at Chebyshev
-/// `distance` from the source, `age_ms` after the
-/// trigger fired. Pure function of time -- no state.
+/// Cell-wave intensity 0..=1 for one cell at Manhattan
+/// `distance` from the source (spring grid-ripple
+/// propagation, 2.10.57), `age_ms` after the trigger
+/// fired. Pure function of time -- no state.
 ///
-/// Each wave lights the source first, then ring d after
-/// d * ring_delay_ms. A cell's pulse attacks fast
-/// (smoothstep over the first 18%), then decays
-/// ease-out; the source pulse runs longer and every
-/// ring out is weaker (1.0 / 0.62 / 0.38), so the
-/// source stays the strongest, longest-lit cell and
-/// the wave visibly travels outward. The second alarm
-/// wave lands softer (0.7x). Cells beyond spread_rings
-/// never light -- the light tier (spread 0) can never
-/// touch a neighbour.
+/// Each wave lights the source first, then step d after
+/// d * ring_delay_ms (75ms, spring-adapted). A cell's
+/// pulse envelope peaks at 35% of its length (the
+/// spring keyframe), smoothstep up then ease-out decay;
+/// the source pulse runs longer and every step out is
+/// weaker (1.0 / 0.62 / 0.38 / 0.22), so the source
+/// stays the strongest, longest-lit cell and the wave
+/// visibly travels outward as a diamond. The second
+/// alarm wave lands softer (0.7x). Cells beyond
+/// spread_rings never light -- the light tier
+/// (spread 0) can never touch a neighbour.
 pub fn ripple_cell_intensity(tier: RippleTier, age_ms: f32, distance: usize) -> f32 {
     let spec = ripple_tier_spec(tier);
     if distance > spec.spread_rings || age_ms < 0.0 || age_ms >= spec.duration_ms as f32 {
@@ -1410,7 +1341,8 @@ pub fn ripple_cell_intensity(tier: RippleTier, age_ms: f32, distance: usize) -> 
     let ring_gain = match distance {
         0 => 1.0,
         1 => 0.62,
-        _ => 0.38,
+        2 => 0.38,
+        _ => 0.22,
     };
     let mut best = 0.0f32;
     for w in 0..spec.waves {
@@ -1420,20 +1352,27 @@ pub fn ripple_cell_intensity(tier: RippleTier, age_ms: f32, distance: usize) -> 
             continue;
         }
         let u = local / pulse_ms;
-        let attack = (u / 0.18).clamp(0.0, 1.0);
-        let attack = attack * attack * (3.0 - 2.0 * attack);
-        let decay = (1.0 - u).powf(1.35);
+        // Spring keyframe envelope: rise to the peak at
+        // 35% of the pulse, then ease-out decay to zero
+        // at the end (their scale/brightness peak, here
+        // border/fill alpha -- content never scales).
+        let envelope = if u < 0.35 {
+            let a = u / 0.35;
+            a * a * (3.0 - 2.0 * a)
+        } else {
+            ((1.0 - u) / 0.65).powf(1.35)
+        };
         let wave_gain = if w == 0 { 1.0 } else { 0.7 };
-        best = best.max(attack * decay * ring_gain * wave_gain);
+        best = best.max(envelope * ring_gain * wave_gain);
     }
     best.clamp(0.0, 1.0)
 }
 
 /// Wall light ripple (2.10.53): the existing Wall 1m
 /// violent line unchanged -- |1m| >= 0.45% (1.5x the
-/// 0.30% anomaly line, the shake trigger). The 1m%
-/// text, anomaly glow frame and violent shake all stay
-/// exactly as 2.10.52; this only adds the light pulse.
+/// 0.30% anomaly line). The 1m% text and anomaly glow
+/// frame stay; the light pulse is the violent signal
+/// (cell shake removed 2.10.57, both pages).
 /// Missing 1m signal (None) never triggers.
 pub const WALL_LIGHT_COOLDOWN_MS: i64 = 60_000;
 pub const WALL_LIGHT_FLIP_MIN_MS: i64 = 20_000;
@@ -1442,7 +1381,7 @@ pub const WALL_LIGHT_RIPPLE_MS: i64 = 900;
 
 pub fn wall_light_ripple(move_1m_pct: Option<f32>) -> Option<(bool, f64)> {
     let mv = move_1m_pct? as f64;
-    let strength = shake_strength(&[(1, mv)]);
+    let strength = violent_strength(&[(1, mv)]);
     if alarm_violent(strength) {
         Some((mv > 0.0, strength))
     } else {
@@ -1495,9 +1434,9 @@ mod tier_tests {
         let light = ripple_tier_spec(RippleTier::Light);
         let alarm = ripple_tier_spec(RippleTier::Alarm);
         // Spread is the headline gap: light never leaves
-        // its own cell, alarm reaches two neighbour rings.
+        // its own cell, alarm reaches three Manhattan steps.
         assert_eq!(light.spread_rings, 0);
-        assert_eq!(alarm.spread_rings, 2);
+        assert_eq!(alarm.spread_rings, 3); // Manhattan steps (2.10.57 spring)
         assert!(light.ring_delay_ms < alarm.ring_delay_ms);
         assert!(light.border_px < alarm.border_px);
         assert!(light.duration_ms < alarm.duration_ms);
@@ -1507,11 +1446,11 @@ mod tier_tests {
         // tier's peaks stay under the alarm tier's
         // minimum on both frame and fill alpha.
         let (light_b, light_f) = ripple_tier_peak(RippleTier::Light, 99.0);
-        let (alarm_b, alarm_f) = ripple_tier_peak(RippleTier::Alarm, SHAKE_RATIO);
+        let (alarm_b, alarm_f) = ripple_tier_peak(RippleTier::Alarm, VIOLENT_RATIO);
         assert!(light_b < alarm_b, "{light_b} vs {alarm_b}");
         assert!(light_f < alarm_f, "{light_f} vs {alarm_f}");
         // Scaling is monotone inside a tier and capped.
-        let (b0, f0) = ripple_tier_peak(RippleTier::Alarm, SHAKE_RATIO);
+        let (b0, f0) = ripple_tier_peak(RippleTier::Alarm, VIOLENT_RATIO);
         let (b1, f1) = ripple_tier_peak(RippleTier::Alarm, 3.0);
         let (b2, f2) = ripple_tier_peak(RippleTier::Alarm, 99.0);
         assert!(b0 < b1 && f0 < f1);
@@ -1526,23 +1465,31 @@ mod tier_tests {
             assert_eq!(ripple_cell_intensity(RippleTier::Light, age, 2), 0.0);
         }
         assert!(ripple_cell_intensity(RippleTier::Light, 250.0, 0) > 0.3);
-        // Alarm: ring 1 is dark until its delay, ring 2
-        // until twice the delay -- the wave travels.
-        assert_eq!(ripple_cell_intensity(RippleTier::Alarm, 100.0, 1), 0.0);
-        assert_eq!(ripple_cell_intensity(RippleTier::Alarm, 300.0, 2), 0.0);
-        assert!(ripple_cell_intensity(RippleTier::Alarm, 450.0, 1) > 0.0);
-        assert!(ripple_cell_intensity(RippleTier::Alarm, 700.0, 2) > 0.0);
+        // Alarm (spring-adapted, 2.10.57): step 1 is
+        // dark until 75ms, step 2 until 150ms, step 3
+        // until 225ms -- the diamond wave travels.
+        assert_eq!(ripple_cell_intensity(RippleTier::Alarm, 50.0, 1), 0.0);
+        assert_eq!(ripple_cell_intensity(RippleTier::Alarm, 100.0, 2), 0.0);
+        assert_eq!(ripple_cell_intensity(RippleTier::Alarm, 200.0, 3), 0.0);
+        assert!(ripple_cell_intensity(RippleTier::Alarm, 300.0, 1) > 0.0);
+        assert!(ripple_cell_intensity(RippleTier::Alarm, 400.0, 3) > 0.0);
         // Beyond the spread: never.
-        assert_eq!(ripple_cell_intensity(RippleTier::Alarm, 700.0, 3), 0.0);
-        // Peak intensity falls ring by ring.
+        assert_eq!(ripple_cell_intensity(RippleTier::Alarm, 700.0, 4), 0.0);
+        // Peak intensity falls step by step (decay kept,
+        // unlike the spring page's equal-strength grid).
         let peak = |d: usize| {
             (0..3600)
                 .map(|ms| ripple_cell_intensity(RippleTier::Alarm, ms as f32, d))
                 .fold(0.0f32, f32::max)
         };
-        assert!(peak(0) > peak(1) && peak(1) > peak(2) && peak(2) > 0.0);
+        assert!(peak(0) > peak(1) && peak(1) > peak(2) && peak(2) > peak(3) && peak(3) > 0.0);
+        // Envelope peaks at 35% of the source pulse
+        // (1404ms): brighter at ~490ms than at 150ms or
+        // 1100ms in wave one.
+        let src = |ms: f32| ripple_cell_intensity(RippleTier::Alarm, ms, 0);
+        assert!(src(490.0) > src(150.0) && src(490.0) > src(1100.0));
         // Source outlasts its neighbours in wave one:
-        // at 1250ms ring 1 (220+936) is done, source
+        // at 1250ms step 1 (75+936) is done, source
         // (1404ms pulse) still lit.
         assert_eq!(ripple_cell_intensity(RippleTier::Alarm, 1250.0, 1), 0.0);
         assert!(ripple_cell_intensity(RippleTier::Alarm, 1250.0, 0) > 0.0);
@@ -1562,7 +1509,7 @@ mod tier_tests {
         assert_eq!(wall_light_ripple(Some(0.30)), None);
         assert_eq!(wall_light_ripple(Some(0.44)), None);
         let (up, strength) = wall_light_ripple(Some(0.45)).expect("violent up");
-        assert!(up && strength >= SHAKE_RATIO - 1e-6);
+        assert!(up && strength >= VIOLENT_RATIO - 1e-6);
         let (up, _) = wall_light_ripple(Some(-0.62)).expect("violent down");
         assert!(!up);
         // Missing signal never triggers.
