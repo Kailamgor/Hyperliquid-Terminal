@@ -357,38 +357,36 @@ pub fn draw_nav_icon(painter: &egui::Painter, icon: NavIcon, center: Pos2, color
     match icon {
         NavIcon::Wall => draw_wall_icon(painter, center, color),
         NavIcon::Ripple => {
-            // Grid Ripple (2.10.51): a 2x2 cell grid with
-            // concentric ripple arcs expanding from the
-            // lower-left cell -- same hand-drawn vector
-            // language as the Wall icon, no glyph/emoji.
-            let rect = Rect::from_center_size(center, Vec2::splat(15.0));
-            painter.rect_stroke(rect, 2.5, stroke, egui::StrokeKind::Inside);
-            painter.line_segment(
-                [Pos2::new(center.x, rect.top() + 1.0),
-                 Pos2::new(center.x, rect.bottom() - 1.0)],
-                Stroke::new(1.1_f32, color),
-            );
-            painter.line_segment(
-                [Pos2::new(rect.left() + 1.0, center.y),
-                 Pos2::new(rect.right() - 1.0, center.y)],
-                Stroke::new(1.1_f32, color),
-            );
-            let src = Pos2::new(center.x - 3.7, center.y + 3.7);
-            painter.circle_filled(src, 1.7, color);
-            for r in [3.4_f32, 6.2] {
-                // Quarter arcs opening toward the top-right,
-                // clipped by eye to stay inside the tile.
-                let pts: Vec<Pos2> = (0..=10)
-                    .map(|i| {
-                        let a = -std::f32::consts::FRAC_PI_2
-                            + (i as f32 / 10.0) * std::f32::consts::FRAC_PI_2;
-                        Pos2::new(src.x + r * a.cos(), src.y + r * a.sin())
-                    })
-                    .collect();
-                for w in pts.windows(2) {
-                    painter.line_segment([w[0], w[1]], Stroke::new(1.3_f32, color));
-                }
+            // Grid Ripple (2.10.59, Yip: icon change to
+            // the 5x5 square-grid one): a square tile
+            // ruled into 5x5 small square cells, centre
+            // cell filled as the ripple source. Hand-
+            // drawn vector like every nav icon, no glyph
+            // / emoji. Distinct from the Wall icon (one
+            // tile in thirds, coarse 3x3) by the fine
+            // 5x5 ruling + filled centre.
+            let side = 16.0;
+            let rect = Rect::from_center_size(center, Vec2::splat(side));
+            painter.rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
+            let step = side / 5.0;
+            for i in 1..5 {
+                let t = rect.left() + step * i as f32;
+                painter.line_segment(
+                    [Pos2::new(t, rect.top() + 1.0),
+                     Pos2::new(t, rect.bottom() - 1.0)],
+                    Stroke::new(0.9_f32, color),
+                );
+                let t = rect.top() + step * i as f32;
+                painter.line_segment(
+                    [Pos2::new(rect.left() + 1.0, t),
+                     Pos2::new(rect.right() - 1.0, t)],
+                    Stroke::new(0.9_f32, color),
+                );
             }
+            // Centre cell (the source) filled, inset so
+            // the ruling stays visible around it.
+            let centre = Rect::from_center_size(center, Vec2::splat(step - 1.2));
+            painter.rect_filled(centre, 0.8, color);
         }
         NavIcon::List => {
             // Three rows: dot + line, like list rows.

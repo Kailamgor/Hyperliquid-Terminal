@@ -50,8 +50,7 @@
 //!
 //! Alert card placement (2.10.56, Yip: "警報 擺在hover
 //! 右邊" + top-right pin "這裏"): the fresh-alarm card
-//! leaves the bottom strip (the raffle event card owns
-//! the strip again full-time) and floats immediately
+//! leaves the bottom strip and floats immediately
 //! right of the hover detail card, top-aligned; at the
 //! right edge the pair shifts left so the alarm hugs
 //! the content right edge, still on the hover card's
@@ -59,6 +58,18 @@
 //! corner. Same Foreground layer + picker/dropdown/
 //! popup suppression as the hover card; click still
 //! selects the coin and jumps to its page.
+//!
+//! Event card placement (2.10.59, Yip: event card to
+//! the page top-right): the 5s raffle card leaves the
+//! bottom strip (the grid takes the strip's height
+//! back) and floats in the grid's top-right corner,
+//! same anchor as the alarm corner. It is the lowest-
+//! priority card -- alarm and hover placement are
+//! unchanged and never move for it; on overlap the
+//! event card yields below / left of them, and hides
+//! rather than overlap when boxed in (narrow window).
+//! Same Foreground layer + suppression; click still
+//! selects the drawn coin and jumps to its page.
 
 use crate::*;
 use std::sync::mpsc::channel;
@@ -759,12 +770,14 @@ impl App {
 
         let avail = avail_rect.size();
         let gap = 8.0;
-        let event_h = 62.0;
         let note_h = 24.0;
         let cols = if avail.x >= 1150.0 { 6 } else { 4 };
         self.ripple_cols = cols;
         let rows = (24 + cols - 1) / cols;
-        let grid_h = (avail.y - event_h - note_h - gap * 2.0).max(80.0);
+        // No bottom event strip (2.10.59): the raffle
+        // card floats top-right, the grid takes the
+        // strip's 62px + gap back.
+        let grid_h = (avail.y - note_h - gap).max(80.0);
         let cell_w = (avail.x - gap * (cols as f32 - 1.0)) / cols as f32;
         let cell_h = (grid_h - gap * (rows as f32 - 1.0)) / rows as f32;
         let origin = avail_rect.min;
@@ -1369,6 +1382,20 @@ impl App {
         if !alarm_fresh {
             self.ripple_pair_sticky = None;
         }
+        // Pointer resting on the floating event card
+        // (2.10.59): the cell underneath must not raise
+        // a hover card, or the event card would yield
+        // away from its own click. The alarm-pair sticky
+        // below still wins when the pointer is on the
+        // pair (alarm logic unchanged).
+        if !force_hover {
+            if let Some(ev) = self.ripple_event_rect {
+                let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
+                if pointer.map(|pt| ev.contains(pt)).unwrap_or(false) {
+                    hovered = None;
+                }
+            }
+        }
         if alarm_fresh && !force_hover {
             if let Some((s_idx, s_cell, s_pair)) = self.ripple_pair_sticky {
                 let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
@@ -1379,12 +1406,16 @@ impl App {
                 }
             }
         }
+        let mut event_clicked = false;
         if !floating_layer_open(ui.ctx()) {
             let screen = ui.ctx().screen_rect();
             let bounds = (grid_rect.left(), screen.top(), grid_rect.right(), screen.bottom());
             let hover_w = 324.0f32.min(screen.width() - 16.0);
             let alarm_w = 300.0f32.min(screen.width() - 16.0);
             let card_h = 270.0f32;
+            // Cards already placed this frame; the event
+            // card yields around them (2.10.59).
+            let mut blockers: Vec<(f32, f32, f32, f32)> = Vec::new();
             match hovered {
                 Some((pool_idx, cell_rect)) => {
                     let cell_t = (
@@ -1406,12 +1437,24 @@ impl App {
                     );
                     let hover_card =
                         Rect::from_min_size(Pos2::new(h_xy.0, h_xy.1), Vec2::new(hover_w, card_h));
+                    blockers.push((
+                        hover_card.left(),
+                        hover_card.top(),
+                        hover_card.right(),
+                        hover_card.bottom(),
+                    ));
                     self.ui_ripple_hover_card(ui, pal, texts, hover_card, pool_idx, &cells);
                     if alarm_fresh {
                         let alarm_card = Rect::from_min_size(
                             Pos2::new(a_xy.0, a_xy.1),
                             Vec2::new(alarm_w, card_h),
                         );
+                        blockers.push((
+                            alarm_card.left(),
+                            alarm_card.top(),
+                            alarm_card.right(),
+                            alarm_card.bottom(),
+                        ));
                         self.ripple_pair_sticky =
                             Some((pool_idx, cell_rect, hover_card.union(alarm_card)));
                         alarm_clicked =
@@ -1425,11 +1468,47 @@ impl App {
                             ripple_alarm_corner(bounds, grid_rect.top(), (alarm_w, card_h));
                         let alarm_card =
                             Rect::from_min_size(Pos2::new(ax, ay), Vec2::new(alarm_w, card_h));
+                        blockers.push((
+                            alarm_card.left(),
+                            alarm_card.top(),
+                            alarm_card.right(),
+                            alarm_card.bottom(),
+                        ));
                         alarm_clicked =
                             self.ui_ripple_alarm_card(ui, pal, alarm_card, &cells, &order);
                     }
                 }
             }
+            // Event card (2.10.59): grid top-right corner,
+            // yielding below / left of the alarm + hover
+            // cards, hiding rather than overlapping when
+            // boxed in. Width clamps to the grid (narrow
+            // windows never run off the page).
+            let event_w = 340.0f32.min(grid_rect.width());
+            let event_size = (event_w, 122.0f32);
+            let grid_t = (
+                grid_rect.left(),
+                grid_rect.top(),
+                grid_rect.right(),
+                grid_rect.bottom(),
+            );
+            match ripple_event_card_place(grid_t, event_size, &blockers) {
+                Some((ex, ey)) => {
+                    let event_rect = Rect::from_min_size(
+                        Pos2::new(ex, ey),
+                        Vec2::new(event_size.0, event_size.1),
+                    );
+                    self.ripple_event_rect = Some(event_rect);
+                    event_clicked = self.ui_ripple_event_card(
+                        ui, pal, texts, event_rect, &cells, &order,
+                    );
+                }
+                None => {
+                    self.ripple_event_rect = None;
+                }
+            }
+        } else {
+            self.ripple_event_rect = None;
         }
 
         // Selection frame (Wall language, idle-faded).
@@ -1453,21 +1532,17 @@ impl App {
             }
         }
 
-        // Event card strip + note/pager strip.
-        let event_rect = Rect::from_min_size(
-            Pos2::new(origin.x, origin.y + grid_h + gap),
-            Vec2::new(avail.x, event_h),
-        );
-        self.ui_ripple_event_card(ui, pal, texts, event_rect, &cells, &order);
+        // Note/pager strip (the event card floats
+        // top-right now, 2.10.59 -- no bottom strip).
         let note_rect = Rect::from_min_size(
-            Pos2::new(origin.x, origin.y + grid_h + gap + event_h + gap),
+            Pos2::new(origin.x, origin.y + grid_h + gap),
             Vec2::new(avail.x, note_h),
         );
         self.ui_ripple_note(ui, pal, texts, note_rect, pool_len, pages);
 
-        // An alarm-card click already selected its coin;
-        // never let the cell underneath it act as well.
-        if !alarm_clicked {
+        // An alarm/event-card click already selected its
+        // coin; never let the cell underneath act too.
+        if !alarm_clicked && !event_clicked {
         if let Some((cell_action, pool_idx)) = action {
             let coin = self.ripple_rows[pool_idx].item.market.coin.clone();
             match cell_action {
@@ -1789,6 +1864,18 @@ impl App {
         }
     }
 
+    /// Event card (2.10.59 placement): the 5s raffle
+    /// card floats in the grid's top-right corner
+    /// (caller places it, yielding around the alarm /
+    /// hover cards), Foreground layer, radius 8, raised
+    /// surface so it reads as a floating card over the
+    /// grid like the alarm card. Content is the old
+    /// strip's, reflowed vertical: label + weighting
+    /// note, #rank coin + direction pill, why-this-coin
+    /// segments over two measured lines (shed from the
+    /// end, never truncated mid-segment), disclaimer.
+    /// Click selects the drawn coin and jumps the grid
+    /// to its page. Returns clicked.
     fn ui_ripple_event_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -1797,265 +1884,324 @@ impl App {
         rect: Rect,
         cells: &[RippleCell],
         order: &[usize],
-    ) {
-        // The strip is the raffle card full-time again
-        // (2.10.56): the fresh-alarm card floats right of
-        // the hover card / in the top-right corner, it no
-        // longer takes this strip over.
+    ) -> bool {
         let zh = self.settings.lang == Lang::Zh;
-        let resp = ui.allocate_rect(rect, egui::Sense::click());
-        let painter = ui.painter_at(rect.expand(2.0));
-        // Spring entrance on each draw (2.10.50 language):
-        // the card settles from a slight shrink + fade;
-        // numbers never move once settled.
-        let age = self
-            .ripple_raffle
-            .as_ref()
-            .map(|(_, at)| at.elapsed().as_secs_f32())
-            .unwrap_or(9.9);
-        let pop = anim::spring_pop(age);
-        if age < 0.6 {
-            ui.ctx().request_repaint();
-        }
-        let card = Rect::from_center_size(
-            rect.center(),
-            Vec2::new(
-                rect.width() * (0.985 + 0.015 * pop.min(1.0)),
-                rect.height() * (0.92 + 0.08 * pop.min(1.0)),
-            ),
-        );
-        let fade = (0.35 + 0.65 * pop.min(1.0)).clamp(0.0, 1.0);
-        let with_fade = |c: egui::Color32| {
-            egui::Color32::from_rgba_unmultiplied(
-                c.r(),
-                c.g(),
-                c.b(),
-                (c.a() as f32 * fade) as u8,
-            )
-        };
-        painter.rect(
-            card,
-            8.0,
-            with_fade(if resp.hovered() { pal.raised_bg } else { pal.cell_bg }),
-            egui::Stroke::new(1.0_f32, with_fade(pal.border)),
-            egui::StrokeKind::Inside,
-        );
-        let measure = |text: &str, size: f32| -> f32 {
-            ui.ctx().fonts(|f| {
-                f.layout_no_wrap(text.to_string(), egui::FontId::proportional(size), pal.text)
-                    .size()
-                    .x
-            })
-        };
-        let inner = card.shrink2(Vec2::new(12.0, 6.0));
-        let Some((coin, _)) = self.ripple_raffle.clone() else {
-            painter.text(
-                inner.left_center(),
-                egui::Align2::LEFT_CENTER,
-                if zh {
-                    "事件卡：等池載入後每5秒波動加權抽一隻"
-                } else {
-                    "Event card: volatility-weighted draw every 5s once the pool loads"
-                },
-                egui::FontId::proportional(12.5),
-                with_fade(pal.muted),
-            );
-            return;
-        };
-        let Some(pool_idx) = self
-            .ripple_rows
-            .iter()
-            .position(|r| r.item.market.coin == coin)
-        else {
-            return;
-        };
-        let cell = &cells[pool_idx];
-        // Left: label + #rank coin + direction pill.
-        let mut x = inner.left();
-        let label = if zh { "事件卡" } else { "Event" };
-        painter.text(
-            Pos2::new(x, inner.top() + 12.0),
-            egui::Align2::LEFT_CENTER,
-            label,
-            egui::FontId::proportional(11.0),
-            with_fade(pal.faint),
-        );
-        let title = format!("#{} {}", pool_idx + 1, cell.market.short_name());
-        painter.text(
-            Pos2::new(x, inner.top() + 34.0),
-            egui::Align2::LEFT_CENTER,
-            &title,
-            egui::FontId::proportional(17.0),
-            with_fade(pal.text),
-        );
-        x += measure(&title, 17.0).max(measure(label, 11.0)) + 14.0;
-        let (dir_text, dir_col) = match cell.direction {
-            RippleDir::Long => ("Long", pal.up),
-            RippleDir::Short => ("Short", pal.down),
-            RippleDir::Neutral => {
-                if zh {
-                    ("中性", pal.muted)
-                } else {
-                    ("Neutral", pal.muted)
+        let mut clicked = false;
+        // Foreground Area so the card takes its own click
+        // above the grid cells it floats over (same as
+        // the alarm card).
+        egui::Area::new(egui::Id::new("ripple_event_card"))
+            .fixed_pos(rect.min)
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                let (rect, resp) =
+                    ui.allocate_exact_size(rect.size(), egui::Sense::click());
+                if resp.clicked() {
+                    clicked = true;
                 }
-            }
-        };
-        let pill_w = measure(dir_text, 12.5) + 20.0;
-        let pill = Rect::from_min_size(
-            Pos2::new(x, inner.center().y - 12.0),
-            Vec2::new(pill_w, 24.0),
-        );
-        painter.rect_filled(
-            pill,
-            8.0,
-            with_fade(egui::Color32::from_rgba_unmultiplied(
-                dir_col.r(),
-                dir_col.g(),
-                dir_col.b(),
-                if pal.dark { 52 } else { 38 },
-            )),
-        );
-        painter.text(
-            pill.center(),
-            egui::Align2::CENTER_CENTER,
-            dir_text,
-            egui::FontId::proportional(12.5),
-            with_fade(dir_col),
-        );
-        x += pill_w + 16.0;
-        // Right: honesty + weighting, always visible.
-        let disclaimer = if zh {
-            "未校準·純指標·唔係投資建議"
-        } else {
-            "Uncalibrated - indicator only - not investment advice"
-        };
-        let weight_note = if zh {
-            "每5秒波動加權抽（唔係均勻隨機）"
-        } else {
-            "Drawn every 5s, volatility-weighted (not uniform)"
-        };
-        let right_w = measure(disclaimer, 11.5).max(measure(weight_note, 10.5));
-        painter.text(
-            Pos2::new(inner.right(), inner.top() + 12.0),
-            egui::Align2::RIGHT_CENTER,
-            disclaimer,
-            egui::FontId::proportional(11.5),
-            with_fade(pal.muted),
-        );
-        painter.text(
-            Pos2::new(inner.right(), inner.top() + 34.0),
-            egui::Align2::RIGHT_CENTER,
-            weight_note,
-            egui::FontId::proportional(10.5),
-            with_fade(pal.faint),
-        );
-        // Middle: why this coin -- best horizon amplitude
-        // rank, resonance, volatility, 24h. Segments shed
-        // from the end as width runs out; the direction
-        // basis is stated, never implied.
-        let best_h = (0..4)
-            .filter(|&h| cell.changes[h].is_some())
-            .max_by(|&a, &b| {
-                let ka = cell.changes[a].unwrap().abs()
-                    / (RIPPLE_HORIZONS_MIN[a] as f64).sqrt();
-                let kb = cell.changes[b].unwrap().abs()
-                    / (RIPPLE_HORIZONS_MIN[b] as f64).sqrt();
-                ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
-            });
-        let mut segs: Vec<String> = Vec::new();
-        if let Some(h) = best_h {
-            let v = cell.changes[h].unwrap();
-            let rank = cell.ranks[h]
-                .map(|r| {
-                    if zh {
-                        format!("池內幅度#{r}")
+                let painter = ui.painter_at(rect.expand(2.0));
+                // Spring entrance on each draw (2.10.50
+                // language): settles from a slight shrink
+                // + fade; the interact rect never moves,
+                // numbers never move once settled.
+                let age = self
+                    .ripple_raffle
+                    .as_ref()
+                    .map(|(_, at)| at.elapsed().as_secs_f32())
+                    .unwrap_or(9.9);
+                let pop = anim::spring_pop(age);
+                if age < 0.6 {
+                    ui.ctx().request_repaint();
+                }
+                let card = Rect::from_center_size(
+                    rect.center(),
+                    Vec2::new(
+                        rect.width() * (0.985 + 0.015 * pop.min(1.0)),
+                        rect.height() * (0.92 + 0.08 * pop.min(1.0)),
+                    ),
+                );
+                let fade = (0.35 + 0.65 * pop.min(1.0)).clamp(0.0, 1.0);
+                let with_fade = |c: egui::Color32| {
+                    egui::Color32::from_rgba_unmultiplied(
+                        c.r(),
+                        c.g(),
+                        c.b(),
+                        (c.a() as f32 * fade) as u8,
+                    )
+                };
+                painter.rect(
+                    card,
+                    8.0,
+                    with_fade(if resp.hovered() {
+                        pal.hover_bg
                     } else {
-                        format!("pool amplitude #{r}")
+                        pal.raised_bg
+                    }),
+                    egui::Stroke::new(1.0_f32, with_fade(pal.border)),
+                    egui::StrokeKind::Inside,
+                );
+                let measure = |text: &str, size: f32| -> f32 {
+                    ui.ctx().fonts(|f| {
+                        f.layout_no_wrap(
+                            text.to_string(),
+                            egui::FontId::proportional(size),
+                            pal.text,
+                        )
+                        .size()
+                        .x
+                    })
+                };
+                let inner = card.shrink2(Vec2::new(12.0, 8.0));
+                // Label row: 事件卡 left, weighting right.
+                let label = if zh { "事件卡" } else { "Event" };
+                painter.text(
+                    Pos2::new(inner.left(), inner.top() + 7.0),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    egui::FontId::proportional(11.0),
+                    with_fade(pal.faint),
+                );
+                let weight_note = if zh {
+                    "每5秒波動加權抽（唔係均勻隨機）"
+                } else {
+                    "Every 5s, volatility-weighted (not uniform)"
+                };
+                // Shed the note whole on a narrow card
+                // rather than truncating it.
+                if measure(label, 11.0) + 12.0 + measure(weight_note, 10.5)
+                    <= inner.width()
+                {
+                    painter.text(
+                        Pos2::new(inner.right(), inner.top() + 7.0),
+                        egui::Align2::RIGHT_CENTER,
+                        weight_note,
+                        egui::FontId::proportional(10.5),
+                        with_fade(pal.faint),
+                    );
+                }
+                let Some((coin, _)) = self.ripple_raffle.clone() else {
+                    painter.text(
+                        Pos2::new(inner.left(), inner.top() + 38.0),
+                        egui::Align2::LEFT_CENTER,
+                        if zh {
+                            "等池載入後每5秒波動加權抽一隻"
+                        } else {
+                            "Volatility-weighted draw every 5s once the pool loads"
+                        },
+                        egui::FontId::proportional(12.5),
+                        with_fade(pal.muted),
+                    );
+                    return;
+                };
+                let Some(pool_idx) = self
+                    .ripple_rows
+                    .iter()
+                    .position(|r| r.item.market.coin == coin)
+                else {
+                    return;
+                };
+                let cell = &cells[pool_idx];
+                // Title row: #rank coin + direction pill
+                // on the right (pill never sheds; the coin
+                // auto-fits beside it).
+                let (dir_text, dir_col) = match cell.direction {
+                    RippleDir::Long => ("Long", pal.up),
+                    RippleDir::Short => ("Short", pal.down),
+                    RippleDir::Neutral => {
+                        if zh {
+                            ("中性", pal.muted)
+                        } else {
+                            ("Neutral", pal.muted)
+                        }
                     }
-                })
-                .unwrap_or_default();
-            segs.push(format!("{} {} {}", horizon_label(h), fmt_horizon_pct(v), rank));
-        }
-        if let Some(up) = cell.resonance {
-            segs.push(if zh {
-                if up { "四周期共振向上".to_string() } else { "四周期共振向下".to_string() }
-            } else if up {
-                "4-horizon resonance up".to_string()
-            } else {
-                "4-horizon resonance down".to_string()
+                };
+                let pill_w = measure(dir_text, 12.5) + 20.0;
+                let title = format!("#{} {}", pool_idx + 1, cell.market.short_name());
+                let mut title_size = 17.0f32;
+                while title_size > 11.0
+                    && measure(&title, title_size) + 12.0 + pill_w > inner.width()
+                {
+                    title_size -= 0.5;
+                }
+                painter.text(
+                    Pos2::new(inner.left(), inner.top() + 30.0),
+                    egui::Align2::LEFT_CENTER,
+                    &title,
+                    egui::FontId::proportional(title_size),
+                    with_fade(pal.text),
+                );
+                let pill = Rect::from_min_size(
+                    Pos2::new(inner.right() - pill_w, inner.top() + 18.0),
+                    Vec2::new(pill_w, 24.0),
+                );
+                painter.rect_filled(
+                    pill,
+                    8.0,
+                    with_fade(egui::Color32::from_rgba_unmultiplied(
+                        dir_col.r(),
+                        dir_col.g(),
+                        dir_col.b(),
+                        if pal.dark { 52 } else { 38 },
+                    )),
+                );
+                painter.text(
+                    pill.center(),
+                    egui::Align2::CENTER_CENTER,
+                    dir_text,
+                    egui::FontId::proportional(12.5),
+                    with_fade(dir_col),
+                );
+                // Why this coin: best horizon amplitude
+                // rank, resonance, volatility, 24h,
+                // volume, direction basis -- segments
+                // flow over two measured lines and shed
+                // from the end as width runs out; the
+                // direction basis is stated, never implied
+                // (it sheds last only if both lines fill).
+                let best_h = (0..4)
+                    .filter(|&h| cell.changes[h].is_some())
+                    .max_by(|&a, &b| {
+                        let ka = cell.changes[a].unwrap().abs()
+                            / (RIPPLE_HORIZONS_MIN[a] as f64).sqrt();
+                        let kb = cell.changes[b].unwrap().abs()
+                            / (RIPPLE_HORIZONS_MIN[b] as f64).sqrt();
+                        ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                let mut segs: Vec<String> = Vec::new();
+                if let Some(h) = best_h {
+                    let v = cell.changes[h].unwrap();
+                    let rank = cell.ranks[h]
+                        .map(|r| {
+                            if zh {
+                                format!("池內幅度#{r}")
+                            } else {
+                                format!("pool amplitude #{r}")
+                            }
+                        })
+                        .unwrap_or_default();
+                    segs.push(format!(
+                        "{} {} {}",
+                        horizon_label(h),
+                        fmt_horizon_pct(v),
+                        rank
+                    ));
+                }
+                if let Some(up) = cell.resonance {
+                    segs.push(if zh {
+                        if up {
+                            "四周期共振向上".to_string()
+                        } else {
+                            "四周期共振向下".to_string()
+                        }
+                    } else if up {
+                        "4-horizon resonance up".to_string()
+                    } else {
+                        "4-horizon resonance down".to_string()
+                    });
+                }
+                if let Some(v) = cell.volatility {
+                    segs.push(if zh {
+                        format!("波動分 {v:.2}")
+                    } else {
+                        format!("volatility {v:.2}")
+                    });
+                }
+                segs.push(format!("24h {}", fmt_pct(cell.market.change_24h_pct())));
+                segs.push(format!(
+                    "{} {}",
+                    texts.volume24,
+                    fmt_usd(cell.market.day_volume)
+                ));
+                let basis = match (cell.resonance, cell.dir_basis) {
+                    (Some(_), _) => {
+                        if zh {
+                            "方向跟共振".to_string()
+                        } else {
+                            "direction from resonance".to_string()
+                        }
+                    }
+                    (None, Some(h)) => {
+                        if zh {
+                            format!("方向跟{}變化", horizon_label(h))
+                        } else {
+                            format!("direction from {} change", horizon_label(h))
+                        }
+                    }
+                    (None, None) => {
+                        if zh {
+                            "方向跟24h變化".to_string()
+                        } else {
+                            "direction from 24h change".to_string()
+                        }
+                    }
+                };
+                segs.push(basis);
+                let mut lines: Vec<String> = vec![String::new(), String::new()];
+                let mut li = 0usize;
+                for seg in &segs {
+                    loop {
+                        if li >= 2 {
+                            break;
+                        }
+                        let cand = if lines[li].is_empty() {
+                            seg.clone()
+                        } else {
+                            format!("{} · {}", lines[li], seg)
+                        };
+                        if measure(&cand, 12.5) <= inner.width() {
+                            lines[li] = cand;
+                            break;
+                        } else if lines[li].is_empty() {
+                            // A lone segment wider than the
+                            // card (very narrow): shed it
+                            // whole, never truncate.
+                            break;
+                        } else {
+                            li += 1;
+                        }
+                    }
+                    if li >= 2 {
+                        break;
+                    }
+                }
+                for (i, line) in lines.iter().enumerate() {
+                    if !line.is_empty() {
+                        painter.text(
+                            Pos2::new(inner.left(), inner.top() + 56.0 + i as f32 * 18.0),
+                            egui::Align2::LEFT_CENTER,
+                            line,
+                            egui::FontId::proportional(12.5),
+                            with_fade(pal.text),
+                        );
+                    }
+                }
+                // Disclaimer, always visible.
+                painter.text(
+                    Pos2::new(inner.left(), inner.bottom() - 7.0),
+                    egui::Align2::LEFT_CENTER,
+                    if zh {
+                        "未校準·純指標·唔係投資建議"
+                    } else {
+                        "Uncalibrated - indicator only - not investment advice"
+                    },
+                    egui::FontId::proportional(11.0),
+                    with_fade(pal.muted),
+                );
+                // Click the card: select the coin and
+                // jump the grid to its page (the draw is
+                // pool-wide, the coin may sit on another
+                // page).
+                if clicked {
+                    self.ripple_cursor = pool_idx;
+                    if let Some(pos) = order.iter().position(|&i| i == pool_idx) {
+                        self.ripple_page = pos / 24;
+                    }
+                    self.select_focus_coin(&coin);
+                    self.wall_mouse_input_at = Some(Instant::now());
+                }
             });
-        }
-        if let Some(v) = cell.volatility {
-            segs.push(if zh {
-                format!("波動分 {v:.2}")
-            } else {
-                format!("volatility {v:.2}")
-            });
-        }
-        segs.push(format!("24h {}", fmt_pct(cell.market.change_24h_pct())));
-        segs.push(format!(
-            "{} {}",
-            texts.volume24,
-            fmt_usd(cell.market.day_volume)
-        ));
-        let basis = match (cell.resonance, cell.dir_basis) {
-            (Some(_), _) => {
-                if zh {
-                    "方向跟共振".to_string()
-                } else {
-                    "direction from resonance".to_string()
-                }
-            }
-            (None, Some(h)) => {
-                if zh {
-                    format!("方向跟{}變化", horizon_label(h))
-                } else {
-                    format!("direction from {} change", horizon_label(h))
-                }
-            }
-            (None, None) => {
-                if zh {
-                    "方向跟24h變化".to_string()
-                } else {
-                    "direction from 24h change".to_string()
-                }
-            }
-        };
-        segs.push(basis);
-        let avail_w = (inner.right() - right_w - 16.0 - x).max(0.0);
-        let mut line = String::new();
-        for seg in &segs {
-            let cand = if line.is_empty() {
-                seg.clone()
-            } else {
-                format!("{line} · {seg}")
-            };
-            if measure(&cand, 12.5) <= avail_w {
-                line = cand;
-            } else {
-                break;
-            }
-        }
-        painter.text(
-            Pos2::new(x, inner.center().y),
-            egui::Align2::LEFT_CENTER,
-            &line,
-            egui::FontId::proportional(12.5),
-            with_fade(pal.text),
-        );
-        // Click the card: select the coin and jump the
-        // grid to its page (the draw is pool-wide, the
-        // coin may sit on another page).
-        if resp.clicked() {
-            self.ripple_cursor = pool_idx;
-            if let Some(pos) = order.iter().position(|&i| i == pool_idx) {
-                self.ripple_page = pos / 24;
-            }
-            self.select_focus_coin(&coin);
-            self.wall_mouse_input_at = Some(Instant::now());
-        }
+        clicked
     }
-
 
     /// Alert card (2.10.53 content, 2.10.56 placement):
     /// coin, class pill, plain intro with the 1-4h

@@ -72,7 +72,8 @@ impl App {
             13.5
         };
         let mut picked: Option<usize> = None;
-        let row = ui.horizontal(|ui| {
+        let mut cell_rects: Vec<Rect> = Vec::new();
+        let _row = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for (i, label) in labels.iter().enumerate() {
                 let selected = i == current;
@@ -97,6 +98,7 @@ impl App {
                     } else {
                         "Pick market (keys 1/2/3/4) / wheel: switch"
                     });
+                cell_rects.push(resp.rect);
                 if resp.clicked() && !selected {
                     picked = Some(i);
                 }
@@ -104,8 +106,20 @@ impl App {
         });
         // Hover wheel over the selector switches market,
         // clamped at both ends (zone 1 = market, same as
-        // the universal header button).
-        let steps = self.zone_side_wheel(ui, row.response.rect, 1, pal);
+        // the universal header button). The hover frame
+        // sits on the hovered cell only (2.10.59, Yip:
+        // header hover like the Wall buttons -- frame on
+        // the button rect, never a frame around the
+        // whole row); hover alone never switches, click
+        // picks, wheel steps with end stops.
+        let hovered_cell = ui
+            .ctx()
+            .input(|i| i.pointer.hover_pos())
+            .and_then(|pos| cell_rects.iter().copied().find(|r| r.contains(pos)));
+        let steps = match hovered_cell {
+            Some(rect) => self.zone_side_wheel(ui, rect, 1, pal),
+            None => 0,
+        };
         if let Some(i) = picked {
             self.set_market_state(i);
         } else if steps != 0 {

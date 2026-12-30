@@ -76,6 +76,7 @@ use hyperliquid_terminal::model::{
     ripple_spark_choice, ripple_spark_label, ripple_spark_with_live,
     ripple_minute_changes, ripple_per_bar_changes, ripple_top_tier,
     ripple_cell_layout, ripple_hover_alarm_pair, ripple_alarm_corner,
+    ripple_event_card_place,
     RippleSparkKind, RippleTopTier,
     wall_light_ripple, RippleAlarm, RippleAlarmGate, RippleAlarmKind,
     WallLightGate, RippleTier,
@@ -536,6 +537,12 @@ pub(crate) struct App {
     /// jump away from the click). (pool idx, cell rect,
     /// pair union rect) of the last drawn pair.
     pub(crate) ripple_pair_sticky: Option<(usize, egui::Rect, egui::Rect)>,
+    /// Event card rect as last drawn (2.10.59): the
+    /// raffle card floats in the grid's top-right
+    /// corner; while the pointer is on it the cell
+    /// underneath must not raise a hover card (the
+    /// event card would jump away from its own click).
+    pub(crate) ripple_event_rect: Option<egui::Rect>,
     /// Wall 1m light ripples (2.10.53): cooldown gate +
     /// currently rippling cells. No alert card, ever.
     pub(crate) wall_light_gate: WallLightGate,

@@ -713,6 +713,7 @@ impl App {
             ripple_alarm_check_at: None,
             ripple_alarm_unseen: 0,
             ripple_pair_sticky: None,
+            ripple_event_rect: None,
             wall_light_gate: WallLightGate::new(),
             wall_light_ripples: Vec::new(),
         };

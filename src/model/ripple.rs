@@ -1938,6 +1938,57 @@ pub fn ripple_alarm_corner(
     ((br - alarm.0).max(bl), grid_top)
 }
 
+/// Event card placement (2.10.59, Yip: event card to
+/// the page top-right): the 5s raffle card leaves the
+/// bottom strip and floats in the grid's top-right
+/// corner (right edge on the content right edge, top
+/// on the grid top -- the alarm corner's anchor). It is
+/// the lowest-priority card: the fresh-alarm card and
+/// the hover detail card never move for it. When the
+/// corner overlaps a blocker (alarm / hover rect) the
+/// event card yields, in order: below the blockers
+/// (still right-aligned), then left of the blockers
+/// (still top-aligned), then below-left. Every
+/// candidate must sit fully inside the grid and clear
+/// every blocker by the 8px gap; if none fits it hides
+/// for that frame rather than covering a card or
+/// running off the page (narrow windows included --
+/// the caller already clamps the card width to the
+/// grid width). Grid and blockers are (l, t, r, b).
+pub fn ripple_event_card_place(
+    grid: (f32, f32, f32, f32),
+    size: (f32, f32),
+    blockers: &[(f32, f32, f32, f32)],
+) -> Option<(f32, f32)> {
+    let (gl, gt, gr, gb) = grid;
+    let (w, h) = size;
+    if w > gr - gl || h > gb - gt {
+        return None;
+    }
+    let gap = 8.0;
+    let corner = (gr - w, gt);
+    let below_y = blockers.iter().map(|b| b.3).fold(gt, f32::max) + gap;
+    let left_x = blockers.iter().map(|b| b.0).fold(gr, f32::min) - gap - w;
+    let candidates = [
+        corner,
+        (gr - w, below_y),
+        (left_x, gt),
+        (left_x, below_y),
+    ];
+    candidates.into_iter().find(|&(x, y)| {
+        x >= gl
+            && y >= gt
+            && x + w <= gr
+            && y + h <= gb
+            && blockers.iter().all(|b| {
+                x + w + gap <= b.0
+                    || b.2 + gap <= x
+                    || y + h + gap <= b.1
+                    || b.3 + gap <= y
+            })
+    })
+}
+
 #[cfg(test)]
 mod pair_tests {
     use super::*;
@@ -2000,5 +2051,69 @@ mod pair_tests {
         assert_eq!(h.0 + HOVER.0, B.2);
         assert_eq!(a, (0.0, 0.0));
         assert_eq!(ripple_alarm_corner(B, 150.0, ALARM), (B.2 - 300.0, 150.0));
+    }
+
+    const GRID: (f32, f32, f32, f32) = (220.0, 210.0, 1424.0, 820.0);
+    const EVENT: (f32, f32) = (340.0, 122.0);
+
+    #[test]
+    fn event_card_takes_top_right_corner_when_free() {
+        assert_eq!(
+            ripple_event_card_place(GRID, EVENT, &[]),
+            Some((GRID.2 - EVENT.0, GRID.1))
+        );
+    }
+
+    #[test]
+    fn event_card_yields_below_alarm_corner() {
+        // No hover: the alarm owns the corner (300x270);
+        // the event card stacks under it, right-aligned,
+        // never overlapping.
+        let alarm = (GRID.2 - 300.0, GRID.1, GRID.2, GRID.1 + 270.0);
+        let (x, y) = ripple_event_card_place(GRID, EVENT, &[alarm]).unwrap();
+        assert_eq!(x + EVENT.0, GRID.2);
+        assert_eq!(y, alarm.3 + 8.0);
+    }
+
+    #[test]
+    fn event_card_yields_around_hover_alarm_pair() {
+        // Hover+alarm pair hugging the top-right: the
+        // event card goes below the pair, right-aligned.
+        let hover = (784.0, 216.0, 1108.0, 486.0);
+        let alarm = (1116.0, 216.0, 1416.0, 486.0);
+        let (x, y) =
+            ripple_event_card_place(GRID, EVENT, &[hover, alarm]).unwrap();
+        assert_eq!(x + EVENT.0, GRID.2);
+        assert!(y >= alarm.3 + 8.0);
+        // Pair low on the page: corner is free again.
+        let low_hover = (784.0, 540.0, 1108.0, 810.0);
+        let low_alarm = (1116.0, 540.0, 1416.0, 810.0);
+        assert_eq!(
+            ripple_event_card_place(GRID, EVENT, &[low_hover, low_alarm]),
+            Some((GRID.2 - EVENT.0, GRID.1))
+        );
+    }
+
+    #[test]
+    fn event_card_narrow_grid_clamps_and_hides_when_boxed() {
+        // Narrow content (980px window): caller clamps
+        // the card to the grid width; it still corners.
+        let narrow = (220.0, 210.0, 760.0, 560.0);
+        assert_eq!(
+            ripple_event_card_place(narrow, (340.0, 122.0), &[]),
+            Some((420.0, 210.0))
+        );
+        // Alarm filling the narrow grid height leaves no
+        // honest spot: hide rather than overlap.
+        let alarm = (460.0, 210.0, 760.0, 480.0);
+        assert_eq!(
+            ripple_event_card_place(narrow, (340.0, 122.0), &[alarm]),
+            None
+        );
+        // Card wider than the grid never places.
+        assert_eq!(
+            ripple_event_card_place(narrow, (600.0, 122.0), &[]),
+            None
+        );
     }
 }
