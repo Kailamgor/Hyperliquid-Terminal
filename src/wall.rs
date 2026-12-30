@@ -167,8 +167,10 @@ pub fn draw_cell(
     // frame + fill only, never spreads to neighbours,
     // drawn over the cell background under every number
     // and the chart; the 1m% text and anomaly glow
-    // frame are unchanged. No cell shake (2.10.57):
-    // content never offsets.
+    // frame are unchanged. No cell shake (2.10.57;
+    // 2.10.58 Yip: wall chart as original, just add
+    // the cell ripple): chart and content never
+    // offset -- the pulse is frame/fill only.
     light_ripple: Option<(bool, f32, f64)>,
 ) -> (CellAction, Option<i64>, bool) {
     let resp = ui.allocate_rect(rect, Sense::click());

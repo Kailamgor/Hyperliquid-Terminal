@@ -1372,7 +1372,9 @@ pub fn ripple_cell_intensity(tier: RippleTier, age_ms: f32, distance: usize) -> 
 /// violent line unchanged -- |1m| >= 0.45% (1.5x the
 /// 0.30% anomaly line). The 1m% text and anomaly glow
 /// frame stay; the light pulse is the violent signal
-/// (cell shake removed 2.10.57, both pages).
+/// (cell shake removed 2.10.57, both pages;
+/// 2.10.58: Wall chart stays exactly as original,
+/// the cell ripple is the only addition).
 /// Missing 1m signal (None) never triggers.
 pub const WALL_LIGHT_COOLDOWN_MS: i64 = 60_000;
 pub const WALL_LIGHT_FLIP_MIN_MS: i64 = 20_000;
