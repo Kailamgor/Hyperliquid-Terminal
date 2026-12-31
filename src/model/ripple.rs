@@ -1856,264 +1856,348 @@ mod spark_tests {
     }
 }
 
-/// Hover + alarm card pair placement (2.10.56, Yip:
-/// "警報 擺在hover 右邊" + pin at the top-right "這裏"):
-/// the alert card no longer owns the bottom strip; it
-/// floats immediately right of the hover detail card,
-/// top-aligned with it. When the pair would run past
-/// the content right edge the whole pair shifts left so
-/// the alarm card's right edge lands on the content
-/// right edge (the pair hugs the top-right, the alarm
-/// stays on the hover card's right -- it never flips to
-/// the left and never truncates). Only when the content
-/// is too narrow for the pair side by side does the
-/// alarm stack below the hover card (above it when the
-/// screen bottom is near). Bounds are the content area
-/// (grid left/right, screen top/bottom); cell is the
-/// hovered cell. Returns ((hover_x, hover_y),
-/// (alarm_x, alarm_y)); alarm size (0, 0) = no alarm,
-/// hover placement is then the pre-2.10.56 rule.
-pub fn ripple_hover_alarm_pair(
-    bounds: (f32, f32, f32, f32),
-    cell: (f32, f32, f32, f32),
-    hover: (f32, f32),
-    alarm: (f32, f32),
-) -> ((f32, f32), (f32, f32)) {
-    let (bl, bt, br, bb) = bounds;
-    let (cl, ct, _cr, cb) = cell;
-    let gap = 8.0;
-    // Hover y: below the cell, flipped above near the
-    // screen bottom (2.10.55 rule, unchanged).
-    let below = cb + 6.0;
-    let hover_y = if below + hover.1 <= bb - 8.0 {
-        below
-    } else {
-        (ct - hover.1 - 6.0).max(bt + 8.0)
-    };
-    if alarm.0 <= 0.0 {
-        let x = cl.clamp(bl, (br - hover.0).max(bl));
-        return ((x, hover_y), (0.0, 0.0));
-    }
-    let pair_w = hover.0 + gap + alarm.0;
-    if pair_w <= br - bl {
-        // Side by side: alarm right of hover, tops
-        // aligned; shift the pair left at the right
-        // edge instead of flipping the alarm over.
-        let hover_x = cl.clamp(bl, br - pair_w);
-        ((
-            hover_x,
-            hover_y,
-        ), (
-            hover_x + hover.0 + gap,
-            hover_y,
-        ))
-    } else {
-        // Too narrow for the pair: hover keeps its
-        // clamped spot, alarm stacks under it (or over
-        // it when there is no room below).
-        let hover_x = cl.clamp(bl, (br - hover.0).max(bl));
-        let alarm_x = hover_x.clamp(bl, (br - alarm.0).max(bl));
-        let under = hover_y + hover.1 + gap;
-        let alarm_y = if under + alarm.1 <= bb - 8.0 {
-            under
-        } else {
-            (hover_y - alarm.1 - gap).max(bt + 8.0)
-        };
-        ((hover_x, hover_y), (alarm_x, alarm_y))
-    }
-}
-
-/// Alarm card alone (2.10.56): no hover on screen, the
-/// fresh alert sits in the grid's top-right corner --
-/// right edge on the content right edge, top on the
-/// grid top -- so it is visible without hovering and
-/// never covers the header. Bounds as above; grid_top
-/// is the first cell row's top.
-pub fn ripple_alarm_corner(
-    bounds: (f32, f32, f32, f32),
-    grid_top: f32,
-    alarm: (f32, f32),
-) -> (f32, f32) {
-    let (bl, _bt, br, _bb) = bounds;
-    ((br - alarm.0).max(bl), grid_top)
-}
-
-/// Event card placement (2.10.59, Yip: event card to
-/// the page top-right): the 5s raffle card leaves the
-/// bottom strip and floats in the grid's top-right
-/// corner (right edge on the content right edge, top
-/// on the grid top -- the alarm corner's anchor). It is
-/// the lowest-priority card: the fresh-alarm card and
-/// the hover detail card never move for it. When the
-/// corner overlaps a blocker (alarm / hover rect) the
-/// event card yields, in order: below the blockers
-/// (still right-aligned), then left of the blockers
-/// (still top-aligned), then below-left. Every
-/// candidate must sit fully inside the grid and clear
-/// every blocker by the 8px gap; if none fits it hides
-/// for that frame rather than covering a card or
-/// running off the page (narrow windows included --
-/// the caller already clamps the card width to the
-/// grid width). Grid and blockers are (l, t, r, b).
-pub fn ripple_event_card_place(
+/// Three collapsed card blocks (2.10.61, Yip, with the
+/// three floating cards on screen: "這些卡收起來 縮成
+/// 三個block 在右上角 懸浮才出現"): the event card, the
+/// hover detail card and the alarm card no longer float
+/// over the grid by themselves. They shrink to three
+/// blocks in one row at the grid's top-right corner
+/// (event / detail / alarm, alarm nearest the corner);
+/// hovering a block expands its full card below the
+/// row, leaving collapses it. This returns the three
+/// block rects (l, t, r, b) in that order, right edge
+/// on the grid right edge, top on the grid top. On a
+/// narrow grid the blocks share the width equally
+/// instead of running off the left edge.
+pub fn ripple_card_blocks(
     grid: (f32, f32, f32, f32),
-    size: (f32, f32),
-    blockers: &[(f32, f32, f32, f32)],
-) -> Option<(f32, f32)> {
-    let (gl, gt, gr, gb) = grid;
-    let (w, h) = size;
-    if w > gr - gl || h > gb - gt {
-        return None;
-    }
-    let gap = 8.0;
-    let corner = (gr - w, gt);
-    let below_y = blockers.iter().map(|b| b.3).fold(gt, f32::max) + gap;
-    let left_x = blockers.iter().map(|b| b.0).fold(gr, f32::min) - gap - w;
-    let candidates = [
-        corner,
-        (gr - w, below_y),
-        (left_x, gt),
-        (left_x, below_y),
-    ];
-    candidates.into_iter().find(|&(x, y)| {
-        x >= gl
-            && y >= gt
-            && x + w <= gr
-            && y + h <= gb
-            && blockers.iter().all(|b| {
-                x + w + gap <= b.0
-                    || b.2 + gap <= x
-                    || y + h + gap <= b.1
-                    || b.3 + gap <= y
-            })
+    block_w: f32,
+    block_h: f32,
+    gap: f32,
+) -> [(f32, f32, f32, f32); 3] {
+    let (gl, gt, gr, _gb) = grid;
+    let w = block_w.min(((gr - gl) - gap * 2.0).max(0.0) / 3.0);
+    let total = w * 3.0 + gap * 2.0;
+    let x0 = (gr - total).max(gl);
+    [0usize, 1, 2].map(|i| {
+        let x = x0 + i as f32 * (w + gap);
+        (x, gt, x + w, gt + block_h)
     })
 }
 
+/// Event-block orb placement (2.10.63, Yip on the
+/// 2.10.62 event-card shot: "1. 擺上去 2 / 2. 2 /
+/// 是在框上面" -- put it up on the frame): the orb
+/// rides the event block's TOP frame line like a
+/// badge, centre exactly on the top edge, half out /
+/// half in, so its state reads without expanding the
+/// card. Fixed near the right end (centre 22px from
+/// the right edge): the backing disc (radius + 2.5)
+/// stays on the straight part of the top edge, clear
+/// of the radius-8 corner, and vertically clear of
+/// the block text (disc bottom is ~10.5px below the
+/// top edge, text glyphs start lower), so it never
+/// covers "事件 #rank coin" or the direction tail.
+/// Fixed x, never measured off the coin name, so the
+/// orb does not jump sideways on each 5s draw.
+/// Clamped so the disc stays inside the block's
+/// horizontal span even when narrow blocks share the
+/// width; a degenerate block centres it.
+pub fn ripple_event_orb_center(
+    block: (f32, f32, f32, f32),
+    radius: f32,
+) -> (f32, f32) {
+    let (l, t, r, _b) = block;
+    let disc = radius + 2.5;
+    let lo = l + disc + 2.0;
+    let hi = r - disc - 2.0;
+    let cx = if hi >= lo {
+        (r - 22.0).clamp(lo, hi)
+    } else {
+        (l + r) / 2.0
+    };
+    (cx, t)
+}
+
+/// Expanded card placement (2.10.61): the full card
+/// hangs below the block row, its right edge aligned
+/// to its own block's right edge (clamped inside the
+/// grid) so the pointer travels straight down from the
+/// block onto the card without crossing a neighbouring
+/// block and switching cards mid-travel. Top is the
+/// block row bottom + 6 (the caller keeps that 6px as
+/// a hover bridge); on a short grid the card shifts up
+/// only enough to stay inside the grid bottom.
+pub fn ripple_expanded_card_place(
+    grid: (f32, f32, f32, f32),
+    anchor_right: f32,
+    blocks_bottom: f32,
+    size: (f32, f32),
+) -> (f32, f32) {
+    let (gl, gt, gr, gb) = grid;
+    let (w, h) = size;
+    let x = (anchor_right - w).clamp(gl, (gr - w).max(gl));
+    let y = (blocks_bottom + 6.0).min((gb - h).max(gt));
+    (x, y.max(gt))
+}
+
+/// Block hover dwell (2.10.62): a block must be hovered
+/// this long before its card expands, so sweeping the
+/// pointer across the row never flashes cards open.
+/// Short enough that a deliberate hover still feels
+/// instant; the hover frame itself reacts immediately.
+pub const RIPPLE_BLOCK_DWELL_MS: u64 = 80;
+
+/// Which card is expanded (2.10.62 dwell state machine,
+/// pure): the hovered block wins once its dwell is
+/// ready; while the dwell is still running the
+/// previously expanded card stays open (sweeping across
+/// a neighbouring block never collapses/reopens), and
+/// resting on an unavailable block collapses after the
+/// dwell. With no block hovered, the pointer travelling
+/// on the expanded card (block -> bridge -> card) keeps
+/// it open; anywhere else collapses instantly.
+pub fn ripple_expand_decision(
+    hover_block: Option<u8>,
+    dwell_ready: bool,
+    prev_expanded: Option<u8>,
+    pointer_on_prev_card: bool,
+    available: [bool; 3],
+) -> Option<u8> {
+    let avail = |k: u8| available.get(k as usize).copied().unwrap_or(false);
+    match hover_block {
+        Some(kind) if dwell_ready => {
+            if avail(kind) { Some(kind) } else { None }
+        }
+        Some(_) => prev_expanded.filter(|k| avail(*k)),
+        None => {
+            if pointer_on_prev_card {
+                prev_expanded.filter(|k| avail(*k))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Event-block countdown bar (2.10.62): linear fraction
+/// of the 5s raffle cycle elapsed -- width is time,
+/// full means the next draw fires (same basis as the
+/// event card's "every 5s" note; never eased).
+pub fn ripple_raffle_progress(elapsed_secs: f32) -> f32 {
+    (elapsed_secs / 5.0).clamp(0.0, 1.0)
+}
+
+/// Alarm-block arrival pulse (2.10.62): one soft hump
+/// over the first 0.9s after a fresh alarm fires, then
+/// exactly zero -- a single notice, never a sustained
+/// blink, never an auto-expansion. The semantic frame
+/// stays after the pulse ends.
+pub fn ripple_alarm_pulse(age_secs: f32) -> f32 {
+    if !(0.0..0.9).contains(&age_secs) {
+        return 0.0;
+    }
+    (age_secs / 0.9 * std::f32::consts::PI).sin()
+}
+
+/// Event-card orb agitation (2.10.62): the thinking orb
+/// moved from version Checking onto the expanded event
+/// card. Its pace follows the drawn coin's volatility
+/// score (the same number printed on the card): calm
+/// coin slow, violent coin agitated. Decorative pace
+/// only -- the printed score stays the data.
+pub fn ripple_event_orb_agitation(volatility: Option<f64>) -> f32 {
+    match volatility {
+        Some(v) => ((v as f32) / 2.5).clamp(0.0, 1.0),
+        None => 0.15,
+    }
+}
+
+/// Volatility score at/above which the event orb reads
+/// Violent (2.10.62): roughly the seeded alarm-class
+/// movers (score ~2-4) vs quiet pool coins (~0.5).
+/// Uncalibrated, same honesty basis as the card.
+pub const RIPPLE_ORB_VIOLENT_VOL: f64 = 2.0;
+
+/// Event-orb state (2.10.62, five states): no drawn
+/// event yet (or its data is not ready) is Searching --
+/// never dressed up as an event; a violent score wins
+/// over direction (colour still follows direction at
+/// the caller); Long/Short follow the card direction;
+/// a neutral quiet coin is Calm.
+pub fn ripple_event_orb_state(
+    has_event: bool,
+    direction: RippleDir,
+    volatility: Option<f64>,
+) -> OrbState {
+    if !has_event {
+        return OrbState::Searching;
+    }
+    if volatility.map(|v| v >= RIPPLE_ORB_VIOLENT_VOL).unwrap_or(false) {
+        return OrbState::Violent;
+    }
+    match direction {
+        RippleDir::Long => OrbState::Long,
+        RippleDir::Short => OrbState::Short,
+        RippleDir::Neutral => OrbState::Calm,
+    }
+}
+
 #[cfg(test)]
-mod pair_tests {
+mod card_block_tests {
     use super::*;
 
-    // Content bounds of a 1440x900 window: sidebar +
-    // padding left, grid right, screen top/bottom.
-    const B: (f32, f32, f32, f32) = (220.0, 0.0, 1424.0, 900.0);
-    const HOVER: (f32, f32) = (324.0, 270.0);
-    const ALARM: (f32, f32) = (300.0, 270.0);
-
-    #[test]
-    fn alarm_sits_right_of_hover_top_aligned() {
-        // Top-left cell: pair below it, alarm right.
-        let cell = (220.0, 150.0, 412.0, 284.0);
-        let (h, a) = ripple_hover_alarm_pair(B, cell, HOVER, ALARM);
-        assert_eq!(h, (220.0, 290.0));
-        assert_eq!(a, (220.0 + 324.0 + 8.0, 290.0));
-    }
-
-    #[test]
-    fn right_edge_shifts_pair_left_alarm_stays_right() {
-        // Rightmost cell: pair hugs the content right
-        // edge, alarm still on the hover card's right.
-        let cell = (1232.0, 150.0, 1424.0, 284.0);
-        let (h, a) = ripple_hover_alarm_pair(B, cell, HOVER, ALARM);
-        assert_eq!(a.0 + ALARM.0, B.2);
-        assert_eq!(a.0, h.0 + HOVER.0 + 8.0);
-        assert_eq!(a.1, h.1);
-        assert!(h.0 >= B.0);
-    }
-
-    #[test]
-    fn bottom_cell_flips_pair_above_alarm_top_aligned() {
-        let cell = (620.0, 620.0, 812.0, 754.0);
-        let (h, a) = ripple_hover_alarm_pair(B, cell, HOVER, ALARM);
-        assert_eq!(h.1, 620.0 - 270.0 - 6.0);
-        assert_eq!(a.1, h.1);
-        assert!(a.1 + ALARM.1 <= B.3 - 8.0);
-    }
-
-    #[test]
-    fn narrow_content_stacks_alarm_under_hover() {
-        let narrow = (220.0, 0.0, 760.0, 900.0);
-        let cell = (220.0, 150.0, 412.0, 284.0);
-        let (h, a) = ripple_hover_alarm_pair(narrow, cell, HOVER, ALARM);
-        assert_eq!(a.1, h.1 + HOVER.1 + 8.0);
-        assert!(a.0 + ALARM.0 <= narrow.2);
-        // No room under (short screen): stacks above.
-        let short = (220.0, 0.0, 760.0, 700.0);
-        let low = (220.0, 560.0, 412.0, 694.0);
-        let (h, a) = ripple_hover_alarm_pair(short, low, HOVER, ALARM);
-        assert!(a.1 + ALARM.1 <= h.1);
-        assert!(a.1 >= 8.0);
-    }
-
-    #[test]
-    fn no_alarm_keeps_old_hover_placement_and_corner_is_top_right() {
-        let cell = (1232.0, 150.0, 1424.0, 284.0);
-        let (h, a) = ripple_hover_alarm_pair(B, cell, HOVER, (0.0, 0.0));
-        assert_eq!(h.0 + HOVER.0, B.2);
-        assert_eq!(a, (0.0, 0.0));
-        assert_eq!(ripple_alarm_corner(B, 150.0, ALARM), (B.2 - 300.0, 150.0));
-    }
-
+    // Grid of a 1440x900 window.
     const GRID: (f32, f32, f32, f32) = (220.0, 210.0, 1424.0, 820.0);
-    const EVENT: (f32, f32) = (340.0, 122.0);
 
     #[test]
-    fn event_card_takes_top_right_corner_when_free() {
-        assert_eq!(
-            ripple_event_card_place(GRID, EVENT, &[]),
-            Some((GRID.2 - EVENT.0, GRID.1))
-        );
-    }
-
-    #[test]
-    fn event_card_yields_below_alarm_corner() {
-        // No hover: the alarm owns the corner (300x270);
-        // the event card stacks under it, right-aligned,
+    fn three_blocks_hug_top_right_in_order() {
+        let b = ripple_card_blocks(GRID, 168.0, 36.0, 8.0);
+        // Alarm block nearest the corner, right edge on
+        // the grid right edge, tops on the grid top.
+        assert_eq!(b[2].2, GRID.2);
+        assert!(b.iter().all(|r| r.1 == GRID.1 && r.3 == GRID.1 + 36.0));
+        // Event, detail, alarm left to right, 8px gaps,
         // never overlapping.
-        let alarm = (GRID.2 - 300.0, GRID.1, GRID.2, GRID.1 + 270.0);
-        let (x, y) = ripple_event_card_place(GRID, EVENT, &[alarm]).unwrap();
-        assert_eq!(x + EVENT.0, GRID.2);
-        assert_eq!(y, alarm.3 + 8.0);
+        assert_eq!(b[1].0, b[0].2 + 8.0);
+        assert_eq!(b[2].0, b[1].2 + 8.0);
+        assert!(b[0].0 >= GRID.0);
     }
 
     #[test]
-    fn event_card_yields_around_hover_alarm_pair() {
-        // Hover+alarm pair hugging the top-right: the
-        // event card goes below the pair, right-aligned.
-        let hover = (784.0, 216.0, 1108.0, 486.0);
-        let alarm = (1116.0, 216.0, 1416.0, 486.0);
+    fn narrow_grid_shares_width_never_off_page() {
+        // 980px window grid: blocks shrink to fit.
+        let narrow = (220.0, 210.0, 720.0, 560.0);
+        let b = ripple_card_blocks(narrow, 168.0, 36.0, 8.0);
+        assert_eq!(b[0].0, narrow.0);
+        assert!((b[2].2 - narrow.2).abs() < 0.01);
+        assert!(b.iter().all(|r| r.2 > r.0));
+    }
+
+    #[test]
+    fn event_orb_rides_top_frame_line() {
+        // Centre exactly on the event block's top edge,
+        // disc (r 8 + 2.5) inside the block's span and
+        // clear of the radius-8 corner arc.
+        let b = ripple_card_blocks(GRID, 168.0, 36.0, 8.0);
+        let (cx, cy) = ripple_event_orb_center(b[0], 8.0);
+        assert_eq!(cy, b[0].1);
+        assert_eq!(cx, b[0].2 - 22.0);
+        assert!(cx - 10.5 >= b[0].0);
+        assert!(cx + 10.5 <= b[0].2 - 8.0);
+        // Half out / half in: disc straddles the frame.
+        assert!(cy - 10.5 < b[0].1 && cy + 10.5 > b[0].1);
+    }
+
+    #[test]
+    fn event_orb_narrow_window_never_off_block() {
+        // 980x640: blocks share the width; the orb disc
+        // still sits on the top line, inside the event
+        // block, never over the detail block.
+        let narrow = (220.0, 210.0, 720.0, 560.0);
+        let b = ripple_card_blocks(narrow, 168.0, 36.0, 8.0);
+        let (cx, cy) = ripple_event_orb_center(b[0], 8.0);
+        assert_eq!(cy, b[0].1);
+        assert!(cx - 10.5 >= b[0].0);
+        assert!(cx + 10.5 <= b[0].2);
+        assert!(cx + 10.5 < b[1].0);
+        // Degenerate sliver block: centred, no panic.
+        let (cx, cy) = ripple_event_orb_center((0.0, 10.0, 18.0, 46.0), 8.0);
+        assert_eq!((cx, cy), (9.0, 10.0));
+    }
+
+    #[test]
+    fn expanded_card_hangs_below_its_block() {
+        let b = ripple_card_blocks(GRID, 168.0, 36.0, 8.0);
+        // Event card (340x122) under the event block:
+        // right edges aligned, 6px below the row, fully
+        // inside the grid.
         let (x, y) =
-            ripple_event_card_place(GRID, EVENT, &[hover, alarm]).unwrap();
-        assert_eq!(x + EVENT.0, GRID.2);
-        assert!(y >= alarm.3 + 8.0);
-        // Pair low on the page: corner is free again.
-        let low_hover = (784.0, 540.0, 1108.0, 810.0);
-        let low_alarm = (1116.0, 540.0, 1416.0, 810.0);
-        assert_eq!(
-            ripple_event_card_place(GRID, EVENT, &[low_hover, low_alarm]),
-            Some((GRID.2 - EVENT.0, GRID.1))
-        );
+            ripple_expanded_card_place(GRID, b[0].2, b[0].3, (340.0, 122.0));
+        assert_eq!(x + 340.0, b[0].2);
+        assert_eq!(y, b[0].3 + 6.0);
+        assert!(x >= GRID.0 && y + 122.0 <= GRID.3);
+        // Alarm card (300x270) right edge on the corner.
+        let (x, y) =
+            ripple_expanded_card_place(GRID, b[2].2, b[2].3, (300.0, 270.0));
+        assert_eq!(x + 300.0, GRID.2);
+        assert_eq!(y, b[2].3 + 6.0);
+        // Short grid: card shifts up to stay inside.
+        let short = (220.0, 210.0, 1424.0, 500.0);
+        let (_, y) =
+            ripple_expanded_card_place(short, b[2].2, b[2].3, (300.0, 270.0));
+        assert_eq!(y + 270.0, short.3);
     }
 
     #[test]
-    fn event_card_narrow_grid_clamps_and_hides_when_boxed() {
-        // Narrow content (980px window): caller clamps
-        // the card to the grid width; it still corners.
-        let narrow = (220.0, 210.0, 760.0, 560.0);
-        assert_eq!(
-            ripple_event_card_place(narrow, (340.0, 122.0), &[]),
-            Some((420.0, 210.0))
-        );
-        // Alarm filling the narrow grid height leaves no
-        // honest spot: hide rather than overlap.
-        let alarm = (460.0, 210.0, 760.0, 480.0);
-        assert_eq!(
-            ripple_event_card_place(narrow, (340.0, 122.0), &[alarm]),
-            None
-        );
-        // Card wider than the grid never places.
-        assert_eq!(
-            ripple_event_card_place(narrow, (600.0, 122.0), &[]),
-            None
-        );
+    fn dwell_decision_sweep_never_flashes() {
+        let all = [true, true, true];
+        // Sweeping across a block (dwell not ready) with
+        // nothing open: nothing expands.
+        assert_eq!(ripple_expand_decision(Some(0), false, None, false, all), None);
+        // Deliberate hover past the dwell expands.
+        assert_eq!(ripple_expand_decision(Some(0), true, None, false, all), Some(0));
+        // Card open, pointer sweeps the neighbouring
+        // block: old card holds during the dwell, then
+        // switches once the dwell completes.
+        assert_eq!(ripple_expand_decision(Some(1), false, Some(0), false, all), Some(0));
+        assert_eq!(ripple_expand_decision(Some(1), true, Some(0), false, all), Some(1));
+        // Resting on an unavailable block (no alarm)
+        // collapses after the dwell; sweeping it holds.
+        let no_alarm = [true, true, false];
+        assert_eq!(ripple_expand_decision(Some(2), false, Some(0), false, no_alarm), Some(0));
+        assert_eq!(ripple_expand_decision(Some(2), true, Some(0), false, no_alarm), None);
+        // Travelling block -> bridge -> card keeps open;
+        // leaving both collapses instantly.
+        assert_eq!(ripple_expand_decision(None, false, Some(1), true, all), Some(1));
+        assert_eq!(ripple_expand_decision(None, false, Some(1), false, all), None);
+        // A card whose data vanished never stays open.
+        assert_eq!(ripple_expand_decision(None, false, Some(2), true, no_alarm), None);
+    }
+
+    #[test]
+    fn raffle_progress_linear_five_seconds() {
+        assert_eq!(ripple_raffle_progress(0.0), 0.0);
+        assert_eq!(ripple_raffle_progress(2.5), 0.5);
+        assert_eq!(ripple_raffle_progress(5.0), 1.0);
+        assert_eq!(ripple_raffle_progress(9.0), 1.0);
+        assert_eq!(ripple_raffle_progress(-1.0), 0.0);
+    }
+
+    #[test]
+    fn alarm_pulse_one_hump_then_zero() {
+        assert_eq!(ripple_alarm_pulse(0.0), 0.0);
+        assert!(ripple_alarm_pulse(0.45) > 0.99);
+        assert_eq!(ripple_alarm_pulse(0.9), 0.0);
+        assert_eq!(ripple_alarm_pulse(30.0), 0.0);
+        // Single hump: rises then falls, never re-peaks.
+        let mut prev = 0.0f32;
+        let mut falling = false;
+        for i in 0..=90 {
+            let v = ripple_alarm_pulse(i as f32 / 100.0);
+            if v < prev { falling = true; }
+            assert!(!(falling && v > prev + 1e-6), "second hump at {i}");
+            prev = v;
+        }
+    }
+
+    #[test]
+    fn event_orb_agitation_follows_volatility() {
+        assert_eq!(ripple_event_orb_agitation(None), 0.15);
+        assert_eq!(ripple_event_orb_agitation(Some(0.0)), 0.0);
+        assert!(ripple_event_orb_agitation(Some(0.5)) < ripple_event_orb_agitation(Some(1.5)));
+        assert_eq!(ripple_event_orb_agitation(Some(9.0)), 1.0);
+    }
+
+    #[test]
+    fn event_orb_five_states() {
+        use RippleDir::*;
+        assert_eq!(ripple_event_orb_state(false, Long, Some(3.0)), OrbState::Searching);
+        assert_eq!(ripple_event_orb_state(true, Long, Some(2.5)), OrbState::Violent);
+        assert_eq!(ripple_event_orb_state(true, Short, Some(2.0)), OrbState::Violent);
+        assert_eq!(ripple_event_orb_state(true, Long, Some(0.8)), OrbState::Long);
+        assert_eq!(ripple_event_orb_state(true, Short, Some(0.8)), OrbState::Short);
+        assert_eq!(ripple_event_orb_state(true, Neutral, Some(0.3)), OrbState::Calm);
+        assert_eq!(ripple_event_orb_state(true, Neutral, None), OrbState::Calm);
     }
 }

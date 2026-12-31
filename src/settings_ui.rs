@@ -134,7 +134,14 @@ fn segmented<T: Copy + PartialEq>(
             Pos2::new(rect.left() + seg_w * i as f32, rect.top()),
             Vec2::new(seg_w, SEG_H),
         );
-        let resp = ui.interact(seg, ui.id().with(("seg", salt, i, label)), Sense::click());
+        // Hit area (2.10.64): segments are contiguous in
+        // x (no sideways growth or siblings steal), hit
+        // grows +-7y to 44 into row spacing/divider gap.
+        let resp = ui.interact(
+            anim::hit_rect(seg, Vec2::new(seg_w, 44.0), (0.0, 7.0, 0.0, 7.0)),
+            ui.id().with(("seg", salt, i, label)),
+            Sense::click(),
+        );
         let active = *current == *value;
         if active {
             // Active = tint + accent frame + accent text,
@@ -196,7 +203,11 @@ fn segmented_theme(
             Pos2::new(rect.left() + seg_w * i as f32, rect.top()),
             Vec2::new(seg_w, h),
         );
-        let resp = ui.interact(seg, ui.id().with(("seg", "theme", i, label)), Sense::click());
+        let resp = ui.interact(
+            anim::hit_rect(seg, Vec2::new(seg_w, 44.0), (0.0, 7.0, 0.0, 7.0)),
+            ui.id().with(("seg", "theme", i, label)),
+            Sense::click(),
+        );
         let active = *current == *value;
         let seg_bg = if active {
             painter.rect(seg.shrink(2.0), 6.0, pal.active_bg,
@@ -252,7 +263,7 @@ fn switch_inner(ui: &mut Ui, pal: &theme::Palette, salt: &str, on: &mut bool, _w
     // whatever the column width / font scale / DPI — layout
     // can only move the toggle, never stretch it skew.
     let size = Vec2::new(52.0, 28.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let ppp0 = ui.ctx().pixels_per_point().max(0.5);
     // Snap the RIGHT edge (2.9.34): every toggle's right edge
     // lands on the same physical pixel column as the other
@@ -263,6 +274,15 @@ fn switch_inner(ui: &mut Ui, pal: &theme::Palette, salt: &str, on: &mut bool, _w
             (rect.min.y * ppp0).round() / ppp0,
         ),
         size,
+    );
+    // Hit area (2.10.64): track stays 52x28, hit grows
+    // -8/+4x (empty column left, card margin right) and
+    // -8/+6y (row spacing above; +6 stops at the divider
+    // / the font slider 6pt below the font-auto switch).
+    let resp = ui.interact(
+        anim::hit_rect(rect, Vec2::new(64.0, 44.0), (8.0, 8.0, 4.0, 6.0)),
+        ui.id().with(("switch-hit", salt)),
+        Sense::click(),
     );
     if resp.clicked() {
         *on = !*on;
@@ -281,6 +301,37 @@ fn switch_inner(ui: &mut Ui, pal: &theme::Palette, salt: &str, on: &mut bool, _w
     painter.rect_filled(rect, 14.0, anim::blend(pal.inset_bg, pal.active_bg, t));
     painter.rect_stroke(rect, 14.0, egui::Stroke::new(1.0_f32,
         anim::blend(pal.border, pal.accent, t)), egui::StrokeKind::Inside);
+    // Off-state catches the light (2.10.64, Master UI
+    // detail): a one-edge highlight along the track's top
+    // inner rim, so an off toggle reads as a raised pill
+    // instead of a dark hole -- in the dark neon theme the
+    // inset track nearly matched the card, in light
+    // Morandi it read flat grey. Fades out with t as the
+    // accent takes over; geometry 52x28 / knob r11 and the
+    // on-state are unchanged.
+    if t < 0.99 {
+        let alpha = (if pal.dark { 72.0 } else { 170.0 }) * (1.0 - t);
+        let r = 12.5_f32;
+        let cy = rect.center().y;
+        let cl = Pos2::new(rect.left() + 14.0, cy);
+        let cr = Pos2::new(rect.right() - 14.0, cy);
+        let mut pts: Vec<Pos2> = Vec::with_capacity(18);
+        for i in 0..=6 {
+            let a = std::f32::consts::PI + (i as f32 / 6.0) * std::f32::consts::FRAC_PI_2;
+            pts.push(Pos2::new(cl.x + r * a.cos(), cy + r * a.sin()));
+        }
+        for i in 1..=6 {
+            let a = 1.5 * std::f32::consts::PI + (i as f32 / 6.0) * std::f32::consts::FRAC_PI_2;
+            pts.push(Pos2::new(cr.x + r * a.cos(), cy + r * a.sin()));
+        }
+        painter.add(egui::Shape::line(
+            pts,
+            egui::Stroke::new(
+                1.2_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, alpha as u8),
+            ),
+        ));
+    }
     // Knob is a true circle (2.9.3): radius from track height
     // only, centre pixel-snapped, never stretched by layout.
     let knob_r = 11.0_f32; // constant: true circle, never derived from layout
@@ -365,8 +416,14 @@ fn value_slider(
     let value_w = 76.0_f32.min(total_w * 0.3);
     // Disabled (2.9.29, font Auto on): greyed, no drag, no
     // wheel cell registered so the page still scrolls over it.
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(total_w, SEG_H),
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, SEG_H), Sense::hover());
+    // Hit area (2.10.64): 30 -> 44 tall (+-7y into row
+    // spacing); x never grows -- pointer x maps to the
+    // value, an x ring would jump to min/max. Disabled
+    // stays hover-only so the page scrolls over it.
+    let resp = ui.interact(
+        anim::hit_rect(rect, Vec2::new(total_w, 44.0), (0.0, 7.0, 0.0, 7.0)),
+        ui.id().with(("slider-hit", salt)),
         if enabled { Sense::click_and_drag() } else { Sense::hover() },
     );
     let knob_r = 9.0_f32;
@@ -451,7 +508,12 @@ fn hue_slider(ui: &mut Ui, pal: &theme::Palette, hue: &mut i64, width: f32) -> b
     use hyperliquid_terminal::settings::{accent_rgb_for_hue, clamp_hue, hsl_to_rgb};
     let total_w = width.min(ui.available_width()).max(0.0);
     let value_w = 76.0_f32.min(total_w * 0.3);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, SEG_H), Sense::click_and_drag());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, SEG_H), Sense::hover());
+    let resp = ui.interact(
+        anim::hit_rect(rect, Vec2::new(total_w, 44.0), (0.0, 7.0, 0.0, 7.0)),
+        ui.id().with("hue-slider-hit"),
+        Sense::click_and_drag(),
+    );
     let knob_r = 9.0_f32;
     let track = Rect::from_min_max(
         Pos2::new(rect.left() + knob_r + 2.0, rect.center().y - 5.0),
@@ -568,7 +630,12 @@ fn dropdown(
             open = false;
         }
     }
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, SEG_H), Sense::click());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, SEG_H), Sense::hover());
+    // Hit area (2.10.64): -7y up into row spacing, +3y
+    // down only -- more would overlap the open list's
+    // first option and toggle-close instead of picking.
+    let hit = anim::hit_rect(rect, Vec2::new(total_w, 44.0), (0.0, 7.0, 0.0, 3.0));
+    let resp = ui.interact(hit, ui.id().with(("dropdown-hit", salt)), Sense::click());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 8.0, pal.raised_bg);
     painter.rect_stroke(rect, 8.0, egui::Stroke::new(1.0_f32,
@@ -607,7 +674,7 @@ fn dropdown(
             changed = true;
         }
     }
-    let mut union = rect;
+    let mut union = hit;
     if open {
         ui.add_space(4.0);
         // Entrance slide (2.10.5): list rises 6px into
@@ -625,7 +692,7 @@ fn dropdown(
         let list_h = 8.0 + 32.0 * options.len() as f32;
         let (list0, _) = ui.allocate_exact_size(Vec2::new(total_w, list_h), Sense::hover());
         let list = list0.translate(Vec2::new(0.0, fx_dy));
-        let painter = ui.painter_at(list.expand(14.0));
+        let painter = ui.painter_at(list.expand(26.0));
         anim::soft_shadow(&painter, list, fx);
         painter.rect_filled(list, 8.0, pal.raised_bg);
         painter.rect_stroke(list, 8.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
@@ -634,7 +701,11 @@ fn dropdown(
                 Pos2::new(list.left() + 4.0, list.top() + 4.0 + 32.0 * i as f32),
                 Vec2::new(total_w - 8.0, 32.0),
             );
-            let r = ui.interact(row_r, ui.id().with(("dropdown-opt", salt, i)), Sense::click());
+            let r = ui.interact(
+                anim::hit_rect(row_r, Vec2::new(total_w, 32.0), (4.0, 0.0, 4.0, 0.0)),
+                ui.id().with(("dropdown-opt", salt, i)),
+                Sense::click(),
+            );
             let active = *current == *value;
             // Staggered cascade + eased hover (2.10.19).
             let row_fx = anim::entrance_stagger((now - started) as f32, i);
@@ -703,10 +774,12 @@ fn group(ui: &mut Ui, pal: &theme::Palette, title: &str, body: impl FnOnce(&mut 
     ui.add_space(14.0);
 }
 
-/// Hold-to-act button (2.9.17 confirm; 2.9.28 all three
-/// settings actions): only holding for HOLD_CONFIRM_SECS
-/// fires, a plain click does nothing. Progress fill shows
-/// the hold; fires once per press. Disabled = muted, no fire.
+/// Hold-to-act button (2.9.17 confirm; 2.10.62 visual
+/// language press/agitate/release, NO progress fill):
+/// only holding for HOLD_CONFIRM_SECS fires, a plain
+/// click does nothing; fires once per press. Pressed
+/// face + growing agitation while held, spring-back
+/// pulse on fire / early release. Disabled = muted.
 fn hold_action_button(
     ui: &mut Ui,
     pal: &theme::Palette,
@@ -722,26 +795,46 @@ fn hold_action_button(
     let painter = ui.painter_at(rect);
     let now = ui.ctx().input(|i| i.time);
     let id = egui::Id::new(id_str);
-    let mut state: (Option<f64>, bool) = ui.data(|d| d.get_temp(id).unwrap_or((None, false)));
+    // (hold start, fired latch, release (at, from_frac))
+    let mut state: (Option<f64>, bool, Option<(f64, f32)>) =
+        ui.data(|d| d.get_temp(id).unwrap_or((None, false, None)));
     let mut fired = false;
     if enabled && resp.is_pointer_button_down_on() {
         let start = *state.0.get_or_insert(now);
         if hyperliquid_terminal::settings::hold_progress(start, now) >= 1.0 && !state.1 {
             fired = true;
             state.1 = true;
+            state.2 = Some((now, 1.0));
         }
         ui.ctx().request_repaint();
     } else {
-        state = (None, false);
+        if let Some(start) = state.0 {
+            if !state.1 {
+                state.2 = Some((
+                    now,
+                    hyperliquid_terminal::settings::hold_progress(start, now),
+                ));
+            }
+        }
+        state.0 = None;
+        state.1 = false;
     }
     ui.data_mut(|d| d.insert_temp(id, state));
     let progress = state
         .0
         .map(|start| hyperliquid_terminal::settings::hold_progress(start, now))
         .unwrap_or(0.0);
-    // Screenshot fake (2.10.16): HLTERMINAL_HOLD_FRAC pins the
-    // charge effect mid-hold for preview shots, same pattern
-    // as the other faked states in app_new.
+    let mut release = state.2.and_then(|(at, from)| {
+        let t = ((now - at) as f32)
+            / hyperliquid_terminal::model::HOLD_RELEASE_SECS;
+        if t < 1.0 { Some((t, from)) } else { None }
+    });
+    if release.is_some() {
+        ui.ctx().request_repaint();
+    }
+    // Screenshot fakes (2.10.16/62): HLTERMINAL_HOLD_FRAC
+    // pins the pressed/agitated state mid-hold;
+    // HLTERMINAL_HOLD_RELEASE pins the release pop.
     let progress = match std::env::var("HLTERMINAL_HOLD_FRAC")
         .ok()
         .and_then(|v| v.parse::<f32>().ok())
@@ -749,9 +842,13 @@ fn hold_action_button(
         Some(f) => f.clamp(0.0, 1.0),
         _ => progress,
     };
-    // Unified hold surface (2.9.48): dark base, dark overlay
-    // sweep, same as mode/version buttons.
-    anim::hold_surface(&painter, rect, progress, accent_border, pal);
+    if let Some(t) = std::env::var("HLTERMINAL_HOLD_RELEASE")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+    {
+        release = Some((t.clamp(0.0, 1.0), 1.0));
+    }
+    anim::hold_surface(&painter, rect, progress, release, accent_border, pal);
     ui.data_mut(|d| d.insert_temp(egui::Id::new(format!("{id_str}-rect")), rect));
     let color = if enabled { pal.text } else { pal.muted };
     painter.text(
@@ -1074,6 +1171,15 @@ fn draw_column(
                     changed = true;
                 }
             });
+            row(ui, texts.db_slow, texts.desc_db_slow, |ui, w| {
+                // DB slow mode (2.10.60): a plain toggle
+                // in the four-control language, right-
+                // aligned like every switch; immediate
+                // apply + DB persist via the page glue.
+                if switch(ui, &pal, "db_slow_mode", &mut s.db_slow_mode, w) {
+                    changed = true;
+                }
+            });
             ui.separator();
             ui.add_space(6.0);
             ui.label(RichText::new(texts.db_note).small().weak());
@@ -1172,7 +1278,7 @@ fn draw_column(
             // Width eases toward the true fraction --
             // never a fake number: clearing is done/total
             // rows, slimming is cap/current size closing
-            // on 1. No beam/orb stacked on top.
+            // on 1. No beam stacked on top.
             if maint.state != DbMaintState::Idle {
                 let frac = match maint.state {
                     DbMaintState::Clearing if maint.total_rows > 0 => {

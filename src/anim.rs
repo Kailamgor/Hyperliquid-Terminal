@@ -3,10 +3,13 @@
 //! Patterns adapted from open-source references (see NOTICE.md):
 //! Libraries.dev (Jakub Antalik, MIT) Border beam + Thinking
 //! orbs (2.10.15) — travelling border glow with bloom layers
-//! and pulse-inner breathing; dotted-orb waiting indicator
-//! (searching scan meridian) beside a text label for waits
-//! >=2s. React/npm originals cannot run in egui, so the
-//! patterns are re-implemented here; no code copied.
+//! and pulse-inner breathing; dotted-orb state indicator
+//! (searching scan meridian). Since 2.10.62 the orb lives
+//! on the Grid Ripple event block -- 2.10.63 riding its
+//! top frame line, five states -- never on version
+//! Checking or any hold button. React/npm originals
+//! cannot run in egui, so the patterns are re-implemented
+//! here; no code copied.
 //! egui_animate / egui_animation (MIT OR Apache-2.0) — normalized
 //! 0..1 progress driving a scoped painter; ConfettiKit (MIT) —
 //! rectangle-perimeter emitter, seeded deterministic particles,
@@ -15,56 +18,153 @@
 //! transitions Ui state (no particles/hold/glow) and ConfettiKit
 //! is SwiftUI.
 //!
-//! One style everywhere: dark-slate hold surface, dark overlay
-//! sweeping left-to-right linearly (old hold animation), accent
-//! only as signal, soft multi-layer falloff instead of hard
-//! bands, fireworks bursting from the button frame.
+//! Hold language (2.10.62): press in, grow agitated, release
+//! with a pop -- no progress fill, width never encodes hold
+//! progress. Accent only as signal, soft multi-layer falloff
+//! instead of hard bands, fireworks bursting from the frame.
 
 use crate::theme::Palette;
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use hyperliquid_terminal::model::{
-    beam_tail_len, ease_out_cubic, firework_fade, ripple_cell_intensity, ripple_tier_peak,
-    ripple_tier_spec, OrbMotion, RippleTier,
+    beam_tail_len, ease_out_cubic, firework_fade, hold_agitation, hold_jitter,
+    hold_press_depth, hold_release_pulse, ripple_cell_intensity, ripple_tier_peak,
+    ripple_tier_spec, CheckingMotion, OrbState, RippleTier,
 };
 
 fn rgba(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a.clamp(0.0, 255.0) as u8)
 }
 
-/// Dark hold surface + charge-up effect (2.9.48 base,
-/// 2.10.16 effect created for hold-to-confirm): the base is
-/// the raised dark slate from the user's Hold to Dock button;
-/// holding sweeps a darker overlay across it, linear in time
-/// (old animation — width stays truthful). On top of the
-/// sweep, a charge front builds as the hold progresses:
-/// the leading edge becomes a glowing energy column (bloom
-/// halo + white-hot core) that brightens and widens with
-/// progress, seeded sparks grind off the front and drift
-/// back over the filled side, and a charge arc lights the
-/// rounded frame in proportion to progress with a glowing
-/// head. Past 75% the frame pulses with tension so the
-/// final stretch feels loaded before it fires. Everything
-/// is a deterministic function of `frac` (frac is the clock:
-/// it runs 0..1 over the hold), so releasing early simply
-/// runs the charge back down — no state, no extra repaint
-/// timer. Completion fireworks stay with the callers that
-/// already had them; mode buttons still get none.
-/// Returns nothing; callers draw glyph/text on top.
-pub fn hold_surface(painter: &egui::Painter, rect: Rect, frac: f32, accent_border: bool, pal: &Palette) {
-    painter.rect_filled(rect, 8.0, pal.raised_bg);
+/// Hold surface (2.10.62, Yip: "唔要進度條、壓下、
+/// 釋放、躁動" -- replaces the 2.9.48 sweep + 2.10.16
+/// charge front/sparks/arc): NO progress fill; width
+/// never encodes hold progress. While held the button
+/// presses in -- darker face, inset top shadow, bottom
+/// lip light, frame held accent -- and grows agitated
+/// toward the fire point: micro-jitter capped at 1px
+/// (surface only; caller text never moves) plus frame
+/// breathing that quickens and brightens. On release
+/// (`release` = (t 0..1 over HOLD_RELEASE_SECS, hold
+/// fraction at release)) it springs back with one
+/// pulse; a fired release (from_frac >= 1) pops with a
+/// stronger accent glow, an early release just springs
+/// back plainly. Fire timing and once-per-hold logic
+/// stay with the callers, untouched.
+pub fn hold_surface(
+    painter: &egui::Painter,
+    rect: Rect,
+    frac: f32,
+    release: Option<(f32, f32)>,
+    accent_border: bool,
+    pal: &Palette,
+) {
     let a = pal.accent;
-    painter.rect_filled(rect, 8.0, rgba(a, if accent_border { 26.0 } else { 14.0 }));
+    let f = frac.clamp(0.0, 1.0);
+    let (depth, pulse, fired) = match release {
+        Some((t, from_frac)) => {
+            let t = t.clamp(0.0, 1.0);
+            (
+                hold_press_depth(from_frac) * (1.0 - ease_out_cubic(t)),
+                hold_release_pulse(t),
+                from_frac >= 1.0,
+            )
+        }
+        None => (hold_press_depth(f), 0.0, false),
+    };
+    let ag = if release.is_some() { 0.0 } else { hold_agitation(f) };
+    let (jx, jy) = if release.is_some() { (0.0, 0.0) } else { hold_jitter(f) };
+    // Release pop lifts the surface a touch; press
+    // settles it down. Both stay inside the caller's
+    // rect neighbourhood and never move the text.
+    let lift = -1.5 * pulse + 0.5 * depth;
+    let surf = rect.translate(Vec2::new(jx, jy + lift));
+    // Release glow behind the frame (fired = full
+    // accent halo, early release = faint breath).
+    if pulse > 0.01 {
+        let glow = if fired { 110.0 } else { 40.0 } * pulse;
+        painter.rect_stroke(
+            surf.expand(2.0 * pulse),
+            8.0 + 2.0 * pulse,
+            Stroke::new(2.0_f32, rgba(a, glow)),
+            StrokeKind::Outside,
+        );
+    }
+    painter.rect_filled(surf, 8.0, pal.raised_bg);
+    painter.rect_filled(surf, 8.0, rgba(a, if accent_border { 26.0 } else { 14.0 }));
+    if depth > 0.01 {
+        // Pressed face: darker overall, deepening with
+        // agitation; inset shadow along the top/left,
+        // a catching light on the bottom lip.
+        painter.rect_filled(
+            surf,
+            8.0,
+            Color32::from_rgba_unmultiplied(4, 8, 12, (30.0 * depth + 20.0 * ag) as u8),
+        );
+        let inner = surf.shrink(1.0);
+        let p = painter.with_clip_rect(inner);
+        for (h, alpha) in [(5.0_f32, 26.0_f32), (3.0, 44.0), (1.5, 70.0)] {
+            p.rect_filled(
+                Rect::from_min_size(inner.min, Vec2::new(inner.width(), h)),
+                7.0,
+                Color32::from_rgba_unmultiplied(0, 0, 0, (alpha * depth) as u8),
+            );
+            p.rect_filled(
+                Rect::from_min_size(inner.min, Vec2::new(h * 0.7, inner.height())),
+                7.0,
+                Color32::from_rgba_unmultiplied(0, 0, 0, (alpha * 0.6 * depth) as u8),
+            );
+        }
+        let lip = if pal.dark {
+            Color32::from_rgba_unmultiplied(255, 255, 255, (42.0 * depth) as u8)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, (90.0 * depth) as u8)
+        };
+        p.line_segment(
+            [
+                Pos2::new(inner.left() + 8.0, inner.bottom() - 1.0),
+                Pos2::new(inner.right() - 8.0, inner.bottom() - 1.0),
+            ],
+            Stroke::new(1.0_f32, lip),
+        );
+    }
+    // Frame: accent while pressed / accent_border;
+    // breathing quickens + brightens with agitation.
+    let breathe = 0.5 + 0.5 * (f * f * 60.0).sin();
+    let holding = depth > 0.01 || f > 0.0;
+    painter.rect_stroke(
+        surf,
+        8.0,
+        Stroke::new(
+            if accent_border || holding {
+                1.5_f32 + 0.6 * ag * breathe + 0.5 * pulse
+            } else {
+                1.0_f32
+            },
+            if accent_border || holding {
+                rgba(a, 215.0 + 40.0 * ag * breathe)
+            } else {
+                pal.border
+            },
+        ),
+        StrokeKind::Inside,
+    );
+}
+
+/// Dock showing-cell surface: the 10s carousel progress
+/// is time truth (width linear in elapsed time, full =
+/// next coin), so it keeps the left-to-right sweep the
+/// hold buttons dropped in 2.10.62. Split out of the
+/// old hold_surface so the two languages never blur:
+/// showing = progress, hold = press/agitate/release.
+pub fn showing_surface(painter: &egui::Painter, rect: Rect, frac: f32, pal: &Palette) {
+    painter.rect_filled(rect, 8.0, pal.raised_bg);
+    painter.rect_filled(rect, 8.0, rgba(pal.accent, 26.0));
     let f = frac.clamp(0.0, 1.0);
     if f > 0.0 {
-        // Charge build-up curve: gentle start, loaded finish.
-        let g = f * f * (3.0 - 2.0 * f); // smoothstep
-        let tension = ((f - 0.75) / 0.25).clamp(0.0, 1.0);
-        // Dark overlay, inset 1px so it never pierces the frame.
         let inner = rect.shrink(1.0);
         let mut fill = inner;
         fill.set_width(inner.width() * f);
         painter.rect_filled(fill, 7.0, Color32::from_rgba_unmultiplied(4, 8, 12, 118));
-        // Soft leading edge: three thinning dark strips.
         for (w, alpha) in [(9.0_f32, 34.0_f32), (5.0, 58.0), (2.0, 92.0)] {
             let x = fill.right() - w / 2.0;
             if x > inner.left() + 2.0 {
@@ -74,107 +174,24 @@ pub fn hold_surface(painter: &egui::Painter, rect: Rect, frac: f32, accent_borde
                 );
             }
         }
-        // Energy front: bloom column at the leading edge,
-        // widening/brightening with charge; white-hot core.
-        let fx = fill.right() - 0.75;
-        let top = inner.top() + 3.0;
-        let bot = inner.bottom() - 3.0;
-        if fx > inner.left() + 2.0 {
-            painter.line_segment([Pos2::new(fx, top), Pos2::new(fx, bot)],
-                Stroke::new(5.0 + 7.0 * g + 4.0 * tension, rgba(a, 26.0 + 52.0 * g)));
-            painter.line_segment([Pos2::new(fx, top), Pos2::new(fx, bot)],
-                Stroke::new(2.2 + 2.4 * g, rgba(a, 90.0 + 110.0 * g)));
-            painter.line_segment([Pos2::new(fx, top + 1.0), Pos2::new(fx, bot - 1.0)],
-                Stroke::new(1.5_f32,
-                    rgba(blend(a, Color32::WHITE, 0.35 + 0.45 * g), 190.0 + 65.0 * g)));
-            // Sparks grinding off the front: seeded, born at
-            // the front, drifting back-left and up over the
-            // filled side, fading as they age. Count and
-            // brightness scale with charge.
-            let p = painter.with_clip_rect(inner);
-            let sparks = 22u32;
-            for i in 0..sparks {
-                let seed = 4100 + i * 17;
-                // Each spark cycles twice over a full hold,
-                // phase-offset by seed; age 0..1 in its cycle.
-                let age = (f * 2.0 + seed_rand(seed)).fract();
-                let born_y = top + seed_rand(seed + 3) * (bot - top);
-                let back = (10.0 + 26.0 * seed_rand(seed + 5)) * age;
-                let rise = (6.0 + 14.0 * seed_rand(seed + 7)) * age;
-                let pos = Pos2::new(fx - back, born_y - rise + 8.0 * age * age);
-                let life = (1.0 - age) * (0.25 + 0.75 * g);
-                if life < 0.04 { continue; }
-                let c = if i % 4 == 0 {
-                    Color32::from_rgb(245, 197, 66) // gold fleck
-                } else {
-                    blend(a, Color32::WHITE, 0.5)
-                };
-                p.circle_filled(pos, 3.4 * life + 0.8, rgba(c, 90.0 * life));
-                p.circle_filled(pos, 1.8 * life + 0.5, rgba(c, 245.0 * life));
-            }
-        }
-        // Charge arc on the rounded frame: lit length is the
-        // progress fraction of the perimeter (arc-length
-        // parametrised, follows the radius-8 corners), with
-        // a glowing head at the charge point. Starts at the
-        // top-left corner run so it reads left-to-right with
-        // the sweep.
-        let frame = rect.shrink(0.75);
-        let radius = 8.0 - 0.75;
-        let steps = 48;
-        let mut prev: Option<Pos2> = None;
-        for i in 0..=steps {
-            let u = f * i as f32 / steps as f32;
-            let pos = rounded_perimeter_point(frame, radius, u - 0.02);
-            if let Some(pr) = prev {
-                let head_g = i as f32 / steps as f32; // brighter near head
-                painter.line_segment([pr, pos],
-                    Stroke::new(3.2_f32, rgba(a, (30.0 + 60.0 * head_g) * (0.4 + 0.6 * g))));
-                painter.line_segment([pr, pos],
-                    Stroke::new(1.6_f32, rgba(blend(a, Color32::WHITE, 0.3 * head_g),
-                        (120.0 + 120.0 * head_g) * (0.4 + 0.6 * g))));
-            }
-            prev = Some(pos);
-        }
-        if let Some(hp) = prev {
-            painter.circle_filled(hp, 4.6 + 1.6 * tension, rgba(a, 52.0 + 60.0 * g));
-            painter.circle_filled(hp, 2.4, rgba(blend(a, Color32::WHITE, 0.65), 240.0));
-        }
     }
-    // Frame: accent while holding; past 75% it pulses with
-    // tension (frac-driven phase, ~3 pulses over the final
-    // quarter) so release-vs-fire is felt, not just seen.
-    let tension = ((f - 0.75) / 0.25).clamp(0.0, 1.0);
-    let pulse = if tension > 0.0 {
-        0.5 + 0.5 * (f * 75.0).sin()
-    } else { 0.0 };
     painter.rect_stroke(
         rect,
         8.0,
-        Stroke::new(
-            if accent_border || f > 0.0 { 1.5_f32 + 0.7 * tension * pulse } else { 1.0_f32 },
-            if accent_border || f > 0.0 {
-                rgba(pal.accent, 255.0 - 70.0 * tension * (1.0 - pulse))
-            } else { pal.border },
-        ),
+        Stroke::new(1.5_f32, pal.accent),
         StrokeKind::Inside,
     );
 }
 
-/// Checking wave (2.9.48; slowed 2.10.23; 2.10.30 back
-/// to slow-to-fast at Yip's request, replacing the
-/// 2.10.25 random agitation). One trunk:
-/// `motion.agitation` (monotonic smoothstep ramp over
-/// the check, model::OrbMotion) drives everything here
-/// -- orb rotation speed (integrated phase,
-/// 0.18..=0.72 rad/s), wave amplitude / spatial
-/// frequency / travel speed, orb brightness and the
-/// flowing border beam -- so the pill reads as one
-/// synchronised state gathering pace. Libraries.dev
-/// placement: the wait is known >=3s, so the orb may
-/// show from the start; beam rides the frame edge and
-/// never covers the label text.
-pub fn checking_wave(painter: &egui::Painter, rect: Rect, motion: &OrbMotion, pal: &Palette) {
+/// Checking wave (2.10.30 slow-to-fast ramp; orb
+/// removed 2.10.62 -- it lives on the ripple event
+/// card now): `motion.agitation` (monotonic smoothstep
+/// ramp over the check, model::CheckingMotion) drives
+/// the wave amplitude / spatial frequency / travel
+/// speed and the flowing border beam, so the pill
+/// reads as one synchronised state gathering pace.
+/// Beam rides the frame edge, never covers the label.
+pub fn checking_wave(painter: &egui::Painter, rect: Rect, motion: &CheckingMotion, pal: &Palette) {
     let p = painter.with_clip_rect(rect.shrink(1.0));
     let a = pal.accent;
     let ag = motion.agitation.clamp(0.0, 1.0);
@@ -206,10 +223,9 @@ pub fn checking_wave(painter: &egui::Painter, rect: Rect, motion: &OrbMotion, pa
             prev = Some(pos);
         }
     }
-    // Thinking orb at the right end; rotation phase is
-    // integrated from speed(agitation) in OrbMotion.
-    thinking_orb(painter, Pos2::new(rect.right() - 16.0, rect.center().y),
-        8.0, motion, a);
+    // No orb here since 2.10.62 (Yip: orb moves to the
+    // ripple event card): Checking is text + wave +
+    // flowing beam only.
     // Flowing border beam (2.10.30, Yip: the light ring
     // laps several times, slow -> fast, with variation):
     // head position is the integrated beam_laps (speed
@@ -223,7 +239,7 @@ pub fn checking_wave(painter: &egui::Painter, rect: Rect, motion: &OrbMotion, pa
 /// Checking flowing beam: border_beam_color geometry
 /// (arc-length rounded perimeter, radius 8, bloom
 /// layers) with ramp-driven head/tail/brightness.
-fn checking_beam(painter: &egui::Painter, rect: Rect, motion: &OrbMotion, color: Color32) {
+fn checking_beam(painter: &egui::Painter, rect: Rect, motion: &CheckingMotion, color: Color32) {
     let ag = motion.agitation.clamp(0.0, 1.0);
     let frame = rect.shrink(0.75);
     let radius = 8.0 - 0.75;
@@ -591,21 +607,43 @@ pub fn border_beam_color(painter: &egui::Painter, rect: Rect, time: f64, color: 
     painter.circle_filled(hp, 1.7, rgba(blend(color, Color32::WHITE, 0.7), 245.0));
 }
 
-/// Thinking orb (2.10.15, Libraries.dev Thinking orbs
-/// pattern, "searching" state): dotted globe with a scan
-/// meridian sweeping it, beside the Checking label. Only
-/// for waits >=2s (Checking runs a random 3-5s process,
-/// 2.10.23); dot size/alpha follow sphere depth.
-/// Rotation (2.10.30): phase integrated in OrbMotion
-/// from speed(agitation) -- slow-to-fast ramp over the
-/// check, slow band 0.18..=0.72 rad/s overall;
-/// brightness follows the same agitation value.
-pub fn thinking_orb(painter: &egui::Painter, center: Pos2, radius: f32, motion: &OrbMotion, color: Color32) {
-    let ag = motion.agitation.clamp(0.0, 1.0);
-    let rot = motion.phase;
+/// Thinking orb (2.10.15 Libraries.dev pattern;
+/// 2.10.62 moved from version Checking to Grid Ripple,
+/// 2.10.63 riding the event block's top frame line,
+/// five states): dotted globe with
+/// a scan meridian, the ONE orb drawing point --
+/// callers pass state, never draw their own.
+/// Calm = slow/dim/tight; Long/Short = direction
+/// colour, brightness follows agitation (volatility);
+/// Violent = spread dots, brighter, stronger scan
+/// (capped inside the caller's radius); Searching =
+/// dim base with a dominant sweeping meridian, the
+/// honest "no event yet" state. Phase/agitation are
+/// caller-supplied; pace is decorative, printed
+/// numbers stay the data.
+pub fn thinking_orb(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    phase: f32,
+    agitation: f32,
+    state: OrbState,
+    color: Color32,
+) {
+    let ag = agitation.clamp(0.0, 1.0);
+    // (alpha scale, spread, dot scale, scan strength,
+    // base dimming)
+    let (alpha_scale, spread, dot_scale, scan_strength, base) = match state {
+        OrbState::Calm => (0.45, 0.92, 0.85, 0.25, 0.7),
+        OrbState::Long | OrbState::Short => {
+            (0.75 + 0.45 * ag, 1.0, 1.0, 0.6, 1.0)
+        }
+        OrbState::Violent => (1.15, 1.14, 1.25, 1.0, 1.1),
+        OrbState::Searching => (0.8, 1.0, 0.9, 1.6, 0.35),
+    };
+    let rot = phase;
     let tilt = 0.42_f32;
     let (st, ct) = tilt.sin_cos();
-    // Latitude rings x longitude points on a unit sphere.
     for ring in -3i32..=3 {
         let lat = ring as f32 * 0.38;
         let (sl, cl) = lat.sin_cos();
@@ -613,22 +651,27 @@ pub fn thinking_orb(painter: &egui::Painter, center: Pos2, radius: f32, motion: 
         for j in 0..n {
             let lon = j as f32 / n as f32 * std::f32::consts::TAU + rot;
             let (so, co) = lon.sin_cos();
-            // Sphere point, rotate about Y (lon), tilt about X.
             let (x, y, z) = (cl * co, sl, cl * so);
             let y2 = y * ct - z * st;
             let z2 = y * st + z * ct;
-            let depth = (z2 + 1.0) / 2.0; // 0 back, 1 front
-            // Scan meridian: longitude band near the sweep
-            // phase lights up brighter/larger.
+            let depth = (z2 + 1.0) / 2.0;
             let scan = ((lon - rot * 1.3).rem_euclid(std::f32::consts::TAU)
                 - std::f32::consts::PI).abs();
             let scan_g = (1.0 - scan / 0.55).clamp(0.0, 1.0);
-            let alpha = (36.0 + 150.0 * depth + 90.0 * scan_g * depth)
-                * (0.7 + 0.55 * ag);
-            let r = radius * (0.055 + 0.075 * depth + 0.05 * scan_g
-                + 0.02 * ag * depth);
-            let pos = Pos2::new(center.x + x * radius, center.y - y2 * radius);
-            painter.circle_filled(pos, r.max(0.55), rgba(color, alpha));
+            let alpha = (36.0 + 150.0 * depth) * base
+                + 120.0 * scan_g * depth * scan_strength;
+            let r = radius * (0.055 + 0.075 * depth
+                + 0.05 * scan_g * scan_strength.min(1.0)
+                + 0.02 * ag * depth) * dot_scale;
+            let pos = Pos2::new(
+                center.x + x * radius * spread,
+                center.y - y2 * radius * spread,
+            );
+            painter.circle_filled(
+                pos,
+                r.max(0.55),
+                rgba(color, alpha * alpha_scale),
+            );
         }
     }
 }
@@ -696,22 +739,60 @@ pub fn entrance_stagger(elapsed_secs: f32, index: usize) -> f32 {
     entrance((elapsed_secs - delay).max(0.0))
 }
 
-/// Soft elevation shadow (2.10.19): three layered offset
-/// rounded rects (egui has no blur) under floating surfaces
-/// -- menus, hover card, popup, drag label -- replacing the
-/// assorted one/two-layer shadows each surface hand-rolled.
-/// `strength` 0..1 scales alpha with the entrance fade so
-/// the shadow grows in with its surface, never before it.
+/// Soft elevation shadow (2.10.64 six-layer, Master UI
+/// detail; 2.10.19 three-layer before): six layered
+/// offset rounded rects (egui has no blur) under floating
+/// surfaces -- menus, dropdowns, float cards, hover card,
+/// drag label -- one drawing point for every floating
+/// surface. Layer spec + strength scaling live in
+/// model::shadow_layers; `strength` 0..1 scales alpha
+/// with the entrance fade so the shadow grows in with its
+/// surface, never before it. Six rect fills, no
+/// allocation -- 60fps-safe. Callers must widen their
+/// painter clip by model::shadow_extent() (7 sideways,
+/// 24 below) or the outer layers clip square.
 pub fn soft_shadow(painter: &egui::Painter, rect: Rect, strength: f32) {
-    let g = strength.clamp(0.0, 1.0);
-    if g <= 0.01 { return; }
-    for (dy, grow, alpha) in [(9.0_f32, 2.0_f32, 30.0_f32), (5.0, 1.0, 42.0), (2.0, 0.0, 52.0)] {
+    if strength <= 0.01 { return; }
+    for (dy, grow, alpha) in hyperliquid_terminal::model::shadow_layers(strength) {
+        if alpha == 0 { continue; }
         painter.rect_filled(
             rect.expand(grow).translate(Vec2::new(0.0, dy)),
             8.0 + grow,
-            Color32::from_rgba_unmultiplied(0, 0, 0, (alpha * g) as u8),
+            Color32::from_rgba_unmultiplied(0, 0, 0, alpha),
         );
     }
+}
+
+/// The same elevation for egui Frame/Window surfaces
+/// (picker, cheatsheet, funding card) and egui's own
+/// popup/window shadows (context menu, tooltip): egui's
+/// Shadow is a true blurred penumbra, tuned to match the
+/// six-layer stack's reach (~24px below) and darkness.
+/// `strength` scales alpha for entrance fades.
+pub fn frame_shadow(strength: f32) -> egui::Shadow {
+    let g = strength.clamp(0.0, 1.0);
+    egui::Shadow {
+        offset: [0, 10],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, (96.0 * g).round() as u8),
+    }
+}
+
+/// Enlarged hit rect for a visually small control
+/// (2.10.64): grows toward `target` only into the free
+/// space granted per side (left, top, right, bottom), so
+/// neighbours never overlap. Visual rect and hover frame
+/// stay on the original rect -- callers interact with
+/// this rect but draw/frame the visual one. Pure logic
+/// in model::hit_rect.
+pub fn hit_rect(rect: Rect, target: Vec2, free: (f32, f32, f32, f32)) -> Rect {
+    let (x0, y0, x1, y1) = hyperliquid_terminal::model::hit_rect(
+        (rect.left(), rect.top(), rect.right(), rect.bottom()),
+        (target.x, target.y),
+        free,
+    );
+    Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1))
 }
 
 /// Loading shimmer bar (2.10.19): skeleton placeholders used

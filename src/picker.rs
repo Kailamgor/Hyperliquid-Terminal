@@ -250,8 +250,20 @@ pub(crate) fn picker_rows(
                     Pos2::new(rect.left() + 14.0, cy),
                     Vec2::splat(24.0),
                 );
-                let star_resp = ui.interact(
+                // Hit area (2.10.64): star glyph stays
+                // 24x24, hit rect grows to the full 36pt
+                // row height and right to the rank text
+                // (x+30) -- inside a clickable row the
+                // interact radius never fires, so this is
+                // the only way the star gets a real target.
+                // Steals only row-select ring, no neighbour.
+                let star_hit = anim::hit_rect(
                     star_rect,
+                    Vec2::new(28.0, 44.0),
+                    (0.0, 6.0, 4.0, 6.0),
+                );
+                let star_resp = ui.interact(
+                    star_hit,
                     ui.id().with(("star", &m.coin)),
                     egui::Sense::click(),
                 );
@@ -461,8 +473,16 @@ pub(crate) fn picker_rows(
                             Pos2::new(rect.right() - 34.0 + k as f32 * 24.0, cy),
                             Vec2::splat(22.0),
                         );
-                        let rr = ui.interact(
+                        // Hit area (2.10.64): glyph 22x22,
+                        // hit grows to full row height;
+                        // x stays (pair sits 2pt apart).
+                        let r_hit = anim::hit_rect(
                             r,
+                            Vec2::new(22.0, 44.0),
+                            (0.0, 7.0, 0.0, 7.0),
+                        );
+                        let rr = ui.interact(
+                            r_hit,
                             ui.id().with(("move_watch", &m.coin, dir)),
                             egui::Sense::click(),
                         );
@@ -568,6 +588,7 @@ impl App {
             ))
             .frame(
                 egui::Frame::new()
+                    .shadow(anim::frame_shadow(1.0))
                     .fill(pal.cell_bg)
                     .inner_margin(egui::Margin::same(10))
                     .stroke(egui::Stroke::new(1.0_f32, pal.border))

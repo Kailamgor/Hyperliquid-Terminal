@@ -9,10 +9,11 @@ pub(crate) fn draw_mode_toggle(
     label: &str,
     on: bool,
     hold_frac: f32,
+    hold_release: Option<(f32, f32)>,
     _ppp: f32,
     pal: &theme::Palette,
 ) {
-    anim::hold_surface(painter, rect, hold_frac, on, pal);
+    anim::hold_surface(painter, rect, hold_frac, hold_release, on, pal);
     // Narrow cell (Dock mode cell = ticker cell, 2.10.2):
     // glyph and label shrink to fit, never overflow.
     let narrow = rect.width() < 150.0;
@@ -59,8 +60,15 @@ pub(crate) fn theme_icon_button(
     pal: &theme::Palette,
     width: f32,
 ) -> bool {
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(width, 30.0), egui::Sense::click());
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(width, 30.0), egui::Sense::hover());
+    // Hit area (2.10.64): visual 52x30, hit grows +-4x
+    // (half the 8pt row gap) and +-3y into row spacing.
+    let resp = ui.interact(
+        anim::hit_rect(rect, Vec2::new(width + 8.0, 44.0), (4.0, 3.0, 4.0, 3.0)),
+        ui.id().with(("theme-icon", label)),
+        egui::Sense::click(),
+    );
     let painter = ui.painter_at(rect);
     let bg = if selected {
         pal.active_bg
@@ -95,7 +103,15 @@ pub(crate) fn nav_item(
     let height = 42.0;
     let width = ui.available_width();
     let sense = if draggable { egui::Sense::click_and_drag() } else { egui::Sense::click() };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    // Hit area (2.10.64): 42 -> 44 tall, +-1y into the
+    // ~10pt row gap; returned rect stays the visual one
+    // (indicator / focus frame never grow).
+    let resp = ui.interact(
+        anim::hit_rect(rect, Vec2::new(width, 44.0), (0.0, 1.0, 0.0, 1.0)),
+        ui.id().with(("nav-item", label)),
+        sense,
+    );
     let painter = ui.painter_at(rect);
     if resp.is_pointer_button_down_on() {
         painter.rect_filled(rect, 8.0, pal.active_bg);

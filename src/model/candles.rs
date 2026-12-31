@@ -506,6 +506,124 @@ pub fn history_dispatch_affordable(tf: &str, tokens: f64, weight: f64) -> bool {
     }
 }
 
+/// DB slow mode (2.10.60, Yip: "新增db 慢速按鈕模式"):
+/// one switch that genuinely slows BACKGROUND DB
+/// collection and writes -- it is not a label. Every
+/// background pace below is read through
+/// `db_slow_params` at the single dispatch/write
+/// point, so toggling takes effect in the same frame
+/// and toggling back restores normal pace with no
+/// restart. Screen data is not in this struct on
+/// purpose: the visible lane, WS push rendering and
+/// the focus fetch keep their exact 2.10.59 terms,
+/// and the 16 weight/sec cap plus the 240/min HL-web
+/// reserve never move -- slow mode only ever spends
+/// LESS of the same budget, it cannot borrow burst.
+///
+/// Normal -> slow, in numbers:
+///   * history starts: 150ms apart, 3-wide ->
+///     5,000ms apart, 1-wide. A typical 21-weight
+///     history request therefore averages at most
+///     ~4.2 weight/sec of background dispatch, vs
+///     the ~14/sec bucket refill it could otherwise
+///     soak up on a cold backfill. Cold tiered
+///     backfill (~148 requests / ~3,204 weight,
+///     2.10.47) stretches from ~3.8 min to ~12 min
+///     of background dispatch (screen usable at
+///     once either way, DB cache paints first).
+///   * history reserve: 336 -> 448, so the surplus
+///     burst background may spend halves (224 ->
+///     112 of the 560 bucket); reserve + visible
+///     overdraft grows, a page flip is never worse.
+///   * tier freshness: 30m -> 60m for top-48 1m /
+///     top-100 5m, halving sustained background
+///     load from ~1.7 to ~0.85 weight/sec.
+///   * tier re-scan 300s -> 600s, predictive
+///     prefetch scan 6s -> 30s (fewer coverage
+///     reads against SQLite, slower next-page
+///     warming -- background only).
+///   * WS dirty-candle DB flush 5s -> 15s and the
+///     markets snapshot 60s -> 180s: the dirty map
+///     coalesces per coin, so disk upserts drop
+///     roughly 3x while rendering stays instant
+///     (render-first, DB follows -- 2.10.35).
+///   * rank_history sampling 5m -> 10m (26h keep
+///     unchanged; the bubble label already shows
+///     the true baseline age, so nothing poses as
+///     fresher than it is).
+/// Trade-off, honestly: background 1m/5m fill and
+/// DB freshness lag further behind, cold-start
+/// background preload takes ~3x longer, and a crash
+/// can lose up to ~15s of WS last-candle writes
+/// (vs ~5s). In exchange HL REST load and disk
+/// writes from background work drop to roughly a
+/// third / a half as itemised above.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DbSlowParams {
+    pub history_concurrency: usize,
+    pub history_start_ms: u64,
+    pub history_reserve: f64,
+    pub tier_fresh_ms: i64,
+    pub tier_rescan_secs: u64,
+    pub predictive_scan_secs: u64,
+    pub ws_flush_ms: i64,
+    pub markets_save_secs: u64,
+    pub rank_sample_ms: i64,
+    /// Nominal background dispatch ceiling used for
+    /// the sidebar ETA (weight/sec). Normal mode is
+    /// refill-bound, so this is the bucket refill;
+    /// slow mode is start-spacing-bound (~4.2).
+    pub eta_weight_per_sec: f64,
+}
+
+pub fn db_slow_params(slow: bool) -> DbSlowParams {
+    if slow {
+        DbSlowParams {
+            history_concurrency: 1,
+            history_start_ms: 5_000,
+            history_reserve: 448.0,
+            tier_fresh_ms: 3_600_000,
+            tier_rescan_secs: 600,
+            predictive_scan_secs: 30,
+            ws_flush_ms: 15_000,
+            markets_save_secs: 180,
+            rank_sample_ms: 600_000,
+            eta_weight_per_sec: 4.2,
+        }
+    } else {
+        DbSlowParams {
+            history_concurrency: HISTORY_CANDLE_CONCURRENCY,
+            history_start_ms: HISTORY_CANDLE_START_MS,
+            history_reserve: CANDLE_BUDGET_HISTORY_RESERVE,
+            tier_fresh_ms: ONE_MINUTE_COLLECT_FRESH_MS,
+            tier_rescan_secs: 300,
+            predictive_scan_secs: 6,
+            ws_flush_ms: 5_000,
+            markets_save_secs: 60,
+            rank_sample_ms: 300_000,
+            eta_weight_per_sec: f64::INFINITY,
+        }
+    }
+}
+
+/// History affordability under an explicit reserve
+/// (2.10.60 slow mode raises it). The 1d daily
+/// high/low lookup keeps visible terms in both
+/// modes: it is one user-triggered coin on the
+/// header, not background collection.
+pub fn history_dispatch_affordable_reserve(
+    tf: &str,
+    tokens: f64,
+    weight: f64,
+    reserve: f64,
+) -> bool {
+    if tf == "1d" {
+        tokens + CANDLE_BUDGET_VISIBLE_OVERDRAFT >= weight
+    } else {
+        tokens >= reserve + weight
+    }
+}
+
 /// Start-credit allowance (2.10.48): how many request
 /// starts the pump may fire this round given the
 /// last start was `behind_ms` ago. The old gate
@@ -609,12 +727,36 @@ pub fn history_fresh_window_ms(tf: &str) -> i64 {
         (tf_millis(tf) * 2).max(600_000)
     }
 }
+/// History freshness under DB slow mode (2.10.60):
+/// the tiered 1m/5m window doubles 30m -> 60m,
+/// halving sustained background load. Other TFs
+/// keep the generic window in both modes (they are
+/// on-demand, not background collection).
+pub fn history_fresh_window_ms_slow(tf: &str, slow: bool) -> i64 {
+    if slow && (tf == DB_BACKGROUND_1M_TF || tf == DB_BACKGROUND_TF) {
+        db_slow_params(true).tier_fresh_ms
+    } else {
+        history_fresh_window_ms(tf)
+    }
+}
+
 /// Estimated seconds to drain `weight` of queued history at
 /// the candle refill rate (sidebar ETA, 2.10.1). Visible
 /// spend stretches this; it is a floor, labelled as such.
 pub fn prefetch_eta_secs(weight: f64, refresh_secs: u64) -> u64 {
+    prefetch_eta_secs_slow(weight, refresh_secs, false)
+}
+
+/// Sidebar ETA under DB slow mode (2.10.60): the
+/// drain rate is the slower of the bucket refill
+/// and the slow dispatch ceiling (~4.2 weight/sec),
+/// so the sidebar never promises normal pace while
+/// slow mode is on.
+pub fn prefetch_eta_secs_slow(weight: f64, refresh_secs: u64, slow: bool) -> u64 {
     if weight <= 0.0 { return 0; }
-    (weight / candle_budget_refill_per_sec(refresh_secs)).ceil() as u64
+    let rate = candle_budget_refill_per_sec(refresh_secs)
+        .min(db_slow_params(slow).eta_weight_per_sec);
+    (weight / rate).ceil() as u64
 }
 
 /// Documented Hyperliquid weight for one candleSnapshot request
@@ -880,6 +1022,67 @@ mod tests {
         assert_eq!(old, 102_180.0);
         assert_eq!(new, 8_253.0);
         assert!(new < old * 0.1);
+    }
+
+    #[test]
+    fn db_slow_mode_params_genuinely_slow_background() {
+        // 2.10.60: every background pace is slower in
+        // slow mode; normal mode is exactly 2.10.59.
+        let n = db_slow_params(false);
+        let s = db_slow_params(true);
+        assert_eq!(n.history_concurrency, HISTORY_CANDLE_CONCURRENCY);
+        assert_eq!(n.history_start_ms, HISTORY_CANDLE_START_MS);
+        assert_eq!(n.history_reserve, CANDLE_BUDGET_HISTORY_RESERVE);
+        assert_eq!(n.tier_fresh_ms, 1_800_000);
+        assert_eq!(n.ws_flush_ms, 5_000);
+        assert_eq!(n.rank_sample_ms, 300_000);
+        assert!(s.history_concurrency < n.history_concurrency);
+        assert_eq!(s.history_concurrency, 1);
+        assert!(s.history_start_ms > n.history_start_ms);
+        assert_eq!(s.history_start_ms, 5_000);
+        assert!(s.history_reserve > n.history_reserve);
+        // Surplus burst halves; screen burst intact.
+        assert_eq!(CANDLE_BUDGET_CAPACITY - s.history_reserve, 112.0);
+        assert_eq!(CANDLE_BUDGET_CAPACITY - n.history_reserve, 224.0);
+        assert!(s.history_reserve + CANDLE_BUDGET_VISIBLE_OVERDRAFT >= 504.0);
+        assert_eq!(s.tier_fresh_ms, 2 * n.tier_fresh_ms);
+        assert_eq!(s.tier_rescan_secs, 2 * n.tier_rescan_secs);
+        assert!(s.predictive_scan_secs > n.predictive_scan_secs);
+        assert_eq!(s.ws_flush_ms, 3 * n.ws_flush_ms);
+        assert_eq!(s.markets_save_secs, 3 * n.markets_save_secs);
+        assert_eq!(s.rank_sample_ms, 2 * n.rank_sample_ms);
+        // Dispatch ceiling: a 21-weight history request
+        // every 5s is ~4.2 weight/sec, well under the
+        // ~14/sec refill normal mode can soak up.
+        let slow_rate = candle_request_weight(60)
+            / (s.history_start_ms as f64 / 1000.0);
+        assert!((slow_rate - 4.2).abs() < 0.01, "{slow_rate}");
+        assert!(slow_rate < candle_budget_refill_per_sec(20) / 3.0);
+        // The 16/s cap and 240/min reserve never move.
+        assert_eq!(HL_QUEUE_WEIGHT_PER_SEC, 16.0);
+        assert_eq!(HL_WEB_RESERVE_PER_MIN, 240.0);
+        // Freshness: tiers double, other TFs unchanged.
+        assert_eq!(history_fresh_window_ms_slow("1m", true), 3_600_000);
+        assert_eq!(history_fresh_window_ms_slow("5m", true), 3_600_000);
+        assert_eq!(history_fresh_window_ms_slow("1m", false), 1_800_000);
+        assert_eq!(
+            history_fresh_window_ms_slow("15m", true),
+            history_fresh_window_ms("15m")
+        );
+        // Affordability: slow reserve is stricter for
+        // background tiers; the 1d user lookup keeps
+        // visible terms in both modes.
+        let w = candle_request_weight(60);
+        assert!(history_dispatch_affordable_reserve("5m", 336.0 + w, w, n.history_reserve));
+        assert!(!history_dispatch_affordable_reserve("5m", 336.0 + w, w, s.history_reserve));
+        assert!(history_dispatch_affordable_reserve("5m", 448.0 + w, w, s.history_reserve));
+        assert!(history_dispatch_affordable_reserve("1d", 0.0, w, s.history_reserve));
+        // Sidebar ETA stretches under slow mode and is
+        // unchanged in normal mode.
+        let cold = 3_204.0;
+        assert_eq!(prefetch_eta_secs_slow(cold, 20, false), prefetch_eta_secs(cold, 20));
+        assert!(prefetch_eta_secs_slow(cold, 20, true) > prefetch_eta_secs(cold, 20) * 2);
+        assert_eq!(prefetch_eta_secs_slow(0.0, 20, true), 0);
     }
 
     #[test]

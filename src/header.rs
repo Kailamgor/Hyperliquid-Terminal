@@ -326,7 +326,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_opacity(0.35 + 0.65 * fx);
                 let (menu, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
-                let painter = ui.painter_at(menu.expand(14.0));
+                let painter = ui.painter_at(menu.expand(26.0));
                 anim::soft_shadow(&painter, menu, fx);
                 painter.rect_filled(menu, 8.0, pal.raised_bg);
                 painter.rect_stroke(menu, 8.0, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
@@ -335,7 +335,13 @@ impl App {
                         egui::Pos2::new(menu.left() + 4.0, menu.top() + 4.0 + row_h * i as f32),
                         Vec2::new(width - 8.0, row_h),
                     );
-                    let resp = ui.interact(row, ui.id().with(("header-menu-opt", kind, i)), egui::Sense::click());
+                    // Hit area (2.10.64): rows contiguous
+                    // in y, hit grows +-4x to the menu edge.
+                    let resp = ui.interact(
+                        anim::hit_rect(row, Vec2::new(width, row_h), (4.0, 0.0, 4.0, 0.0)),
+                        ui.id().with(("header-menu-opt", kind, i)),
+                        egui::Sense::click(),
+                    );
                     // Rows cascade in (2.10.19 stagger) and the
                     // hover fill eases instead of snapping.
                     let row_fx = anim::entrance_stagger((now - started) as f32, i);
@@ -1141,6 +1147,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_opacity(0.4 + 0.6 * pop.min(1.0));
                 egui::Frame::new()
+                    .shadow(anim::frame_shadow(pop.min(1.0)))
                     .fill(pal.raised_bg)
                     .stroke(egui::Stroke::new(1.0_f32, pal.border))
                     .corner_radius(8.0)

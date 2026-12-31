@@ -707,7 +707,7 @@ impl App {
                 }
             }
             // Hold Space to toggle mini/full (2.9.23): hold
-            // 400ms, progress fills the toggle row; a tap does
+            // 400ms, press/agitate/release on the toggle row; a tap does
             // nothing. M is the instant letter backup
             // (function-first, handled above). No ? panel (2.9.2).
             let space_down = ctx.input(|i| i.key_down(egui::Key::Space));
@@ -723,11 +723,19 @@ impl App {
                         && self.hold_toggle_progress() >= 1.0
                     {
                         self.hold_toggle_fired = true;
+                        self.hold_toggle_release =
+                            Some((Instant::now(), 1.0));
                         self.pending_letter = None;
                         self.toggle_mini(ctx);
                     }
                 }
             } else if self.hold_toggle_source == 1 {
+                if self.hold_toggle_at.is_some() && !self.hold_toggle_fired {
+                    self.hold_toggle_release = Some((
+                        Instant::now(),
+                        self.hold_toggle_progress(),
+                    ));
+                }
                 self.hold_toggle_at = None;
                 self.hold_toggle_source = 0;
                 self.hold_toggle_fired = false;

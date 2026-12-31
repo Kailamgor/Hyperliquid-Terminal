@@ -360,7 +360,9 @@ impl App {
             .map(|at| now_ms() - at < 86_400_000)
             .unwrap_or(false);
         let covered = covered || (attempted_full && last_ts > 0);
-        let fresh = covered && last_ts > now_ms() - history_fresh_window_ms(tf);
+        let fresh = covered
+            && last_ts > now_ms()
+                - history_fresh_window_ms_slow(tf, self.settings.db_slow_mode);
         if !fresh {
             let fetch = history_fetch_points(
                 covered,
@@ -578,7 +580,12 @@ impl App {
         // Dedup makes overlapping scans harmless.
         let scan_due = self
             .last_1m_collect_at
-            .map(|t| t.elapsed() >= Duration::from_secs(300))
+            .map(|t| {
+                t.elapsed()
+                    >= Duration::from_secs(
+                        db_slow_params(self.settings.db_slow_mode).tier_rescan_secs,
+                    )
+            })
             .unwrap_or(true);
         if scan_due && !self.all_markets.is_empty() {
             self.last_1m_collect_at = Some(Instant::now());
@@ -695,12 +702,20 @@ impl App {
                 VISIBLE_CANDLE_CONCURRENCY,
             ),
         };
+        // DB slow mode (2.10.60): background starts
+        // stretch 150ms/3-wide -> 5s/1-wide and the
+        // reserve rises 336 -> 448, read fresh every
+        // pump so the toggle applies (and un-applies)
+        // in the same frame. Visible credit above is
+        // deliberately not parameterised: screen pace
+        // never slows.
+        let slow = db_slow_params(self.settings.db_slow_mode);
         let mut history_credit = match self.last_history_start {
-            None => HISTORY_CANDLE_CONCURRENCY,
+            None => slow.history_concurrency,
             Some(t) => dispatch_start_allowance(
                 t.elapsed().as_millis() as u64,
-                HISTORY_CANDLE_START_MS,
-                HISTORY_CANDLE_CONCURRENCY,
+                slow.history_start_ms,
+                slow.history_concurrency,
             ),
         };
         loop {
@@ -737,10 +752,11 @@ impl App {
             let history_idx = (0..=2u8).find_map(|band| {
                 self.history_queue.iter().position(|r| {
                     history_lane_band(&r.tf) == band
-                        && history_dispatch_affordable(
+                        && history_dispatch_affordable_reserve(
                             &r.tf,
                             self.rate_tokens,
                             candle_request_weight(r.fetch_points),
+                            slow.history_reserve,
                         )
                 })
             });
@@ -767,7 +783,7 @@ impl App {
             let can_history = history_idx.is_some()
                 && history_credit > 0
                 && self.candle_queue.is_empty()
-                && self.history_in_flight < HISTORY_CANDLE_CONCURRENCY
+                && self.history_in_flight < slow.history_concurrency
                 && self.candle_in_flight < TOTAL_CANDLE_CONCURRENCY;
             let req = if can_visible {
                 let req = self.candle_queue.remove(visible_idx.unwrap());

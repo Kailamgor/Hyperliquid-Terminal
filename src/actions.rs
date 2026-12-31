@@ -606,8 +606,7 @@ impl App {
 
     pub(crate) fn start_update_check(&mut self) {
         // Checking runs a slow random 3.0-5.0s process
-        // (2.10.23, Yip: orb too fast, checking 3-5s, let
-        // the orb move slowly); a faster result is held
+        // (2.10.23 slow 3-5s process; orb left Checking in 2.10.62); a faster result is held
         // until it finishes, then result + party popper.
         self.update_state = UpdateState::Checking;
         self.check_started = Some(Instant::now());
@@ -619,7 +618,7 @@ impl App {
         // Slow-to-fast ramp over this check's duration
         // (2.10.30): calm at the start, full pace by the
         // time the result lands. No random agitation.
-        self.check_orb = OrbMotion::new(self.check_min_secs);
+        self.check_motion = CheckingMotion::new(self.check_min_secs);
         self.pending_update = None;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -687,11 +686,11 @@ impl App {
         self.update_state = next;
         self.check_started = None;
         if was_checking {
-            // 2.10.28 residual-glow fix: orb/hold state
+            // 2.10.28 residual-glow fix: checking/hold state
             // back to zero on completion; the firework
             // overlay + its clearing repaint (frame.rs)
             // guarantee a clean presented frame after.
-            self.check_orb = OrbMotion::new(4.0);
+            self.check_motion = CheckingMotion::new(4.0);
             self.version_hold_at = None;
             self.version_hold_fired = false;
         }
@@ -776,14 +775,18 @@ impl App {
     /// Render-first DB batch (2.10.35): WS-updated last
     /// candles flush to the writer thread at most every
     /// 5s; the markets snapshot at most every 60s. The
-    /// render path never waits on SQLite.
+    /// render path never waits on SQLite. DB slow mode
+    /// (2.10.60) stretches both to 15s / 180s -- the
+    /// dirty map coalesces per coin, so disk upserts
+    /// drop ~3x while rendering stays instant.
     pub(crate) fn flush_ws_db(&mut self) {
+        let slow = db_slow_params(self.settings.db_slow_mode);
         let now = now_ms();
         let last = self
             .ws_db_flush_at
             .map(|t| now - t.elapsed().as_millis() as i64)
             .unwrap_or(0);
-        if ws_db_flush_due(last, now, !self.ws_dirty_candles.is_empty(), 5_000) {
+        if ws_db_flush_due(last, now, !self.ws_dirty_candles.is_empty(), slow.ws_flush_ms) {
             self.ws_db_flush_at = Some(Instant::now());
             for (coin, (tf, candle)) in self.ws_dirty_candles.drain() {
                 // 1m persists (2.10.46); 3m never reaches
@@ -795,7 +798,7 @@ impl App {
         }
         let save_due = self
             .ws_markets_save_at
-            .map(|t| t.elapsed() >= Duration::from_secs(60))
+            .map(|t| t.elapsed() >= Duration::from_secs(slow.markets_save_secs))
             .unwrap_or(true);
         if save_due && self.ws_trunk_live && !self.markets.is_empty() {
             self.ws_markets_save_at = Some(Instant::now());
@@ -878,11 +881,14 @@ impl App {
         if current.is_empty() {
             return;
         }
-        // Sample at most every 5 minutes.
+        // Sample at most every 5 minutes (10 in DB
+        // slow mode, 2.10.60; the bubble label shows
+        // the true baseline age either way).
+        let sample_ms = db_slow_params(self.settings.db_slow_mode).rank_sample_ms;
         let due = self
             .rank_history
             .back()
-            .map(|(ts, _)| now - ts >= RANK_HISTORY_SAMPLE_MS)
+            .map(|(ts, _)| now - ts >= sample_ms)
             .unwrap_or(true);
         if due {
             let ranks: Vec<(String, usize)> =

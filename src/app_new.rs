@@ -72,6 +72,14 @@ impl App {
         if let Some(v) = env_override("GRID") {
             settings.grid_mode = GridMode::from_key(&v);
         }
+        // HLTERMINAL_DB_SLOW=1|0 preview override (not
+        // persisted): screenshot the slow toggle +
+        // sidebar marker in either state.
+        match env_override("DB_SLOW").as_deref() {
+            Some("1") => settings.db_slow_mode = true,
+            Some("0") => settings.db_slow_mode = false,
+            _ => {}
+        }
         // Background DB maintenance (2.10.50; prune
         // rules from 2.10.49 unchanged): ONE thread owns
         // retention prune (delayed 15s, once per ~20h
@@ -636,20 +644,20 @@ impl App {
             firework: None,
             check_started: None,
             check_min_secs: 2.5,
-            check_orb: {
+            check_motion: {
                 // Preview hook (2.10.30): HLTERMINAL_CHECK_PROGRESS
                 // 0..1 seeds the slow-to-fast ramp so early/late
                 // checking frames can be screenshot-verified.
-                let mut orb = OrbMotion::new(4.0);
+                let mut motion = CheckingMotion::new(4.0);
                 if let Some(p) = env_override("CHECK_PROGRESS")
                     .and_then(|v| v.parse::<f32>().ok())
                 {
                     let target = p.clamp(0.0, 1.0) * 4.0;
-                    while orb.elapsed < target {
-                        orb.advance((target - orb.elapsed).min(0.1));
+                    while motion.elapsed < target {
+                        motion.advance((target - motion.elapsed).min(0.1));
                     }
                 }
-                orb
+                motion
             },
             pending_update: None,
             dock_landed: false,
@@ -659,9 +667,11 @@ impl App {
             version_rect: None,
             version_hold_at: None,
             version_hold_fired: false,
+            version_hold_release: None,
             hold_toggle_at: None,
             hold_toggle_source: 0,
             hold_toggle_fired: false,
+            hold_toggle_release: None,
             update_state: match env_override("UPDATE").as_deref() {
                 // Preview overrides: fake update states for
                 // screenshots (2.9.38: every version-button
@@ -690,6 +700,7 @@ impl App {
                 Some("points") => Some(3),
                 Some("grid") => Some(4),
                 Some("sort") => Some(25),
+                Some("ripple-sort") => Some(26),
                 _ => None,
             },
             header_menu_anchor: None,
@@ -712,8 +723,12 @@ impl App {
             ripple_last_alarm: None,
             ripple_alarm_check_at: None,
             ripple_alarm_unseen: 0,
-            ripple_pair_sticky: None,
-            ripple_event_rect: None,
+            ripple_detail_coin: None,
+            ripple_expanded_card: None,
+            ripple_block_candidate: None,
+            ripple_card_open: None,
+            ripple_orb_phase: 0.0,
+            ripple_orb_last: None,
             wall_light_gate: WallLightGate::new(),
             wall_light_ripples: Vec::new(),
         };

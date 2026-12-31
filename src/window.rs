@@ -453,6 +453,26 @@ impl App {
         }
     }
 
+    /// Hold visual state (2.10.62 press/agitate/release,
+    /// no progress fill): (hold fraction, release
+    /// (t, from_frac) while the spring-back plays).
+    /// HLTERMINAL_HOLD_FRAC pins the pressed state for
+    /// preview shots, same hook as settings holds.
+    pub(crate) fn hold_toggle_visual(&self) -> (f32, Option<(f32, f32)>) {
+        if let Some(f) = std::env::var("HLTERMINAL_HOLD_FRAC")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+        {
+            return (f.clamp(0.0, 1.0), None);
+        }
+        let release = self.hold_toggle_release.and_then(|(at, from)| {
+            let t = at.elapsed().as_secs_f32()
+                / hyperliquid_terminal::model::HOLD_RELEASE_SECS;
+            if t < 1.0 { Some((t, from)) } else { None }
+        });
+        (self.hold_toggle_progress(), release)
+    }
+
     /// Advance the mini/max shrink-grow animation (2.9.23):
     /// each frame send the interpolated outer position + inner
     /// size; on landing, mini gets always-on-top, max gets the

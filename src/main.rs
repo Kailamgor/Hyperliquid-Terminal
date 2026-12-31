@@ -37,11 +37,11 @@ use hyperliquid_terminal::db::{default_db_path, Db};
 use hyperliquid_terminal::model::{
     clamp_window, cycle_tf, hold_frac, HOLD_TOGGLE_SECS, ease_out_cubic, cycle_tf_wrap, dock_anchor_phys, dock_anchor_pos_exact, dock_window_indices, pick_dock_monitor, mini_next_idx, MINI_POOL, DOCK_W, DOCK_H, lerp_rect, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
     MIN_WINDOW_H, MIN_WINDOW_W,
-    classify_first_letter, classify_tab, move_sidebar_item, move_wall_cursor, move_watchlist, wall_selection_alpha, OrbMotion,
+    classify_first_letter, classify_tab, move_sidebar_item, move_wall_cursor, move_watchlist, wall_selection_alpha, CheckingMotion,
     rank_delta, rank_label, rank_move, rank_move_emphasised, RankMove,
     rank_baseline_label, rank_baseline_pick, rank_trigger_active,
     rank_trigger_record, rank_trigger_serialize, wall_badge_triggered,
-    RANK_HISTORY_KEEP_MS, RANK_HISTORY_SAMPLE_MS,
+    RANK_HISTORY_KEEP_MS,
     wall_badge_selected, wall_page_clamp, wall_page_count, wall_page_range,
     wall_page_range_label, wall_page_step,
     resolve_pending_letter, search_markets, secs_to_next_funding, sort_items, tf_millis,
@@ -53,12 +53,13 @@ use hyperliquid_terminal::model::{
     toggle_watchlist, window_change_pct, candle_priority, rate_429_penalty, fit_label, auto_scroll_wheel_on, Candle, GridMode, Market, Scope,
     candle_request_weight, candle_budget_refill_per_sec, incremental_fetch_points,
     history_fetch_points, merge_candles, VISIBLE_CANDLE_CONCURRENCY,
-    VISIBLE_CANDLE_START_MS, HISTORY_CANDLE_CONCURRENCY, HISTORY_CANDLE_START_MS,
+    VISIBLE_CANDLE_START_MS,
     TOTAL_CANDLE_CONCURRENCY, CANDLE_BUDGET_CAPACITY, CANDLE_BUDGET_INITIAL,
-    CANDLE_BUDGET_HISTORY_RESERVE, CANDLE_BUDGET_DEFICIT_FLOOR,
-    visible_dispatch_affordable, history_dispatch_affordable,
+    CANDLE_BUDGET_DEFICIT_FLOOR,
+    visible_dispatch_affordable,
+    history_dispatch_affordable_reserve, db_slow_params,
     dispatch_start_allowance, wall_candle_rest_needed,
-    history_fresh_window_ms, prefetch_eta_secs,
+    history_fresh_window_ms_slow, prefetch_eta_secs_slow,
     candle_window_points, db_background_collects_tf, db_stores_candle_tf,
     bg_collects_rank_tf, bg_collect_sets, history_lane_band,
     DB_BACKGROUND_TF, DB_BACKGROUND_1M_TF, ONE_MINUTE_VISIBLE_POINTS,
@@ -75,8 +76,10 @@ use hyperliquid_terminal::model::{
     ripple_ref_from_candles, ripple_alarm, ripple_alarm_select,
     ripple_spark_choice, ripple_spark_label, ripple_spark_with_live,
     ripple_minute_changes, ripple_per_bar_changes, ripple_top_tier,
-    ripple_cell_layout, ripple_hover_alarm_pair, ripple_alarm_corner,
-    ripple_event_card_place,
+    ripple_card_blocks, ripple_cell_layout, ripple_expanded_card_place,
+    ripple_expand_decision, ripple_raffle_progress, ripple_alarm_pulse,
+    ripple_event_orb_agitation, ripple_event_orb_center, ripple_event_orb_state,
+    RIPPLE_BLOCK_DWELL_MS, OrbState,
     RippleSparkKind, RippleTopTier,
     wall_light_ripple, RippleAlarm, RippleAlarmGate, RippleAlarmKind,
     WallLightGate, RippleTier,
@@ -467,12 +470,17 @@ pub(crate) struct App {
     /// Version hold-to-check (2.9.48).
     pub(crate) version_hold_at: Option<Instant>,
     pub(crate) version_hold_fired: bool,
+    /// Hold release pop (2.10.62): when the hold fired /
+    /// was let go early + the fraction at that moment,
+    /// driving the spring-back pulse (no progress fill).
+    pub(crate) version_hold_release: Option<(Instant, f32)>,
     /// 2.9.23 hold-to-toggle: when the current hold started,
     /// source (1 = Space key, 2 = mouse on toggle), and whether
     /// it already fired (one toggle per hold).
     pub(crate) hold_toggle_at: Option<Instant>,
     pub(crate) hold_toggle_source: u8,
     pub(crate) hold_toggle_fired: bool,
+    pub(crate) hold_toggle_release: Option<(Instant, f32)>,
     pub(crate) update_state: UpdateState,
     /// Completion firework (2.9.40): started + centre point.
     pub(crate) firework: Option<(Instant, Rect)>,
@@ -480,11 +488,11 @@ pub(crate) struct App {
     /// 2.0-3.0s per check; result held until it elapses.
     pub(crate) check_started: Option<Instant>,
     pub(crate) check_min_secs: f32,
-    /// Checking orb motion (2.10.30): slow-to-fast
-    /// agitation ramp over the check duration driving
-    /// rotation / wave / flowing beam (integrated
-    /// phases); reset on every check start.
-    pub(crate) check_orb: OrbMotion,
+    /// Checking motion (2.10.30 ramp; orb removed
+    /// 2.10.62 -- it lives on the ripple event card):
+    /// slow-to-fast agitation driving wave / flowing
+    /// beam (integrated phases); reset per check.
+    pub(crate) check_motion: CheckingMotion,
     pub(crate) pending_update: Option<Result<Release, String>>,
     /// True once this Dock entry has been corrected onto
     /// the anchor spot (2.9.44); reset on every toggle.
@@ -530,19 +538,36 @@ pub(crate) struct App {
     pub(crate) ripple_last_alarm: Option<ripple_ui::ActiveRippleAlarm>,
     pub(crate) ripple_alarm_check_at: Option<Instant>,
     pub(crate) ripple_alarm_unseen: usize,
-    /// Hover+alarm pair stickiness (2.10.56): while a
-    /// fresh alarm floats right of the hover card, the
-    /// pointer travelling onto the pair must not switch
-    /// the hovered cell underneath it (the pair would
-    /// jump away from the click). (pool idx, cell rect,
-    /// pair union rect) of the last drawn pair.
-    pub(crate) ripple_pair_sticky: Option<(usize, egui::Rect, egui::Rect)>,
-    /// Event card rect as last drawn (2.10.59): the
-    /// raffle card floats in the grid's top-right
-    /// corner; while the pointer is on it the cell
-    /// underneath must not raise a hover card (the
-    /// event card would jump away from its own click).
-    pub(crate) ripple_event_rect: Option<egui::Rect>,
+    /// Collapsed card blocks (2.10.61): the event /
+    /// detail / alarm cards shrink to three blocks at
+    /// the grid's top-right and expand only while their
+    /// block (or the expanded card) is hovered. The
+    /// detail block follows the last hovered cell
+    /// (sticky, so it still names a coin after the
+    /// pointer leaves the grid); hovering a cell never
+    /// pops a card over the grid any more.
+    pub(crate) ripple_detail_coin: Option<String>,
+    /// Which card is expanded (0 event / 1 detail /
+    /// 2 alarm) and its rect including the 6px hover
+    /// bridge under the block row, as last drawn: the
+    /// pointer travelling from block to card keeps it
+    /// open, and the cell underneath never acts.
+    pub(crate) ripple_expanded_card: Option<(u8, egui::Rect)>,
+    /// Block hover dwell candidate (2.10.62): block
+    /// kind + since when hovered; expands only after
+    /// RIPPLE_BLOCK_DWELL_MS so sweeps never flash.
+    pub(crate) ripple_block_candidate: Option<(u8, Instant)>,
+    /// Expanded card entrance start (2.10.62): kind +
+    /// when it expanded, for the 180ms fade/slide-in.
+    /// Collapse is instant (no ghost card over data).
+    pub(crate) ripple_card_open: Option<(u8, Instant)>,
+    /// Event-block orb phase (2.10.63): integrated
+    /// frame by frame (phase += speed * dt) while the
+    /// blocks are visible, so pace changes between
+    /// draws never make the orb jump; last-frame stamp
+    /// for dt. Reset when the blocks hide.
+    pub(crate) ripple_orb_phase: f32,
+    pub(crate) ripple_orb_last: Option<Instant>,
     /// Wall 1m light ripples (2.10.53): cooldown gate +
     /// currently rippling cells. No alert card, ever.
     pub(crate) wall_light_gate: WallLightGate,

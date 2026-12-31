@@ -112,6 +112,7 @@ impl App {
             .interactable(false)
             .show(ctx, |ui| {
                 egui::Frame::new()
+                    .shadow(anim::frame_shadow(1.0))
                     .fill(pal.cell_bg)
                     .inner_margin(egui::Margin::same(16))
                     .stroke(egui::Stroke::new(1.5_f32, pal.border))
@@ -438,6 +439,7 @@ impl App {
                         Pos2::new(cx, rect.bottom() + 6.0), Vec2::new(card_w, 168.0));
                     let p = ui.ctx().layer_painter(egui::LayerId::new(
                         egui::Order::Foreground, egui::Id::new("ticker_hover_card")));
+                    anim::soft_shadow(&p, card, 0.9);
                     p.rect(card, 8.0, pal.raised_bg,
                         egui::Stroke::new(1.0_f32, pal.border),
                         egui::StrokeKind::Inside);

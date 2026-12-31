@@ -540,7 +540,13 @@ impl App {
                 px += label_w + 8.0;
             }
             let rect = Rect::from_min_size(Pos2::new(px, strip_y), Vec2::new(w, 20.0));
-            let resp = ui.allocate_rect(rect, egui::Sense::click());
+            // Hit area (2.10.64): visual 20 tall, hit
+            // -8y into the grid gap / +4y to the strip
+            // bottom, +-4x into label gaps = 32 tall.
+            let resp = ui.allocate_rect(
+                anim::hit_rect(rect, Vec2::new(w + 8.0, 36.0), (4.0, 8.0, 4.0, 4.0)),
+                egui::Sense::click(),
+            );
             let hovered = enabled && resp.hovered();
             let painter = ui.painter_at(rect);
             painter.rect(

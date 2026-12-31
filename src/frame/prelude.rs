@@ -160,10 +160,19 @@ impl App {
         // Predictive prefetch scan (2.9.4): every 6s once the
         // first screen is in; queueing is deduped + DB-fresh
         // checked, fetching spends only surplus token budget.
+        // DB slow mode (2.10.60) stretches the scan to 30s:
+        // fewer SQLite coverage reads, slower background
+        // warming, screen untouched.
         if self.win_anim.is_none()
             && self.backfill_started
             && self.last_prefetch_at
-                .map(|t| t.elapsed() >= Duration::from_secs(6))
+                .map(|t| {
+                    t.elapsed()
+                        >= Duration::from_secs(
+                            db_slow_params(self.settings.db_slow_mode)
+                                .predictive_scan_secs,
+                        )
+                })
                 .unwrap_or(true)
         {
             self.last_prefetch_at = Some(Instant::now());

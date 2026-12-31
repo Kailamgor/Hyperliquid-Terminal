@@ -219,6 +219,39 @@ impl App {
                     let pending = self.history_queue.len()
                         + self.candle_queue.len();
                     let zh = self.settings.lang == Lang::Zh;
+                    // DB slow mode marker (2.10.60): the
+                    // status line itself says slow is on,
+                    // beside the HL保障 16/s guarantee --
+                    // visible without opening Settings.
+                    // Auto-fit: measure the real glyph
+                    // width and shrink 11 -> 9pt until the
+                    // whole line fits the sidebar text
+                    // width; never truncate the marker.
+                    let slow_suffix = if self.settings.db_slow_mode {
+                        if zh { " · 慢速" } else { " · slow" }
+                    } else {
+                        ""
+                    };
+                    let db_label = |ui: &mut egui::Ui, text: String, color: egui::Color32| {
+                        let avail = ui.available_width();
+                        let mut size = 11.0f32;
+                        while size > 9.0 {
+                            let w = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    text.clone(),
+                                    egui::FontId::proportional(size),
+                                    color,
+                                )
+                                .size()
+                                .x
+                            });
+                            if w <= avail {
+                                break;
+                            }
+                            size -= 0.5;
+                        }
+                        ui.label(RichText::new(text).color(color).size(size));
+                    };
                     // 429 cooldown is shown truthfully
                     // (2.10.50): the HL保障 line must not
                     // read "ready" while dispatch is
@@ -227,13 +260,11 @@ impl App {
                         .filter(|u| Instant::now() < *u)
                     {
                         let secs = until.duration_since(Instant::now()).as_secs() + 1;
-                        ui.label(RichText::new(
-                            if zh {
-                                format!("限流冷卻 {secs}s · HL保障 16/s")
-                            } else {
-                                format!("rate-limit cooldown {secs}s · HL cap 16/s")
-                            },
-                        ).color(pal.down).size(11.0));
+                        db_label(ui, if zh {
+                            format!("限流冷卻 {secs}s · HL保障 16/s{slow_suffix}")
+                        } else {
+                            format!("rate-limit cooldown {secs}s · HL cap 16/s{slow_suffix}")
+                        }, pal.down);
                         ui.add(egui::ProgressBar::new(0.0)
                             .desired_width(ui.available_width())
                             .desired_height(6.0));
@@ -250,11 +281,14 @@ impl App {
                         let queued_weight: f64 = self.history_queue.iter()
                             .map(|r| candle_request_weight(r.fetch_points))
                             .sum();
-                        let eta_min = prefetch_eta_secs(
-                            queued_weight, self.settings.refresh_secs)
-                            .div_ceil(60);
-                        ui.label(RichText::new(format!(
-                            "{} {:.0}% · {} · {}",
+                        let eta_min = prefetch_eta_secs_slow(
+                            queued_weight,
+                            self.settings.refresh_secs,
+                            self.settings.db_slow_mode,
+                        )
+                        .div_ceil(60);
+                        db_label(ui, format!(
+                            "{} {:.0}% · {} · {}{}",
                             if zh { "DB 預載" } else { "DB prefetch" },
                             frac * 100.0, pending,
                             if zh {
@@ -262,7 +296,8 @@ impl App {
                             } else {
                                 format!("~{eta_min}m")
                             },
-                        )).color(pal.muted).size(11.0));
+                            slow_suffix,
+                        ), pal.muted);
                         ui.add(egui::ProgressBar::new(frac)
                             .desired_width(ui.available_width())
                             .desired_height(6.0));
@@ -270,16 +305,20 @@ impl App {
                         // 2.10.45 guarantee, visible: Terminal
                         // REST queues at max 16 weight/sec,
                         // HL web/app keeps 240/min headroom.
-                        ui.label(RichText::new(
-                            if zh { "DB 就緒 · HL保障 16/s" } else { "DB ready · HL cap 16/s" },
-                        ).color(pal.muted).size(11.0));
+                        db_label(ui, if zh {
+                            format!("DB 就緒 · HL保障 16/s{slow_suffix}")
+                        } else {
+                            format!("DB ready · HL cap 16/s{slow_suffix}")
+                        }, pal.muted);
                         ui.add(egui::ProgressBar::new(1.0)
                             .desired_width(ui.available_width())
                             .desired_height(6.0));
                     } else {
-                        ui.label(RichText::new(
-                            if zh { "DB 預載…" } else { "DB prefetch…" },
-                        ).color(pal.muted).size(11.0));
+                        db_label(ui, if zh {
+                            format!("DB 預載…{slow_suffix}")
+                        } else {
+                            format!("DB prefetch…{slow_suffix}")
+                        }, pal.muted);
                         ui.add(egui::ProgressBar::new(0.0)
                             .desired_width(ui.available_width())
                             .desired_height(6.0));
@@ -332,8 +371,15 @@ impl App {
                     // language row, same rounded full-width menu
                     // style as language/theme; Space syncs state.
                     {
-                        let (rect, resp) = ui.allocate_exact_size(
-                            Vec2::new(avail_w, 36.0), egui::Sense::click());
+                        let (rect, _) = ui.allocate_exact_size(
+                            Vec2::new(avail_w, 36.0), egui::Sense::hover());
+                        // Hit area (2.10.64): 36 -> 44 tall,
+                        // +-4y into separator/language gaps.
+                        let resp = ui.interact(
+                            anim::hit_rect(rect, Vec2::new(avail_w, 44.0), (0.0, 4.0, 0.0, 4.0)),
+                            ui.id().with("sidebar-mini-hit"),
+                            egui::Sense::click(),
+                        );
                         self.sidebar_item_rects.push(rect);
                         self.sidebar_toggle_rect = Some(rect);
                         let painter = ui.painter_at(rect);
@@ -344,7 +390,8 @@ impl App {
                             rect,
                             if self.mini { "Hold to Dashboard" } else { "Hold to Dock" },
                             self.mini,
-                            self.hold_toggle_progress(),
+                            self.hold_toggle_visual().0,
+                            self.hold_toggle_visual().1,
                             ctx.pixels_per_point(),
                             pal,
                         );
@@ -364,10 +411,20 @@ impl App {
                                     && self.hold_toggle_progress() >= 1.0
                                 {
                                     self.hold_toggle_fired = true;
+                                    self.hold_toggle_release =
+                                        Some((Instant::now(), 1.0));
                                     self.toggle_mini(ctx);
                                 }
                             }
                         } else if self.hold_toggle_source == 2 {
+                            if self.hold_toggle_at.is_some()
+                                && !self.hold_toggle_fired
+                            {
+                                self.hold_toggle_release = Some((
+                                    Instant::now(),
+                                    self.hold_toggle_progress(),
+                                ));
+                            }
                             self.hold_toggle_at = None;
                             self.hold_toggle_source = 0;
                             self.hold_toggle_fired = false;
@@ -481,8 +538,15 @@ impl App {
                     // short label in the 148px text area.
                     let font_size = 10.5f32;
                     let lines = vec![label.clone()];
-                    let (vrect, resp) = ui.allocate_exact_size(
-                        Vec2::new(avail_w, 30.0), egui::Sense::click_and_drag());
+                    let (vrect, _) = ui.allocate_exact_size(
+                        Vec2::new(avail_w, 30.0), egui::Sense::hover());
+                    // Hit area (2.10.64): 30 -> 40 tall
+                    // (-3y row gap / +7y bottom margin).
+                    let resp = ui.interact(
+                        anim::hit_rect(vrect, Vec2::new(avail_w, 44.0), (0.0, 3.0, 0.0, 7.0)),
+                        ui.id().with("sidebar-version-hit"),
+                        egui::Sense::click_and_drag(),
+                    );
                     self.version_rect = Some(vrect);
                     // 2.10.28 residual-glow fix: clear hold
                     // state BEFORE drawing when the pointer
@@ -495,6 +559,21 @@ impl App {
                     // presented frame.
                     let prev_hold = self.version_hold_at.is_some();
                     if !matches!(act, Act::Check) || !resp.is_pointer_button_down_on() {
+                        // Early release springs back (2.10.62);
+                        // a fired hold already set its pop.
+                        if matches!(act, Act::Check)
+                            && !self.version_hold_fired
+                        {
+                            if let Some(t) = self.version_hold_at {
+                                self.version_hold_release = Some((
+                                    Instant::now(),
+                                    hold_frac(
+                                        t.elapsed().as_secs_f32(),
+                                        HOLD_TOGGLE_SECS,
+                                    ),
+                                ));
+                            }
+                        }
                         self.version_hold_at = None;
                         self.version_hold_fired = false;
                     }
@@ -507,26 +586,36 @@ impl App {
                         ui.ctx().request_repaint_after(Duration::from_millis(16));
                     }
                     let vp = ui.painter_at(vrect);
-                    // Hold-to-check (2.9.48): same dark surface
-                    // + dark overlay as every hold button.
+                    // Hold-to-check (2.10.62 press/agitate/
+                    // release, no progress fill).
                     let hold_frac = if matches!(act, Act::Check) {
                         self.version_hold_at
                             .map(|t| hold_frac(t.elapsed().as_secs_f32(), HOLD_TOGGLE_SECS))
                             .unwrap_or(0.0)
                     } else { 0.0 };
-                    anim::hold_surface(&vp, vrect, hold_frac, hot, pal);
+                    let hold_release = self.version_hold_release.and_then(
+                        |(at, from)| {
+                            let t = at.elapsed().as_secs_f32()
+                                / hyperliquid_terminal::model::HOLD_RELEASE_SECS;
+                            if t < 1.0 { Some((t, from)) } else { None }
+                        },
+                    );
+                    if hold_release.is_some() {
+                        ui.ctx().request_repaint();
+                    }
+                    anim::hold_surface(&vp, vrect, hold_frac, hold_release, hot, pal);
                     if matches!(self.update_state, UpdateState::Checking) {
-                        // Checking: button wave + orb + flowing
-                        // beam (2.10.30 slow-to-fast ramp, one
-                        // agitation trunk), then border firework
+                        // Checking: button wave + flowing beam,
+                        // NO orb (2.10.62 -- orb is on the
+                        // ripple event card), then firework
                         // on completion. Advance the integrated
                         // phases by this frame's dt (frozen only
                         // under the CHECK_PROGRESS preview hook).
                         if env_override("CHECK_PROGRESS").is_none() {
                             let dt = ui.ctx().input(|i| i.stable_dt);
-                            self.check_orb.advance(dt);
+                            self.check_motion.advance(dt);
                         }
-                        anim::checking_wave(&vp, vrect, &self.check_orb, pal);
+                        anim::checking_wave(&vp, vrect, &self.check_motion, pal);
                         ui.ctx().request_repaint();
                     }
                     if lines.len() == 1 {
@@ -565,6 +654,8 @@ impl App {
                             && start.elapsed().as_secs_f32() >= HOLD_TOGGLE_SECS
                         {
                             self.version_hold_fired = true;
+                            self.version_hold_release =
+                                Some((Instant::now(), 1.0));
                             self.start_update_check();
                         }
                     }

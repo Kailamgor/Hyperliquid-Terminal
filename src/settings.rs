@@ -409,6 +409,13 @@ pub struct Settings {
     /// DB size cap in MiB (2.10.50): one of
     /// DB_CAP_OPTIONS_MB, enforced in the background.
     pub db_cap_mb: i64,
+    /// DB slow mode (2.10.60, Yip: "新增db 慢速按鈕
+    /// 模式"): background DB collection/writes run at
+    /// the reduced pace in model::db_slow_params.
+    /// Screen data, WS rendering and the visible lane
+    /// are untouched; the 16 weight/sec cap and the
+    /// 240/min HL-web reserve never move. Default off.
+    pub db_slow_mode: bool,
     pub always_on_top: bool,
     pub start_maximized: bool,
     pub font_size: FontSize,
@@ -480,6 +487,7 @@ impl Default for Settings {
             volume_color: VolumeColor::RedGreen,
             retention_days: 180, // long-term SQL cache (2.4); newest 300/series always kept
             db_cap_mb: DB_CAP_DEFAULT_MB,
+            db_slow_mode: false,
             always_on_top: false,
             start_maximized: false,
             font_size: FontSize::Auto,
@@ -558,6 +566,7 @@ impl Settings {
             || self.refresh_secs != draft.refresh_secs
             || self.retention_days != draft.retention_days
             || self.db_cap_mb != draft.db_cap_mb
+            || self.db_slow_mode != draft.db_slow_mode
             || self.always_on_top != draft.always_on_top
             || self.start_maximized != draft.start_maximized
             || self.dock_monitor != draft.dock_monitor
@@ -589,6 +598,7 @@ impl Settings {
         self.refresh_secs = draft.refresh_secs;
         self.retention_days = draft.retention_days;
         self.db_cap_mb = normalize_db_cap_mb(draft.db_cap_mb);
+        self.db_slow_mode = draft.db_slow_mode;
         self.always_on_top = draft.always_on_top;
         self.start_maximized = draft.start_maximized;
         self.dock_monitor = draft.dock_monitor.clone();
@@ -672,6 +682,9 @@ impl Settings {
         }
         if let Some(v) = get("db_cap_mb") {
             s.db_cap_mb = normalize_db_cap_mb(v.parse::<i64>().unwrap_or(DB_CAP_DEFAULT_MB));
+        }
+        if let Some(v) = get("db_slow_mode") {
+            s.db_slow_mode = v == "1";
         }
         if let Some(v) = get("always_on_top") {
             s.always_on_top = v == "1";
@@ -770,6 +783,7 @@ impl Settings {
         db.set_setting("volume_color", self.volume_color.key());
         db.set_setting("retention_days", &self.retention_days.to_string());
         db.set_setting("db_cap_mb", &normalize_db_cap_mb(self.db_cap_mb).to_string());
+        db.set_setting("db_slow_mode", if self.db_slow_mode { "1" } else { "0" });
         db.set_setting("always_on_top", if self.always_on_top { "1" } else { "0" });
         db.set_setting("start_maximized", if self.start_maximized { "1" } else { "0" });
         db.set_setting("font_size", self.font_size.key());
@@ -985,6 +999,27 @@ mod tests {
         let mut next = applied.clone();
         next.apply_page_draft(&draft);
         assert_eq!(next.db_cap_mb, 300);
+    }
+
+    #[test]
+    fn db_slow_mode_default_off_and_draft_plumbing() {
+        // 2.10.60: default off; the settings-page draft
+        // carries the toggle both ways (immediate apply
+        // reads the same path), so on/off never needs a
+        // restart.
+        assert!(!Settings::default().db_slow_mode);
+        let applied = Settings::default();
+        let mut draft = applied.clone();
+        draft.db_slow_mode = true;
+        assert!(applied.page_draft_dirty(&draft));
+        let mut next = applied.clone();
+        next.apply_page_draft(&draft);
+        assert!(next.db_slow_mode);
+        assert!(!next.page_draft_dirty(&draft));
+        draft.db_slow_mode = false;
+        assert!(next.page_draft_dirty(&draft));
+        next.apply_page_draft(&draft);
+        assert!(!next.db_slow_mode);
     }
 
     #[test]

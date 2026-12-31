@@ -110,7 +110,8 @@ impl App {
                         row,
                         if self.mini { "Hold to Dashboard" } else { "Hold to Dock" },
                         self.mini,
-                        self.hold_toggle_progress(),
+                        self.hold_toggle_visual().0,
+                        self.hold_toggle_visual().1,
                         ctx.pixels_per_point(),
                         pal,
                     );

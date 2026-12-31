@@ -283,27 +283,11 @@ pub fn wall_selection_alpha(elapsed_secs: Option<f32>) -> f32 {
     }
 }
 
-/// Checking orb motion (2.10.30, Yip: back to the earlier
-/// slow-to-fast -- "version checking from slow to fast",
-/// replacing the 2.10.25 random agitation). One trunk: a
-/// single agitation value in 0..=1 ramps monotonically
-/// calm -> agitated over the check's minimum duration
-/// (smoothstep of elapsed/duration, so it starts gentle,
-/// gathers pace, and settles at full speed; a check that
-/// runs long simply stays at full speed, never frantic).
-/// The same value drives the orb rotation speed, the
-/// checking-wave amplitude / frequency / travel speed,
-/// the orb brightness and the flowing border beam
-/// (2.10.30: the beam laps the version button several
-/// times, slow -> fast, tail stretching and brightening
-/// as it accelerates -- variation without random speed
-/// reversals), so the whole pill reads as one state.
-/// Speed bands are the approved slow ones: rotation
-/// 0.18..=0.72 rad/s (0.4x..1.6x of the 0.45 constant),
-/// wave 0.9..=2.3 rad/s, beam 0.30..=1.25 laps/s
-/// (integrated over a 3-5s check that is roughly
-/// 2.3-3.9 laps). All phases are INTEGRATED from the
-/// instantaneous speed (phase += speed(agitation) * dt),
+/// Checking motion (2.10.30 slow-to-fast ramp; orb
+/// removed from Checking in 2.10.62, it lives on the
+/// ripple event card): one agitation trunk drives the
+/// wave and flowing beam; phases are integrated from
+/// instantaneous speed so pace changes never jump.
 
 /// (e.g. the picker star) still show. One gate for the
 /// whole app -- see util::hover_text.

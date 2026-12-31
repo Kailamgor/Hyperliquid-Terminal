@@ -1675,6 +1675,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 2.10.60 DB slow mode persistence: missing =
+    /// off, on roundtrips through the settings table
+    /// and survives reopen; off roundtrips too.
+    #[test]
+    fn db_slow_mode_setting_persists() {
+        use crate::settings::Settings;
+        let dir = temp_dir("slowpersist");
+        let path = dir.join("t.db");
+        {
+            let db = Db::open(path.clone()).unwrap();
+            assert!(!Settings::load(&db).db_slow_mode);
+            let mut s = Settings::default();
+            s.db_slow_mode = true;
+            s.save(&db);
+        }
+        {
+            let db = Db::open(path.clone()).unwrap();
+            assert!(Settings::load(&db).db_slow_mode);
+            let mut s = Settings::load(&db);
+            s.db_slow_mode = false;
+            s.save(&db);
+        }
+        let db = Db::open(path).unwrap();
+        assert!(!Settings::load(&db).db_slow_mode);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 2.10.50 rank baseline durability: snapshots at
     /// -25h / -24h / -1h survive the 26h prune-on-write
     /// and a restart (close + reopen), so the bubble

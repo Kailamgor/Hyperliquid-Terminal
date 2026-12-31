@@ -152,6 +152,12 @@ pub fn apply(ctx: &egui::Context, dark: bool, accent_hue: i64) {
     // widgets, windows, menus — radius 8 with grey border.
     v.window_corner_radius = egui::CornerRadius::same(8);
     v.menu_corner_radius = egui::CornerRadius::same(8);
+    // Six-layer elevation (2.10.64): egui's own floating
+    // surfaces (context menu, tooltip, any Window without
+    // a custom frame) get the same soft shadow the
+    // hand-drawn menus/cards use (anim::soft_shadow).
+    v.window_shadow = crate::anim::frame_shadow(1.0);
+    v.popup_shadow = crate::anim::frame_shadow(1.0);
     v.window_stroke = egui::Stroke::new(1.0_f32, p.border);
     v.selection.bg_fill = p.active_bg;
     v.selection.stroke.color = p.accent;
@@ -182,6 +188,19 @@ pub fn apply(ctx: &egui::Context, dark: bool, accent_hue: i64) {
     v.widgets.open.weak_bg_fill = p.active_bg;
     ctx.set_visuals(v);
     ctx.style_mut(|style| {
+        // Enlarged hit areas (2.10.64, Master UI detail):
+        // egui claims a click/drag for the nearest widget
+        // within interact_radius when the pointer is not
+        // directly on another widget -- nearest-wins means
+        // it only ever claims free gap space, never steals
+        // a neighbour's visual rect. 5 -> 8 lifts every
+        // 28pt control to a 44pt effective hit height
+        // (30 -> 46, 32 -> 48, 36 -> 52) with visual rects
+        // and hover frames unchanged. Contiguous/in-row
+        // controls the radius cannot help (picker star,
+        // settings rows, dock buttons, pagers) grow their
+        // interact rects explicitly via anim::hit_rect.
+        style.interaction.interact_radius = 8.0;
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(10.0, 6.0);
     });
@@ -500,8 +519,21 @@ pub fn back_action_button(
     height: f32,
     selected: bool,
 ) -> bool {
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(width.max(0.0), height), egui::Sense::click());
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(width.max(0.0), height), egui::Sense::hover());
+    // Hit area (2.10.64): visual 92x32/38, hit grows to
+    // 44 tall (+-6y into panel margin / row gap) and +-4x
+    // (half the 8pt gap to the coin button); surface and
+    // hover frame stay on the visual rect.
+    let resp = ui.interact(
+        crate::anim::hit_rect(
+            rect,
+            Vec2::new(width.max(0.0) + 8.0, 44.0),
+            (4.0, 6.0, 4.0, 6.0),
+        ),
+        ui.id().with(("back-action", label)),
+        egui::Sense::click(),
+    );
     let hovered = resp.hovered();
     let painter = ui.painter_at(rect);
     back_button_surface(&painter, rect, pal, hovered, selected);

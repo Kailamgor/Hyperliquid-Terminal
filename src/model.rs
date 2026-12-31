@@ -7,7 +7,7 @@
 //! - `ws_trunk`: WS allMids/ctx parsing, funding/OI maths
 //! - `dock_geometry`: Dock/window placement geometry
 //! - `input_gesture`: keyboard/focus gestures, picker/cursor rules
-//! - `anim_math`: animation curves and orb/hold motion
+//! - `anim_math`: animation curves and hold/checking motion
 
 pub mod anim_math;
 pub mod candles;

@@ -41,7 +41,10 @@ impl App {
             let full = ui.max_rect();
             Rect::from_min_size(
                 egui::Pos2::new(full.right() - ctrl_w, full.top()),
-                Vec2::new(ctrl_w, 26.0),
+                // 33 = button hit height (2.10.64): wheel
+                // suppression + window-drag exclusion must
+                // cover the enlarged hit rects exactly.
+                Vec2::new(ctrl_w, 33.0),
             )
         };
         // Always visible (2.10.1): Market/TF/Points stay on
@@ -182,7 +185,17 @@ impl App {
         if show_controls {
             let zh = self.settings.lang == Lang::Zh;
             let btn = |ui: &mut egui::Ui, rect: Rect, id: &str, label: String, tip: &str| {
-                let resp = ui.interact(rect, ui.id().with(id), egui::Sense::click());
+                // Hit area (2.10.64): visual stays 21 tall,
+                // hit grows -3y to the window edge / +9y
+                // to the chart top and +-2x (half the 5pt
+                // gap) = 33 tall; hover_zone above grew to
+                // match so wheel/drag agree with clicks.
+                let hit = anim::hit_rect(
+                    rect,
+                    Vec2::new(rect.width() + 4.0, 44.0),
+                    (2.0, 3.0, 2.0, 9.0),
+                );
+                let resp = ui.interact(hit, ui.id().with(id), egui::Sense::click());
                 let bp = ui.painter_at(rect);
                 bp.rect_filled(rect, 8.0, pal.cell_bg);
                 bp.rect_stroke(
@@ -590,12 +603,12 @@ impl App {
                 }
                 let painter = ui.painter_at(rect);
                 if is_cur {
-                    // Showing progress uses the hold-button
-                    // animation (2.10.0, Yip): dark slate
+                    // Showing progress (2.10.0): dark slate
                     // surface + dark overlay sweeping
-                    // left-to-right over the 10s cycle,
-                    // same language as hold-to-change.
-                    anim::hold_surface(&painter, rect, frac, true, pal);
+                    // left-to-right over the 10s cycle --
+                    // width is time truth here; hold
+                    // buttons dropped the fill in 2.10.62.
+                    anim::showing_surface(&painter, rect, frac, pal);
                     // Border beam (2.10.5): accent head
                     // travels the showing frame.
                     anim::border_beam(&painter, rect,
@@ -662,13 +675,17 @@ impl App {
         let toggle = Rect::from_min_size(rect.min, Vec2::new(cell_w, 34.0));
         let resp = ui.interact(toggle, ui.id().with("dock_toggle"), egui::Sense::click());
         let painter = ui.painter_at(rect);
-        let hold_frac = self.hold_toggle_progress();
+        let (hold_frac, hold_release) = self.hold_toggle_visual();
+        if hold_release.is_some() {
+            ui.ctx().request_repaint();
+        }
         draw_mode_toggle(
             &painter,
             toggle,
             "Hold to Dashboard",
             true,
             hold_frac,
+            hold_release,
             ui.ctx().pixels_per_point(),
             pal,
         );
@@ -722,11 +739,16 @@ impl App {
                 ui.ctx().request_repaint();
                 if !self.hold_toggle_fired && self.hold_toggle_progress() >= 1.0 {
                     self.hold_toggle_fired = true;
+                    self.hold_toggle_release = Some((Instant::now(), 1.0));
                     let ctx = ui.ctx().clone();
                     self.toggle_mini(&ctx);
                 }
             }
         } else if self.hold_toggle_source == 2 {
+            if self.hold_toggle_at.is_some() && !self.hold_toggle_fired {
+                self.hold_toggle_release =
+                    Some((Instant::now(), self.hold_toggle_progress()));
+            }
             self.hold_toggle_at = None;
             self.hold_toggle_source = 0;
             self.hold_toggle_fired = false;

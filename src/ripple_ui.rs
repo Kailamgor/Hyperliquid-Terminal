@@ -70,6 +70,24 @@
 //! rather than overlap when boxed in (narrow window).
 //! Same Foreground layer + suppression; click still
 //! selects the drawn coin and jumps to its page.
+//!
+//! Collapsed card blocks (2.10.61, Yip, with all three
+//! cards floating over the grid: "這些卡收起來 縮成
+//! 三個block 在右上角 懸浮才出現"): supersedes the
+//! 2.10.56/2.10.59 floating placements above. The event
+//! card, the hover detail card and the alarm card shrink
+//! to three blocks in one row at the grid's top-right
+//! (event / detail / alarm, alarm nearest the corner),
+//! each naming its coin and direction/kind. Hovering a
+//! block expands its full card below the row (right
+//! edge aligned to its block, so the pointer travels
+//! straight down onto it); leaving block + card
+//! collapses it. Only one card expands at a time.
+//! Hovering a cell no longer pops the detail card -- it
+//! only updates the detail block (sticky last hovered
+//! coin); a fresh alarm / new raffle draw updates its
+//! block without expanding. Card contents, click-to-
+//! jump, alarm logic and suppression are unchanged.
 
 use crate::*;
 use std::sync::mpsc::channel;
@@ -125,6 +143,46 @@ pub(crate) fn ripple_sort_label(sort: RippleSort, zh: bool) -> String {
 
 fn horizon_label(h: usize) -> &'static str {
     ["5m", "15m", "1h", "4h"][h]
+}
+
+/// Resolve the event orb's drawn state (2.10.62 five
+/// states; 2.10.63 the orb rides the event block's top
+/// frame line and the expanded card keeps only the
+/// label -- both resolve here so badge and label can
+/// never disagree). HLTERMINAL_RIPPLE_ORB=calm|long|
+/// short|violent|searching pins state/colour/agitation
+/// and freezes phase at 1.2 for shots; otherwise the
+/// caller integrates phase at the state's pace.
+/// Returns (state, colour, agitation, label, pin phase).
+fn resolve_event_orb(
+    pal: &theme::Palette,
+    state: OrbState,
+    color: egui::Color32,
+    agitation: f32,
+    zh: bool,
+) -> (OrbState, egui::Color32, f32, &'static str, Option<f32>) {
+    let (state, color, agitation, pin) =
+        match std::env::var("HLTERMINAL_RIPPLE_ORB").ok().as_deref() {
+            Some("calm") => (OrbState::Calm, pal.accent, 0.1, Some(1.2)),
+            Some("long") => (OrbState::Long, pal.up, 0.55, Some(1.2)),
+            Some("short") => (OrbState::Short, pal.down, 0.55, Some(1.2)),
+            Some("violent") => (OrbState::Violent, color, 0.95, Some(1.2)),
+            Some("searching") => {
+                (OrbState::Searching, pal.accent, 0.3, Some(1.2))
+            }
+            _ => (state, color, agitation, None),
+        };
+    let label = match (state, zh) {
+        (OrbState::Calm, true) => "平靜",
+        (OrbState::Calm, false) => "Calm",
+        (OrbState::Long, _) => "Long",
+        (OrbState::Short, _) => "Short",
+        (OrbState::Violent, true) => "劇烈波動",
+        (OrbState::Violent, false) => "Violent",
+        (OrbState::Searching, true) => "搜尋中",
+        (OrbState::Searching, false) => "Searching",
+    };
+    (state, color, agitation, label, pin)
 }
 
 /// A fired Grid Ripple alarm (2.10.53): the coin, its
@@ -700,6 +758,35 @@ impl App {
             .input(|i| i.pointer.hover_pos())
             .map(|p| avail_rect.contains(p))
             .unwrap_or(false);
+        // Collapsed card blocks (2.10.61): geometry is
+        // fixed from the grid rect, so it is known before
+        // the cells are drawn -- the pointer resting on
+        // the blocks (or on last frame's expanded card)
+        // must not hover / click / wheel the cell
+        // underneath, or the detail coin would switch
+        // away under its own card.
+        let card_blocks: [Rect; 3] = ripple_card_blocks(
+            (
+                avail_rect.left(),
+                avail_rect.top(),
+                avail_rect.right(),
+                avail_rect.bottom(),
+            ),
+            168.0,
+            36.0,
+            8.0,
+        )
+        .map(|(l, t, r, b)| Rect::from_min_max(Pos2::new(l, t), Pos2::new(r, b)));
+        let pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+        let pointer_on_cards = pointer_pos
+            .map(|pt| {
+                card_blocks.iter().any(|r| r.contains(pt))
+                    || self
+                        .ripple_expanded_card
+                        .map(|(_, r)| r.contains(pt))
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
         if pointer_over {
             let mouse_input = ui.ctx().input(|i| {
                 i.pointer.delta() != egui::Vec2::ZERO
@@ -711,7 +798,7 @@ impl App {
                 self.wall_mouse_input_at = Some(Instant::now());
             }
             let smooth_y = ui.ctx().input(|i| i.smooth_scroll_delta.y);
-            if smooth_y != 0.0 {
+            if smooth_y != 0.0 && !pointer_on_cards {
                 self.wheel_accum_px += smooth_y;
                 let (points, remainder) =
                     wall_wheel_points(self.settings.points, self.wheel_accum_px);
@@ -763,8 +850,13 @@ impl App {
                 }
             }
             if let Some((_, at)) = &self.ripple_raffle {
+                // 100ms cadence keeps the event block's
+                // countdown bar (2.10.62) moving smoothly
+                // and still lands the next draw on time.
                 let remain = Duration::from_secs(5).saturating_sub(at.elapsed());
-                ui.ctx().request_repaint_after(remain.max(Duration::from_millis(50)));
+                ui.ctx().request_repaint_after(
+                    remain.min(Duration::from_millis(100)).max(Duration::from_millis(16)),
+                );
             }
         }
 
@@ -1316,7 +1408,11 @@ impl App {
             }
             if force_hover && gi == 0 {
                 hovered = Some((pool_idx, rect));
-            } else if !force_hover && !suppress_hover && geom.resp.hovered() {
+            } else if !force_hover
+                && !suppress_hover
+                && !pointer_on_cards
+                && geom.resp.hovered()
+            {
                 hovered = Some((pool_idx, rect));
             }
             // Interaction: same contract as a Wall cell.
@@ -1350,27 +1446,23 @@ impl App {
                     ui.close();
                 }
             };
-            geom.resp.context_menu(menu);
+            if !pointer_on_cards {
+                geom.resp.context_menu(menu);
+            }
             if cell_action != wall::CellAction::None {
                 action = Some((cell_action, pool_idx));
             }
         }
 
-        // Hover detail card + alert card pair (2.10.55
-        // hover, 2.10.56 alarm on its right): Foreground
-        // layer, clamped inside the content area,
-        // suppressed while a picker / dropdown / popup
-        // layer is open (same gate as the ticker hover
-        // card). The alarm floats right of the hover
-        // card top-aligned; the pair shifts left at the
-        // right edge so the alarm hugs the top-right.
-        // No hover: the alarm alone takes the grid's
-        // top-right corner. While the pair is up, the
-        // pointer travelling onto it keeps the hovered
-        // cell (sticky) instead of switching to the cell
-        // underneath the cards -- otherwise the pair
-        // would jump away from the alarm click.
+        // Collapsed card blocks (2.10.61): three blocks
+        // at the grid's top-right (event / detail /
+        // alarm); hovering a block expands its full card
+        // below the row, leaving collapses it. Hovering
+        // a cell only updates the detail block (sticky),
+        // a fresh alarm / new draw only updates its
+        // block -- nothing pops over the grid by itself.
         let mut alarm_clicked = false;
+        let mut event_clicked = false;
         let alarm_fresh = self
             .ripple_last_alarm
             .as_ref()
@@ -1379,136 +1471,204 @@ impl App {
                     && self.ripple_rows.iter().any(|r| r.item.market.coin == a.coin)
             })
             .unwrap_or(false);
-        if !alarm_fresh {
-            self.ripple_pair_sticky = None;
+        if let Some((pool_idx, _)) = hovered {
+            self.ripple_detail_coin =
+                Some(self.ripple_rows[pool_idx].item.market.coin.clone());
         }
-        // Pointer resting on the floating event card
-        // (2.10.59): the cell underneath must not raise
-        // a hover card, or the event card would yield
-        // away from its own click. The alarm-pair sticky
-        // below still wins when the pointer is on the
-        // pair (alarm logic unchanged).
-        if !force_hover {
-            if let Some(ev) = self.ripple_event_rect {
-                let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
-                if pointer.map(|pt| ev.contains(pt)).unwrap_or(false) {
-                    hovered = None;
+        // Screenshot hooks: HLTERMINAL_RIPPLE_CARD=
+        // event|detail|alarm|none pins one open / all
+        // shut; the older HLTERMINAL_RIPPLE_HOVER=1|0
+        // pins detail / none.
+        let forced: Option<Option<u8>> =
+            match std::env::var("HLTERMINAL_RIPPLE_CARD").ok().as_deref() {
+                Some("event") => Some(Some(0)),
+                Some("detail") => Some(Some(1)),
+                Some("alarm") => Some(Some(2)),
+                Some("none") => Some(None),
+                _ if force_hover => Some(Some(1)),
+                _ if suppress_hover => Some(None),
+                _ => None,
+            };
+        // Detail coin (2.10.62): only a coin the pointer
+        // has actually hovered -- before the first hover
+        // the block honestly says so instead of naming
+        // the cursor coin as if it were hovered. The
+        // forced-detail screenshot hook alone falls back
+        // to the cursor coin so the card can be shot.
+        let detail_idx = self
+            .ripple_detail_coin
+            .as_ref()
+            .and_then(|coin| {
+                self.ripple_rows
+                    .iter()
+                    .position(|r| &r.item.market.coin == coin)
+            })
+            .or_else(|| {
+                if forced == Some(Some(1)) && pool_len > 0 {
+                    Some(self.ripple_cursor.min(pool_len - 1))
+                } else {
+                    None
                 }
+            });
+        let available = [pool_len > 0, detail_idx.is_some(), alarm_fresh];
+        let hover_block = pointer_pos.and_then(|pt| {
+            card_blocks
+                .iter()
+                .position(|r| r.contains(pt))
+                .map(|i| i as u8)
+        });
+        // Hover dwell (2.10.62): the candidate block must
+        // be hovered RIPPLE_BLOCK_DWELL_MS before its
+        // card expands, so sweeping across the row never
+        // flashes cards; the hover frame still reacts
+        // instantly, and an open card holds during the
+        // dwell (model::ripple_expand_decision).
+        let dwell_ready = match (hover_block, self.ripple_block_candidate) {
+            (Some(kind), Some((cand, since))) if cand == kind => {
+                since.elapsed() >= Duration::from_millis(RIPPLE_BLOCK_DWELL_MS)
             }
-        }
-        if alarm_fresh && !force_hover {
-            if let Some((s_idx, s_cell, s_pair)) = self.ripple_pair_sticky {
-                let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
-                if pointer.map(|pt| s_pair.contains(pt)).unwrap_or(false)
-                    && geoms.iter().any(|g| g.pool_idx == s_idx)
-                {
-                    hovered = Some((s_idx, s_cell));
-                }
+            (Some(kind), _) => {
+                self.ripple_block_candidate = Some((kind, Instant::now()));
+                ui.ctx().request_repaint_after(Duration::from_millis(
+                    RIPPLE_BLOCK_DWELL_MS,
+                ));
+                false
             }
+            (None, _) => {
+                self.ripple_block_candidate = None;
+                false
+            }
+        };
+        if hover_block.is_some() && !dwell_ready && forced.is_none() {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
-        let mut event_clicked = false;
-        if !floating_layer_open(ui.ctx()) {
-            let screen = ui.ctx().screen_rect();
-            let bounds = (grid_rect.left(), screen.top(), grid_rect.right(), screen.bottom());
-            let hover_w = 324.0f32.min(screen.width() - 16.0);
-            let alarm_w = 300.0f32.min(screen.width() - 16.0);
-            let card_h = 270.0f32;
-            // Cards already placed this frame; the event
-            // card yields around them (2.10.59).
-            let mut blockers: Vec<(f32, f32, f32, f32)> = Vec::new();
-            match hovered {
-                Some((pool_idx, cell_rect)) => {
-                    let cell_t = (
-                        cell_rect.left(),
-                        cell_rect.top(),
-                        cell_rect.right(),
-                        cell_rect.bottom(),
-                    );
-                    let alarm_size = if alarm_fresh {
-                        (alarm_w, card_h)
+        let prev_expanded = self.ripple_expanded_card.map(|(k, _)| k);
+        let pointer_on_prev_card = self
+            .ripple_expanded_card
+            .and_then(|(_, rect)| pointer_pos.map(|pt| rect.contains(pt)))
+            .unwrap_or(false);
+        let expanded: Option<u8> = match forced {
+            Some(kind) => kind.filter(|k| available[*k as usize]),
+            None => ripple_expand_decision(
+                hover_block,
+                dwell_ready,
+                prev_expanded,
+                pointer_on_prev_card,
+                available,
+            ),
+        };
+        // Entrance (2.10.62): fade + slide down <=4px
+        // over 180ms ease-out (anim::entrance) when a
+        // card newly expands; collapse is instant -- no
+        // ghost card lingering over the data.
+        // HLTERMINAL_RIPPLE_ENTRANCE=0..1 pins mid-
+        // entrance for shots; forced cards sit settled.
+        let entrance_t = match expanded {
+            Some(kind) => {
+                if self.ripple_card_open.map(|(k, _)| k) != Some(kind) {
+                    let at = if forced.is_some() {
+                        Instant::now() - Duration::from_secs(1)
                     } else {
-                        (0.0, 0.0)
+                        Instant::now()
                     };
-                    let (h_xy, a_xy) = ripple_hover_alarm_pair(
-                        bounds,
-                        cell_t,
-                        (hover_w, card_h),
-                        alarm_size,
-                    );
-                    let hover_card =
-                        Rect::from_min_size(Pos2::new(h_xy.0, h_xy.1), Vec2::new(hover_w, card_h));
-                    blockers.push((
-                        hover_card.left(),
-                        hover_card.top(),
-                        hover_card.right(),
-                        hover_card.bottom(),
-                    ));
-                    self.ui_ripple_hover_card(ui, pal, texts, hover_card, pool_idx, &cells);
-                    if alarm_fresh {
-                        let alarm_card = Rect::from_min_size(
-                            Pos2::new(a_xy.0, a_xy.1),
-                            Vec2::new(alarm_w, card_h),
-                        );
-                        blockers.push((
-                            alarm_card.left(),
-                            alarm_card.top(),
-                            alarm_card.right(),
-                            alarm_card.bottom(),
-                        ));
-                        self.ripple_pair_sticky =
-                            Some((pool_idx, cell_rect, hover_card.union(alarm_card)));
-                        alarm_clicked =
-                            self.ui_ripple_alarm_card(ui, pal, alarm_card, &cells, &order);
-                    }
+                    self.ripple_card_open = Some((kind, at));
                 }
-                None => {
-                    self.ripple_pair_sticky = None;
-                    if alarm_fresh {
-                        let (ax, ay) =
-                            ripple_alarm_corner(bounds, grid_rect.top(), (alarm_w, card_h));
-                        let alarm_card =
-                            Rect::from_min_size(Pos2::new(ax, ay), Vec2::new(alarm_w, card_h));
-                        blockers.push((
-                            alarm_card.left(),
-                            alarm_card.top(),
-                            alarm_card.right(),
-                            alarm_card.bottom(),
-                        ));
-                        alarm_clicked =
-                            self.ui_ripple_alarm_card(ui, pal, alarm_card, &cells, &order);
-                    }
+                let t = self
+                    .ripple_card_open
+                    .map(|(_, at)| anim::entrance(at.elapsed().as_secs_f32()))
+                    .unwrap_or(1.0);
+                if t < 1.0 {
+                    ui.ctx().request_repaint();
+                }
+                match std::env::var("HLTERMINAL_RIPPLE_ENTRANCE")
+                    .ok()
+                    .and_then(|v| v.parse::<f32>().ok())
+                {
+                    Some(pin) => pin.clamp(0.0, 1.0),
+                    None => t,
                 }
             }
-            // Event card (2.10.59): grid top-right corner,
-            // yielding below / left of the alarm + hover
-            // cards, hiding rather than overlapping when
-            // boxed in. Width clamps to the grid (narrow
-            // windows never run off the page).
-            let event_w = 340.0f32.min(grid_rect.width());
-            let event_size = (event_w, 122.0f32);
-            let grid_t = (
-                grid_rect.left(),
-                grid_rect.top(),
-                grid_rect.right(),
-                grid_rect.bottom(),
+            None => {
+                self.ripple_card_open = None;
+                1.0
+            }
+        };
+        if !floating_layer_open(ui.ctx()) && pool_len > 0 {
+            self.ui_ripple_card_blocks(
+                ui,
+                pal,
+                &card_blocks,
+                expanded,
+                hover_block,
+                &cells,
+                detail_idx,
+                alarm_fresh,
             );
-            match ripple_event_card_place(grid_t, event_size, &blockers) {
-                Some((ex, ey)) => {
-                    let event_rect = Rect::from_min_size(
-                        Pos2::new(ex, ey),
-                        Vec2::new(event_size.0, event_size.1),
+            match expanded {
+                Some(kind) => {
+                    let size = match kind {
+                        0 => (340.0f32.min(grid_rect.width()), 122.0f32),
+                        1 => (324.0f32.min(ui.ctx().screen_rect().width() - 16.0), 270.0f32),
+                        _ => (300.0f32.min(ui.ctx().screen_rect().width() - 16.0), 270.0f32),
+                    };
+                    let (cx, cy) = ripple_expanded_card_place(
+                        (
+                            grid_rect.left(),
+                            grid_rect.top(),
+                            grid_rect.right(),
+                            grid_rect.bottom(),
+                        ),
+                        card_blocks[kind as usize].right(),
+                        card_blocks[0].bottom(),
+                        size,
                     );
-                    self.ripple_event_rect = Some(event_rect);
-                    event_clicked = self.ui_ripple_event_card(
-                        ui, pal, texts, event_rect, &cells, &order,
+                    let card = Rect::from_min_size(
+                        Pos2::new(cx, cy),
+                        Vec2::new(size.0, size.1),
                     );
+                    // Stored rect includes the 6px bridge
+                    // under the block row; it is the
+                    // settled rect -- the entrance slide
+                    // only offsets the drawing.
+                    self.ripple_expanded_card = Some((
+                        kind,
+                        Rect::from_min_max(
+                            Pos2::new(card.left(), card_blocks[0].bottom()),
+                            card.max,
+                        ),
+                    ));
+                    match kind {
+                        0 => {
+                            event_clicked = self.ui_ripple_event_card(
+                                ui, pal, texts, card, entrance_t, &cells, &order,
+                            );
+                        }
+                        1 => {
+                            if let Some(pool_idx) = detail_idx {
+                                self.ui_ripple_hover_card(
+                                    ui, pal, texts, card, entrance_t, pool_idx, &cells,
+                                );
+                            }
+                        }
+                        _ => {
+                            alarm_clicked = self.ui_ripple_alarm_card(
+                                ui, pal, card, entrance_t, &cells, &order,
+                            );
+                        }
+                    }
                 }
                 None => {
-                    self.ripple_event_rect = None;
+                    self.ripple_expanded_card = None;
                 }
             }
         } else {
-            self.ripple_event_rect = None;
+            self.ripple_expanded_card = None;
+            self.ripple_block_candidate = None;
+            self.ripple_card_open = None;
+            // Blocks hidden (picker/dropdown/empty pool):
+            // orb hides with them and its phase clock
+            // resets, so it never jumps on return.
+            self.ripple_orb_last = None;
         }
 
         // Selection frame (Wall language, idle-faded).
@@ -1542,7 +1702,9 @@ impl App {
 
         // An alarm/event-card click already selected its
         // coin; never let the cell underneath act too.
-        if !alarm_clicked && !event_clicked {
+        // Same for any click on the blocks / expanded
+        // detail card (2.10.61).
+        if !alarm_clicked && !event_clicked && !pointer_on_cards {
         if let Some((cell_action, pool_idx)) = action {
             let coin = self.ripple_rows[pool_idx].item.market.coin.clone();
             match cell_action {
@@ -1567,6 +1729,431 @@ impl App {
         }
     }
 
+    /// Collapsed card blocks (2.10.61, Yip: "這些卡收
+    /// 起來 縮成三個block 在右上角 懸浮才出現"): event /
+    /// detail / alarm as three 168x36 blocks at the
+    /// grid's top-right, each naming its coin plus its
+    /// direction / 5m / alarm kind, so the state reads
+    /// without opening anything. The expanded (or
+    /// hovered) block takes the accent frame -- one
+    /// hover frame on the block rect, radius 8; a fresh
+    /// alarm block keeps its semantic frame until
+    /// hovered. No alarm is an honest dim block, never
+    /// a stale coin. The event orb rides the event
+    /// block's top frame line (2.10.63, badge-style,
+    /// half out / half in on a backing disc that breaks
+    /// the frame line behind it), so its five states
+    /// read without expanding; the expanded event card
+    /// keeps only the state label, no second orb.
+    /// Foreground layer; the blocks take
+    /// their own click so the cell underneath never
+    /// acts. Expansion itself is the caller's hover
+    /// state machine.
+    fn ui_ripple_card_blocks(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &theme::Palette,
+        blocks: &[Rect; 3],
+        expanded: Option<u8>,
+        hover_block: Option<u8>,
+        cells: &[RippleCell],
+        detail_idx: Option<usize>,
+        alarm_fresh: bool,
+    ) {
+        let zh = self.settings.lang == Lang::Zh;
+        // (label, main, tail, main_is_live, frame)
+        let mut items: Vec<(
+            &'static str,
+            String,
+            Option<(String, egui::Color32)>,
+            bool,
+            Option<egui::Color32>,
+        )> = Vec::new();
+        // Event block: the current raffle draw.
+        let event_idx = self.ripple_raffle.as_ref().and_then(|(coin, _)| {
+            self.ripple_rows
+                .iter()
+                .position(|r| &r.item.market.coin == coin)
+        });
+        match event_idx {
+            Some(idx) => {
+                let cell = &cells[idx];
+                let (dir_text, dir_col) = match cell.direction {
+                    RippleDir::Long => ("Long", pal.up),
+                    RippleDir::Short => ("Short", pal.down),
+                    RippleDir::Neutral => {
+                        if zh { ("中性", pal.muted) } else { ("Neutral", pal.muted) }
+                    }
+                };
+                items.push((
+                    if zh { "事件" } else { "Event" },
+                    format!("#{} {}", idx + 1, cell.market.short_name()),
+                    Some((dir_text.to_string(), dir_col)),
+                    true,
+                    None,
+                ));
+            }
+            None => items.push((
+                if zh { "事件" } else { "Event" },
+                "—".to_string(),
+                Some((
+                    if zh { "等抽選".to_string() } else { "drawing".to_string() },
+                    pal.muted,
+                )),
+                false,
+                None,
+            )),
+        }
+        // Detail block: last hovered cell (sticky).
+        match detail_idx {
+            Some(idx) => {
+                let cell = &cells[idx];
+                let tail = match cell.changes[0] {
+                    Some(v) => (
+                        format!("5m {}", fmt_horizon_pct(v)),
+                        if v >= 0.0 { pal.up } else { pal.down },
+                    ),
+                    None => ("5m —".to_string(), pal.muted),
+                };
+                items.push((
+                    if zh { "詳細" } else { "Detail" },
+                    format!("#{} {}", idx + 1, cell.market.short_name()),
+                    Some(tail),
+                    true,
+                    None,
+                ));
+            }
+            // Never hovered a cell yet (2.10.62): honest
+            // hint instead of naming a coin nobody
+            // hovered; auto-fit shrinks it whole.
+            None => items.push((
+                if zh { "詳細" } else { "Detail" },
+                if zh {
+                    "懸浮格仔睇詳細".to_string()
+                } else {
+                    "Hover a cell".to_string()
+                },
+                None,
+                false,
+                None,
+            )),
+        }
+        // Alarm block: fresh alarm only, semantic frame.
+        let alarm_idx = if alarm_fresh {
+            self.ripple_last_alarm.as_ref().and_then(|a| {
+                self.ripple_rows
+                    .iter()
+                    .position(|r| r.item.market.coin == a.coin)
+                    .map(|idx| (idx, a.clone()))
+            })
+        } else {
+            None
+        };
+        match alarm_idx {
+            Some((idx, active)) => {
+                let col = if active.alarm.up { pal.up } else { pal.down };
+                items.push((
+                    if zh { "警報" } else { "Alarm" },
+                    format!("#{} {}", idx + 1, cells[idx].market.short_name()),
+                    Some((alarm_kind_label(active.alarm.kind, zh).to_string(), col)),
+                    true,
+                    Some(col),
+                ));
+            }
+            None => items.push((
+                if zh { "警報" } else { "Alarm" },
+                if zh { "無警報".to_string() } else { "No alarm".to_string() },
+                None,
+                false,
+                None,
+            )),
+        }
+
+        // Event orb spec (2.10.63): same state / colour
+        // / agitation the expanded card used to draw --
+        // direction + volatility of the drawn coin, or
+        // Searching before the first draw. The
+        // HLTERMINAL_RIPPLE_ORB pin overrides for shots.
+        let (orb_state, orb_color, orb_agitation) = match event_idx {
+            Some(idx) => {
+                let cell = &cells[idx];
+                let col = match cell.direction {
+                    RippleDir::Long => pal.up,
+                    RippleDir::Short => pal.down,
+                    RippleDir::Neutral => pal.accent,
+                };
+                (
+                    ripple_event_orb_state(true, cell.direction, cell.volatility),
+                    col,
+                    ripple_event_orb_agitation(cell.volatility),
+                )
+            }
+            None => (OrbState::Searching, pal.accent, 0.3),
+        };
+        let (orb_state, orb_color, orb_agitation, _orb_label, orb_pin_phase) =
+            resolve_event_orb(pal, orb_state, orb_color, orb_agitation, zh);
+        let row = blocks[0].union(blocks[2]);
+        egui::Area::new(egui::Id::new("ripple_card_blocks"))
+            .fixed_pos(row.min)
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                let (row_rect, _) =
+                    ui.allocate_exact_size(row.size(), egui::Sense::hover());
+                let measure = |text: &str, size: f32| -> f32 {
+                    ui.ctx().fonts(|f| {
+                        f.layout_no_wrap(
+                            text.to_string(),
+                            egui::FontId::proportional(size),
+                            pal.text,
+                        )
+                        .size()
+                        .x
+                    })
+                };
+                for (i, (label, main, tail, live, frame)) in
+                    items.iter().enumerate()
+                {
+                    let rect = Rect::from_min_size(
+                        Pos2::new(
+                            row_rect.left()
+                                + (blocks[i].left() - row.left()),
+                            row_rect.top(),
+                        ),
+                        blocks[i].size(),
+                    );
+                    let resp = ui.interact(
+                        rect,
+                        egui::Id::new("ripple_card_block").with(i),
+                        egui::Sense::click(),
+                    );
+                    let is_open = expanded == Some(i as u8);
+                    // One hover frame at a time (2.10.62):
+                    // the hovered block takes the accent
+                    // frame immediately (dwell feedback);
+                    // the open card's block keeps it only
+                    // while no other block is hovered.
+                    let framed = hover_block == Some(i as u8)
+                        || (hover_block.is_none() && is_open);
+                    // Alarm arrival pulse (2.10.62): one
+                    // soft hump in the first 0.9s after a
+                    // fresh alarm fires -- tint + frame
+                    // swell, then the semantic frame alone
+                    // remains. Never auto-expands, never
+                    // keeps blinking.
+                    // HLTERMINAL_RIPPLE_PULSE=0..1 pins it
+                    // for shots.
+                    let pulse = if i == 2 && alarm_fresh {
+                        let age = self
+                            .ripple_last_alarm
+                            .as_ref()
+                            .map(|a| a.fired_at.elapsed().as_secs_f32())
+                            .unwrap_or(9.9);
+                        if age < 0.9 {
+                            ui.ctx().request_repaint();
+                        }
+                        match std::env::var("HLTERMINAL_RIPPLE_PULSE")
+                            .ok()
+                            .and_then(|v| v.parse::<f32>().ok())
+                        {
+                            Some(pin) => pin.clamp(0.0, 1.0),
+                            None => ripple_alarm_pulse(age),
+                        }
+                    } else {
+                        0.0
+                    };
+                    // Clip reaches 14px above the block so the
+                    // event orb disc riding the top frame
+                    // line (2.10.63) is never cut off.
+                    let painter =
+                        ui.painter_at(rect.expand2(Vec2::new(9.0, 26.0)));
+                    let (fill, stroke) = if framed {
+                        (pal.hover_bg, egui::Stroke::new(1.5_f32, pal.accent))
+                    } else if let Some(col) = frame {
+                        (
+                            pal.raised_bg,
+                            egui::Stroke::new(1.5_f32 + 1.2 * pulse, *col),
+                        )
+                    } else {
+                        (pal.raised_bg, egui::Stroke::new(1.0_f32, pal.border))
+                    };
+                    anim::soft_shadow(&painter, rect, 0.8);
+                    painter.rect(rect, 8.0, fill, stroke, egui::StrokeKind::Inside);
+                    if pulse > 0.01 {
+                        if let Some(col) = frame {
+                            painter.rect_filled(
+                                rect.shrink(1.0),
+                                7.0,
+                                egui::Color32::from_rgba_unmultiplied(
+                                    col.r(),
+                                    col.g(),
+                                    col.b(),
+                                    (44.0 * pulse) as u8,
+                                ),
+                            );
+                        }
+                    }
+                    // Label left, coin auto-fits, tail
+                    // right; tail sheds whole before the
+                    // coin ever truncates, then the coin
+                    // and finally the label shrink -- at
+                    // narrow widths nothing clips (2.10.62).
+                    let inner = rect.shrink2(Vec2::new(10.0, 0.0));
+                    let cy = rect.center().y;
+                    let mut tail = tail.clone();
+                    let mut main_size = 12.5f32;
+                    let mut label_size = 11.0f32;
+                    loop {
+                        let w_tail = tail
+                            .as_ref()
+                            .map(|(t, _)| measure(t, 11.0) + 6.0)
+                            .unwrap_or(0.0);
+                        if measure(label, label_size)
+                            + 6.0
+                            + measure(main, main_size)
+                            + w_tail
+                            <= inner.width()
+                        {
+                            break;
+                        }
+                        if main_size > 10.0 {
+                            main_size -= 0.5;
+                        } else if tail.is_some() {
+                            tail = None;
+                        } else if main_size > 8.5 {
+                            main_size -= 0.5;
+                        } else if label_size > 9.0 {
+                            label_size -= 0.5;
+                        } else {
+                            break;
+                        }
+                    }
+                    let w_label = measure(label, label_size);
+                    painter.text(
+                        Pos2::new(inner.left(), cy),
+                        egui::Align2::LEFT_CENTER,
+                        *label,
+                        egui::FontId::proportional(label_size),
+                        pal.faint,
+                    );
+                    painter.text(
+                        Pos2::new(inner.left() + w_label + 6.0, cy),
+                        egui::Align2::LEFT_CENTER,
+                        main,
+                        egui::FontId::proportional(main_size),
+                        if *live { pal.text } else { pal.muted },
+                    );
+                    if let Some((tail_text, tail_col)) = &tail {
+                        painter.text(
+                            Pos2::new(inner.right(), cy),
+                            egui::Align2::RIGHT_CENTER,
+                            tail_text,
+                            egui::FontId::proportional(11.0),
+                            *tail_col,
+                        );
+                    }
+                    // Event countdown bar (2.10.62): 1.5px
+                    // linear strip along the block's
+                    // bottom inside edge -- width is the
+                    // 5s raffle cycle elapsed, full means
+                    // the next draw (same basis as the
+                    // event card). Below the text, never
+                    // over it; empty track before the
+                    // first draw.
+                    if i == 0 {
+                        let bar = Rect::from_min_max(
+                            Pos2::new(inner.left(), rect.bottom() - 5.0),
+                            Pos2::new(inner.right(), rect.bottom() - 3.5),
+                        );
+                        painter.rect_filled(bar, 0.75, pal.hairline);
+                        let frac = self
+                            .ripple_raffle
+                            .as_ref()
+                            .map(|(_, at)| {
+                                ripple_raffle_progress(at.elapsed().as_secs_f32())
+                            })
+                            .unwrap_or(0.0);
+                        if frac > 0.0 {
+                            let mut fill_bar = bar;
+                            fill_bar.set_width(bar.width() * frac);
+                            painter.rect_filled(fill_bar, 0.75, pal.accent);
+                        }
+                        // Event orb on the frame (2.10.63,
+                        // Yip: "擺上去 ... 是在框上面"):
+                        // centre on the event block's top
+                        // edge near the right end, backing
+                        // disc in the block's own fill so
+                        // the frame line breaks behind it
+                        // (no line through the orb, no
+                        // double hover ring -- the disc rim
+                        // takes the frame colour instead).
+                        // Drawn last, over frame + text
+                        // row's empty top strip; the disc
+                        // bottom stays above the glyphs.
+                        let (ocx, ocy) = ripple_event_orb_center(
+                            (rect.left(), rect.top(), rect.right(), rect.bottom()),
+                            8.0,
+                        );
+                        let center = Pos2::new(ocx, ocy);
+                        painter.circle_filled(center, 10.5, fill);
+                        painter.circle_stroke(
+                            center,
+                            10.5,
+                            if framed {
+                                egui::Stroke::new(1.5_f32, pal.accent)
+                            } else {
+                                egui::Stroke::new(1.0_f32, pal.border)
+                            },
+                        );
+                        // Phase integrates frame by frame
+                        // while the blocks are visible, so
+                        // a pace change on the next draw
+                        // never jumps the orb; the shot pin
+                        // freezes it. Repaint is scoped to
+                        // this page + visible blocks (the
+                        // caller suppresses blocks under
+                        // picker/dropdown), never app-wide.
+                        let phase = match orb_pin_phase {
+                            Some(pin) => pin,
+                            None => {
+                                let now = Instant::now();
+                                let dt = self
+                                    .ripple_orb_last
+                                    .map(|at| {
+                                        now.duration_since(at)
+                                            .as_secs_f32()
+                                            .min(0.1)
+                                    })
+                                    .unwrap_or(0.0);
+                                self.ripple_orb_last = Some(now);
+                                let speed = match orb_state {
+                                    OrbState::Calm => 0.35,
+                                    OrbState::Searching => 0.8,
+                                    OrbState::Violent => 2.6,
+                                    OrbState::Long | OrbState::Short => {
+                                        0.6 + 1.8 * orb_agitation
+                                    }
+                                };
+                                self.ripple_orb_phase =
+                                    (self.ripple_orb_phase + speed * dt)
+                                        .rem_euclid(std::f32::consts::TAU);
+                                self.ripple_orb_phase
+                            }
+                        };
+                        anim::thinking_orb(
+                            &painter,
+                            center,
+                            8.0,
+                            phase,
+                            orb_agitation,
+                            orb_state,
+                            orb_color,
+                        );
+                        ui.ctx().request_repaint();
+                    }
+                }
+            });
+    }
+
     /// Hover detail card (2.10.55, Yip: "懸浮顯示詳細
     /// 分鐘變動" + "一列只出5m"): everything the one-row
     /// cell face no longer prints -- 15m/1h/4h changes with
@@ -1585,17 +2172,23 @@ impl App {
         pal: &theme::Palette,
         texts: &i18n::T,
         card: Rect,
+        entrance_t: f32,
         pool_idx: usize,
         cells: &[RippleCell],
     ) {
         let zh = self.settings.lang == Lang::Zh;
         let Some(cell) = cells.get(pool_idx) else { return };
         let Some(row) = self.ripple_rows.get(pool_idx) else { return };
+        // Entrance (2.10.62): fade + slide down <=4px;
+        // settled geometry/content unchanged.
+        let card = card.translate(Vec2::new(0.0, -4.0 * (1.0 - entrance_t)));
         let card_w = card.width();
-        let p = ui.ctx().layer_painter(egui::LayerId::new(
+        let mut p = ui.ctx().layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::new("ripple_hover_card"),
         ));
+        p.set_opacity(entrance_t);
+        anim::soft_shadow(&p, card, 1.0);
         p.rect(
             card,
             8.0,
@@ -1864,6 +2457,38 @@ impl App {
         }
     }
 
+    /// Event orb state label (2.10.63): the orb itself
+    /// rides the event block's top frame line now (see
+    /// ui_ripple_card_blocks), so the expanded card
+    /// keeps only the short state label at the label
+    /// row's right end -- never a second orb. The
+    /// label resolves through the same pin as the
+    /// block orb, so card and badge always agree.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_event_orb_label(
+        &self,
+        painter: &egui::Painter,
+        pal: &theme::Palette,
+        inner: Rect,
+        entrance_t: f32,
+        state: OrbState,
+        color: egui::Color32,
+        agitation: f32,
+    ) {
+        let zh = self.settings.lang == Lang::Zh;
+        let (_state, color, _agitation, label, _pin) =
+            resolve_event_orb(pal, state, color, agitation, zh);
+        let mut p = painter.clone();
+        p.set_opacity(entrance_t);
+        p.text(
+            Pos2::new(inner.right(), inner.top() + 7.0),
+            egui::Align2::RIGHT_CENTER,
+            label,
+            egui::FontId::proportional(10.5),
+            color,
+        );
+    }
+
     /// Event card (2.10.59 placement): the 5s raffle
     /// card floats in the grid's top-right corner
     /// (caller places it, yielding around the alarm /
@@ -1882,6 +2507,7 @@ impl App {
         pal: &theme::Palette,
         texts: &i18n::T,
         rect: Rect,
+        entrance_t: f32,
         cells: &[RippleCell],
         order: &[usize],
     ) -> bool {
@@ -1899,7 +2525,11 @@ impl App {
                 if resp.clicked() {
                     clicked = true;
                 }
-                let painter = ui.painter_at(rect.expand(2.0));
+                let mut painter = ui.painter_at(rect.expand(26.0));
+                // Entrance (2.10.62): fade in; the slide
+                // offsets the drawn card below. Interact
+                // rect never moves.
+                painter.set_opacity(entrance_t);
                 // Spring entrance on each draw (2.10.50
                 // language): settles from a slight shrink
                 // + fade; the interact rect never moves,
@@ -1919,7 +2549,8 @@ impl App {
                         rect.width() * (0.985 + 0.015 * pop.min(1.0)),
                         rect.height() * (0.92 + 0.08 * pop.min(1.0)),
                     ),
-                );
+                )
+                .translate(Vec2::new(0.0, -4.0 * (1.0 - entrance_t)));
                 let fade = (0.35 + 0.65 * pop.min(1.0)).clamp(0.0, 1.0);
                 let with_fade = |c: egui::Color32| {
                     egui::Color32::from_rgba_unmultiplied(
@@ -1929,6 +2560,7 @@ impl App {
                         (c.a() as f32 * fade) as u8,
                     )
                 };
+                anim::soft_shadow(&painter, card, fade);
                 painter.rect(
                     card,
                     8.0,
@@ -1967,12 +2599,15 @@ impl App {
                     "Every 5s, volatility-weighted (not uniform)"
                 };
                 // Shed the note whole on a narrow card
-                // rather than truncating it.
+                // rather than truncating it. The right
+                // 68px of the label row belongs to the
+                // orb state label (2.10.63; the orb
+                // itself is on the block frame).
                 if measure(label, 11.0) + 12.0 + measure(weight_note, 10.5)
-                    <= inner.width()
+                    <= inner.width() - 68.0
                 {
                     painter.text(
-                        Pos2::new(inner.right(), inner.top() + 7.0),
+                        Pos2::new(inner.right() - 68.0, inner.top() + 7.0),
                         egui::Align2::RIGHT_CENTER,
                         weight_note,
                         egui::FontId::proportional(10.5),
@@ -1980,6 +2615,14 @@ impl App {
                     );
                 }
                 let Some((coin, _)) = self.ripple_raffle.clone() else {
+                    // Searching (2.10.62): no event yet,
+                    // honestly sweeping -- the orb on the
+                    // block frame shows it; card keeps
+                    // the label only (2.10.63).
+                    self.draw_event_orb_label(
+                        &painter, pal, inner, entrance_t,
+                        OrbState::Searching, pal.accent, 0.3,
+                    );
                     painter.text(
                         Pos2::new(inner.left(), inner.top() + 38.0),
                         egui::Align2::LEFT_CENTER,
@@ -2051,6 +2694,33 @@ impl App {
                     egui::FontId::proportional(12.5),
                     with_fade(dir_col),
                 );
+                // Event orb state label (2.10.63): the
+                // orb rides the event block's top frame
+                // line; the card keeps only the label --
+                // five states, colour follows direction,
+                // pace (on the block) follows the
+                // printed volatility score. Never over
+                // the coin, pill or numbers.
+                {
+                    let state = ripple_event_orb_state(
+                        true,
+                        cell.direction,
+                        cell.volatility,
+                    );
+                    let orb_col = match cell.direction {
+                        RippleDir::Neutral => pal.accent,
+                        _ => dir_col,
+                    };
+                    self.draw_event_orb_label(
+                        &painter,
+                        pal,
+                        inner,
+                        entrance_t,
+                        state,
+                        orb_col,
+                        ripple_event_orb_agitation(cell.volatility),
+                    );
+                }
                 // Why this coin: best horizon amplitude
                 // rank, resonance, volatility, 24h,
                 // volume, direction basis -- segments
@@ -2219,6 +2889,7 @@ impl App {
         ui: &mut egui::Ui,
         pal: &theme::Palette,
         card: Rect,
+        entrance_t: f32,
         cells: &[RippleCell],
         order: &[usize],
     ) -> bool {
@@ -2250,7 +2921,8 @@ impl App {
                 if resp.clicked() {
                     clicked = true;
                 }
-                let painter = ui.painter_at(rect.expand(2.0));
+                let mut painter = ui.painter_at(rect.expand(26.0));
+                painter.set_opacity(entrance_t);
                 // Spring entrance on fire (2.10.50 language):
                 // settles from a slight shrink; the interact
                 // rect never moves, numbers never move once
@@ -2266,7 +2938,9 @@ impl App {
                         rect.width() * (0.985 + 0.015 * pop.min(1.0)),
                         rect.height() * (0.92 + 0.08 * pop.min(1.0)),
                     ),
-                );
+                )
+                .translate(Vec2::new(0.0, -4.0 * (1.0 - entrance_t)));
+                anim::soft_shadow(&painter, draw, 1.0);
                 painter.rect(
                     draw,
                     8.0,
@@ -2535,12 +3209,12 @@ impl App {
         };
         let note = if zh {
             format!(
-                "池＝{scope_label}7日量頭{} · #＝7日量排名 · 一列只出5m · 下圖1m最近1h（標明口徑）· 懸浮分鐘詳情 · 雙擊入單圖",
+                "池＝{scope_label}7日量頭{} · #＝7日量排名 · 一列只出5m · 下圖1m最近1h（標明口徑）· 右上三block懸浮展開 · 雙擊入單圖",
                 pool_len.min(100)
             )
         } else {
             format!(
-                "Pool = {scope_label} top {} 7d volume - # = 7d rank - top row 5m only - 1m last-1h chart below - hover minute detail - double-click Single",
+                "Pool = {scope_label} top {} 7d volume - # = 7d rank - top row 5m only - 1m last-1h chart below - top-right blocks expand on hover - double-click Single",
                 pool_len.min(100)
             )
         };
@@ -2673,7 +3347,13 @@ impl App {
                 Pos2::new(px, rect.top() + 2.0),
                 Vec2::new(w, 20.0),
             );
-            let resp = ui.allocate_rect(btn, egui::Sense::click());
+            // Hit area (2.10.64): visual 20 tall, hit
+            // -8y into the grid gap / +2y to the strip
+            // bottom, +-4x into label gaps = 30 tall.
+            let resp = ui.allocate_rect(
+                anim::hit_rect(btn, Vec2::new(w + 8.0, 36.0), (4.0, 8.0, 4.0, 2.0)),
+                egui::Sense::click(),
+            );
             let hovered = enabled && resp.hovered();
             let bp = ui.painter_at(btn);
             bp.rect(
