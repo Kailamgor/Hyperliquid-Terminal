@@ -8,6 +8,30 @@ use super::*;
 pub const MIN_WINDOW_W: f32 = 980.0;
 pub const MIN_WINDOW_H: f32 = 640.0;
 
+/// Sidebar bottom cluster (2.10.66): one status row
+/// (label + 6px bar) is a fixed-height slot, and the
+/// cluster height reserved above it grows by exactly
+/// one slot + row spacing while the rate-limit
+/// cooldown row is present. The spacer above the
+/// cluster absorbs the difference, so Settings /
+/// language / theme / version stay pinned to the
+/// sidebar bottom and a cooldown appearing or ending
+/// never pushes them out of the panel. (Root cause of
+/// the old bug: the cooldown row was extra flow height
+/// on top of a hard-coded reserve, and the second
+/// spacer's max(8.0) could not go negative to absorb
+/// it, so the whole cluster overflowed the bottom.)
+pub const SIDEBAR_STATUS_ROW_H: f32 = 28.0;
+pub const SIDEBAR_ROW_SPACING: f32 = 6.0;
+pub fn sidebar_bottom_reserve(cooldown: bool) -> f32 {
+    244.0
+        + if cooldown {
+            SIDEBAR_STATUS_ROW_H + SIDEBAR_ROW_SPACING
+        } else {
+            0.0
+        }
+}
+
 /// Clamp a restored window rect into a sane visible range:
 /// size MIN_WINDOW_W..=7680 x MIN_WINDOW_H..=4320, position not
 /// off-screen left/top beyond a grabbable margin.
@@ -226,6 +250,17 @@ pub fn maximize_action(currently_maximized: bool) -> MaximizeAction {
 mod tests {
     use super::*;
     use crate::model::*;
+
+#[test]
+    fn sidebar_cooldown_reserve_grows_by_one_status_row() {
+        // The spacer shrinks by exactly the cooldown
+        // row's height, so the pinned bottom cluster
+        // (Settings/language/theme/version) never moves.
+        assert_eq!(
+            sidebar_bottom_reserve(true) - sidebar_bottom_reserve(false),
+            SIDEBAR_STATUS_ROW_H + SIDEBAR_ROW_SPACING
+        );
+    }
 
 #[test]
     fn maximize_stays_on_current_monitor() {

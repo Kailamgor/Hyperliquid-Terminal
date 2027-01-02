@@ -710,6 +710,8 @@ impl App {
             ripple_alarm_check_at: None,
             ripple_alarm_unseen: 0,
             ripple_detail_coin: None,
+            ripple_hover_coin: None,
+            ripple_blocks_anchor: None,
             ripple_expanded_card: None,
             ripple_block_candidate: None,
             ripple_card_open: None,
@@ -727,6 +729,12 @@ impl App {
         // HLTERMINAL_SORT=change proves the printed 24h rank
         // does not follow display order, 2.10.39). Direct
         // assignment only -- never saved to the DB.
+        // Language preview pin for shots (never saved).
+        match env_override("LANG").as_deref() {
+            Some("en") => app.settings.lang = Lang::En,
+            Some("zh") => app.settings.lang = Lang::Zh,
+            _ => {}
+        }
         match env_override("SORT").as_deref() {
             Some("change") => app.settings.sort_mode = SortMode::ChangeDesc,
             Some("name") => app.settings.sort_mode = SortMode::Name,

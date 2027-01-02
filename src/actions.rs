@@ -276,6 +276,16 @@ impl App {
         }
         self.chart_view.offset = 0;
         self.last_switch = Instant::now();
+        // Detail follows selection on Grid Ripple
+        // (2.10.66): click / arrows / card jump all land
+        // here, so this one place keeps the Detail block
+        // on the selected coin. Hover re-points it when
+        // the mouse enters a different cell.
+        if self.view == View::Ripple
+            && self.ripple_rows.iter().any(|r| r.item.market.coin == coin)
+        {
+            self.ripple_detail_coin = Some(coin.to_string());
+        }
     }
 
     /// Full volume ranking for the current 1/2/3 filter (2.9.22):

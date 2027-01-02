@@ -36,7 +36,7 @@ use hyperliquid_terminal::update::{self, Release, VersionButtonState};
 use hyperliquid_terminal::db::{default_db_path, Db};
 use hyperliquid_terminal::model::{
     clamp_window, cycle_tf, hold_frac, HOLD_TOGGLE_SECS, ease_out_cubic, cycle_tf_wrap, dock_anchor_phys, dock_anchor_pos_exact, maximize_action, MaximizeAction, dock_window_indices, pick_dock_monitor, mini_next_idx, MINI_POOL, DOCK_W, DOCK_H, lerp_rect, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
-    MIN_WINDOW_H, MIN_WINDOW_W,
+    MIN_WINDOW_H, MIN_WINDOW_W, sidebar_bottom_reserve, SIDEBAR_STATUS_ROW_H,
     classify_first_letter, classify_tab, move_sidebar_item, move_wall_cursor, move_watchlist, wall_selection_alpha, CheckingMotion,
     rank_delta, rank_label, rank_move, rank_move_emphasised, RankMove,
     rank_baseline_label, rank_baseline_pick, rank_trigger_active,
@@ -70,7 +70,7 @@ use hyperliquid_terminal::model::{
     oi_session_change, push_oi_sample,
     ripple_amplitude_ranks, ripple_change_pct, ripple_direction,
     ripple_display_order, ripple_pool, ripple_raffle_pick,
-    ripple_raffle_weight, ripple_ref_close, ripple_resonance,
+    ripple_raffle_weight, ripple_ref_close, ripple_resonance, ripple_top_by_weight,
     ripple_volatility, click_intent, fmt_vol_share, vol_share_pct,
     ripple_effective_scope,
     ripple_ref_from_candles, ripple_alarm, ripple_alarm_select,
@@ -537,15 +537,28 @@ pub(crate) struct App {
     pub(crate) ripple_last_alarm: Option<ripple_ui::ActiveRippleAlarm>,
     pub(crate) ripple_alarm_check_at: Option<Instant>,
     pub(crate) ripple_alarm_unseen: usize,
-    /// Collapsed card blocks (2.10.61): the event /
-    /// detail / alarm cards shrink to three blocks at
-    /// the grid's top-right and expand only while their
-    /// block (or the expanded card) is hovered. The
-    /// detail block follows the last hovered cell
-    /// (sticky, so it still names a coin after the
-    /// pointer leaves the grid); hovering a cell never
-    /// pops a card over the grid any more.
+    /// Collapsed card blocks (2.10.61; header row
+    /// 2.10.66): the event / detail / alarm cards shrink
+    /// to three blocks at the header's right side and
+    /// expand only while their block (or the expanded
+    /// card) is hovered. The detail coin follows the
+    /// last event -- hovering a new cell, or selecting
+    /// a coin (click / arrows / card jump) -- so it
+    /// never sits stale on an old coin while the mouse
+    /// or the selection has moved on; before either,
+    /// it falls back to the selected (cursor) coin.
     pub(crate) ripple_detail_coin: Option<String>,
+    /// Coin under the pointer last frame (2.10.66):
+    /// hover only re-points Detail when the hovered
+    /// coin CHANGES, so a resting mouse does not fight
+    /// a keyboard selection, and moving from a cell to
+    /// the Detail block keeps the cell's coin.
+    pub(crate) ripple_hover_coin: Option<String>,
+    /// Header free-right rect the three blocks live in
+    /// (2.10.66), measured by ui_header each frame
+    /// (row 2 right side wide; own row narrow). None
+    /// before the first header / off the Ripple page.
+    pub(crate) ripple_blocks_anchor: Option<Rect>,
     /// Which card is expanded (0 event / 1 detail /
     /// 2 alarm) and its rect including the 6px hover
     /// bridge under the block row, as last drawn: the

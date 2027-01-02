@@ -455,6 +455,9 @@ impl App {
         // candles) | mode sort (Ripple/List). No
         // four-cell market selector row on any mode;
         // market is the row-2 one-button everywhere.
+        if self.view != View::Ripple {
+            self.ripple_blocks_anchor = None;
+        }
         let current = self
             .markets
             .get(self.focus_idx)
@@ -623,6 +626,21 @@ impl App {
                 } else if resp.clicked() {
                     self.toggle_header_menu(26, resp.rect);
                 }
+                // Narrow three blocks (2.10.66): their own
+                // full-width header row under the sort row
+                // (10px orb clearance + 32px blocks), never
+                // over the grid, never squeezed into the
+                // three boxes. ui_ripple draws the blocks
+                // into this measured anchor.
+                ui.add_space(4.0);
+                let (brect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 42.0),
+                    egui::Sense::hover(),
+                );
+                self.ripple_blocks_anchor = Some(Rect::from_min_size(
+                    Pos2::new(brect.left(), brect.top() + 10.0),
+                    Vec2::new(brect.width(), 32.0),
+                ));
             }
             // Narrow List sort (2.10.65): same compact
             // full-width second row as Ripple sort.
@@ -1125,6 +1143,21 @@ impl App {
                 } else if resp.clicked() {
                     self.toggle_header_menu(25, resp.rect);
                 }
+            }
+            if self.view == View::Ripple {
+                // Three blocks in the header (2.10.66,
+                // Yip: "擺上去"): row 2's free right side,
+                // right-aligned under the Updated line,
+                // 32px tall centred on the 28px button
+                // row -- same header, same frame language,
+                // zero grid cells covered. ui_ripple
+                // draws the blocks into this anchor; the
+                // expanded card hangs below it.
+                let avail = ui.available_rect_before_wrap();
+                self.ripple_blocks_anchor = Some(Rect::from_min_max(
+                    Pos2::new(avail.left() + 8.0, avail.top() - 2.0),
+                    Pos2::new(avail.right(), avail.top() + 30.0),
+                ));
             }
         });
         // Header panel bottom (incl. its 10px bottom

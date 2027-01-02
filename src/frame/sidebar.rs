@@ -207,7 +207,34 @@ impl App {
                 // Bottom: language + theme quick toggles, version
                 // Settings pinned to the bottom (2.9.1): the last
                 // function button, above language/theme, fixed.
-                let bottom_h = 244.0; // Dock row gone (2.10.65) // +version/update button (2.9.19)
+                //
+                // 2.10.66 root-cause fix (Yip: "限流出來的時候
+                // 下面會頂出界面"): the cooldown row used to be
+                // EXTRA flow height on top of a hard-coded
+                // 244px reserve, while the DB row below it
+                // always rendered too -- and the second
+                // spacer's max(8.0) cannot go negative to
+                // absorb it, so Settings/language/theme/
+                // version overflowed the panel bottom. Now
+                // every status row is a fixed-height slot
+                // (SIDEBAR_STATUS_ROW_H) and the reserve
+                // grows by exactly one slot + spacing while
+                // cooldown shows (sidebar_bottom_reserve):
+                // the spacer above shrinks, the pinned
+                // cluster never moves. DB prefetch / ready /
+                // slow-marker rows are the same fixed slot,
+                // so no status change can push anything.
+                // HLTERMINAL_COOLDOWN=<secs> pins the row
+                // for screenshots (never saved).
+                let cooldown_secs: Option<u64> =
+                    match env_override("COOLDOWN").and_then(|v| v.parse::<u64>().ok()) {
+                        Some(secs) => Some(secs),
+                        None => self
+                            .rate_cooldown_until
+                            .filter(|u| Instant::now() < *u)
+                            .map(|u| u.duration_since(Instant::now()).as_secs() + 1),
+                    };
+                let bottom_h = sidebar_bottom_reserve(cooldown_secs.is_some());
                 ui.add_space((ui.available_height() - bottom_h).max(8.0));
                 ui.separator();
                 ui.add_space(6.0);
@@ -223,17 +250,23 @@ impl App {
                     // status line itself says slow is on,
                     // beside the HL保障 16/s guarantee --
                     // visible without opening Settings.
-                    // Auto-fit: measure the real glyph
-                    // width and shrink 11 -> 9pt until the
-                    // whole line fits the sidebar text
-                    // width; never truncate the marker.
                     let slow_suffix = if self.settings.db_slow_mode {
                         if zh { " · 慢速" } else { " · slow" }
                     } else {
                         ""
                     };
-                    let db_label = |ui: &mut egui::Ui, text: String, color: egui::Color32| {
-                        let avail = ui.available_width();
+                    // One fixed-height status slot: auto-fit
+                    // label (11 -> 9pt, never truncated) over
+                    // a 6px bar, drawn inside the slot so its
+                    // height can never change with content.
+                    let status_row = |ui: &mut egui::Ui,
+                                      text: String,
+                                      color: egui::Color32,
+                                      frac: f32| {
+                        let (rect, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), SIDEBAR_STATUS_ROW_H),
+                            egui::Sense::hover(),
+                        );
                         let mut size = 11.0f32;
                         while size > 9.0 {
                             let w = ui.fonts(|f| {
@@ -245,30 +278,40 @@ impl App {
                                 .size()
                                 .x
                             });
-                            if w <= avail {
+                            if w <= rect.width() {
                                 break;
                             }
                             size -= 0.5;
                         }
-                        ui.label(RichText::new(text).color(color).size(size));
+                        let painter = ui.painter_at(rect);
+                        painter.text(
+                            Pos2::new(rect.left(), rect.top() + 7.0),
+                            egui::Align2::LEFT_CENTER,
+                            &text,
+                            egui::FontId::proportional(size),
+                            color,
+                        );
+                        let bar = Rect::from_min_max(
+                            Pos2::new(rect.left(), rect.bottom() - 8.0),
+                            Pos2::new(rect.right(), rect.bottom() - 2.0),
+                        );
+                        painter.rect_filled(bar, 3.0, pal.cell_bg);
+                        if frac > 0.0 {
+                            let mut fill = bar;
+                            fill.set_width((bar.width() * frac.clamp(0.0, 1.0)).max(6.0));
+                            painter.rect_filled(fill, 3.0, pal.accent);
+                        }
                     };
                     // 429 cooldown is shown truthfully
                     // (2.10.50): the HL保障 line must not
                     // read "ready" while dispatch is
                     // parked in a rate-limit cooldown.
-                    if let Some(until) = self.rate_cooldown_until
-                        .filter(|u| Instant::now() < *u)
-                    {
-                        let secs = until.duration_since(Instant::now()).as_secs() + 1;
-                        db_label(ui, if zh {
+                    if let Some(secs) = cooldown_secs {
+                        status_row(ui, if zh {
                             format!("限流冷卻 {secs}s · HL保障 16/s{slow_suffix}")
                         } else {
                             format!("rate-limit cooldown {secs}s · HL cap 16/s{slow_suffix}")
-                        }, pal.down);
-                        ui.add(egui::ProgressBar::new(0.0)
-                            .desired_width(ui.available_width())
-                            .desired_height(6.0));
-                        ui.add_space(4.0);
+                        }, pal.down, 0.0);
                     }
                     if pending > 0 || self.prefetch_total > self.prefetch_done {
                         let frac = prefetch_frac(
@@ -287,7 +330,7 @@ impl App {
                             self.settings.db_slow_mode,
                         )
                         .div_ceil(60);
-                        db_label(ui, format!(
+                        status_row(ui, format!(
                             "{} {:.0}% · {} · {}{}",
                             if zh { "DB 預載" } else { "DB prefetch" },
                             frac * 100.0, pending,
@@ -297,33 +340,23 @@ impl App {
                                 format!("~{eta_min}m")
                             },
                             slow_suffix,
-                        ), pal.muted);
-                        ui.add(egui::ProgressBar::new(frac)
-                            .desired_width(ui.available_width())
-                            .desired_height(6.0));
+                        ), pal.muted, frac);
                     } else if self.prefetch_total > 0 {
                         // 2.10.45 guarantee, visible: Terminal
                         // REST queues at max 16 weight/sec,
                         // HL web/app keeps 240/min headroom.
-                        db_label(ui, if zh {
+                        status_row(ui, if zh {
                             format!("DB 就緒 · HL保障 16/s{slow_suffix}")
                         } else {
                             format!("DB ready · HL cap 16/s{slow_suffix}")
-                        }, pal.muted);
-                        ui.add(egui::ProgressBar::new(1.0)
-                            .desired_width(ui.available_width())
-                            .desired_height(6.0));
+                        }, pal.muted, 1.0);
                     } else {
-                        db_label(ui, if zh {
+                        status_row(ui, if zh {
                             format!("DB 預載…{slow_suffix}")
                         } else {
                             format!("DB prefetch…{slow_suffix}")
-                        }, pal.muted);
-                        ui.add(egui::ProgressBar::new(0.0)
-                            .desired_width(ui.available_width())
-                            .desired_height(6.0));
+                        }, pal.muted, 0.0);
                     }
-                    ui.add_space(4.0);
                 }
                 let (c, r, _, _, _) = nav_item(
                     ui, theme::NavIcon::Settings, texts.settings, None,

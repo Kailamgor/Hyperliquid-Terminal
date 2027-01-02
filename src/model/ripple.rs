@@ -349,6 +349,23 @@ pub fn ripple_raffle_weight(volatility: Option<f64>) -> f64 {
     1.0 + volatility.unwrap_or(0.0).max(0.0)
 }
 
+/// Top-N pool indices by raffle (draw) weight (2.10.66
+/// event-card Top 5 list): highest weight first, ties
+/// keep pool-rank order so the list is stable between
+/// draws. Same weights the 5s draw itself uses -- the
+/// list is the draw pool's head, not a second ranking.
+pub fn ripple_top_by_weight(weights: &[f64], n: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..weights.len()).collect();
+    order.sort_by(|&a, &b| {
+        weights[b]
+            .partial_cmp(&weights[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    order.truncate(n);
+    order
+}
+
 /// Deterministic weighted pick for u in [0,1).
 pub fn ripple_raffle_pick(weights: &[f64], u: f64) -> Option<usize> {
     let total: f64 = weights.iter().sum();
@@ -1861,13 +1878,14 @@ mod spark_tests {
 /// 三個block 在右上角 懸浮才出現"): the event card, the
 /// hover detail card and the alarm card no longer float
 /// over the grid by themselves. They shrink to three
-/// blocks in one row at the grid's top-right corner
-/// (event / detail / alarm, alarm nearest the corner);
+/// blocks in one row (event / detail / alarm, alarm
+/// nearest the right edge); 2.10.66 (Yip: "擺上去") the
+/// row lives in the header's right side, off the grid;
 /// hovering a block expands its full card below the
 /// row, leaving collapses it. This returns the three
-/// block rects (l, t, r, b) in that order, right edge
-/// on the grid right edge, top on the grid top. On a
-/// narrow grid the blocks share the width equally
+/// block rects (l, t, r, b) in that order inside the
+/// given area, right edge on the area right edge, top
+/// on the area top. On a narrow area they share width
 /// instead of running off the left edge.
 pub fn ripple_card_blocks(
     grid: (f32, f32, f32, f32),
@@ -1919,15 +1937,18 @@ pub fn ripple_event_orb_center(
     (cx, t)
 }
 
-/// Expanded card placement (2.10.61): the full card
-/// hangs below the block row, its right edge aligned
-/// to its own block's right edge (clamped inside the
-/// grid) so the pointer travels straight down from the
-/// block onto the card without crossing a neighbouring
-/// block and switching cards mid-travel. Top is the
-/// block row bottom + 6 (the caller keeps that 6px as
-/// a hover bridge); on a short grid the card shifts up
-/// only enough to stay inside the grid bottom.
+/// Expanded card placement (2.10.61; header blocks
+/// 2.10.66): the full card hangs below the block row,
+/// its right edge aligned to its own block's right
+/// edge (clamped inside the bounds) so the pointer
+/// travels straight down from the block onto the card
+/// without crossing a neighbouring block and switching
+/// cards mid-travel. Top is the block row bottom + 6
+/// (the caller keeps that 6px as a hover bridge); the
+/// bounds bottom is the screen above the status bar,
+/// so on a short window the card shifts up only
+/// enough to stay on screen, never over the header
+/// buttons unless the window is shorter than the card.
 pub fn ripple_expanded_card_place(
     grid: (f32, f32, f32, f32),
     anchor_right: f32,
@@ -2127,6 +2148,39 @@ mod card_block_tests {
         let (_, y) =
             ripple_expanded_card_place(short, b[2].2, b[2].3, (300.0, 270.0));
         assert_eq!(y + 270.0, short.3);
+    }
+
+    #[test]
+    fn top_by_weight_is_draw_pool_head() {
+        // Weights = 1 + volatility; ties keep pool rank.
+        let w = [1.0, 4.0, 2.5, 4.0, 1.2, 3.0];
+        assert_eq!(ripple_top_by_weight(&w, 5), vec![1, 3, 5, 2, 4]);
+        assert_eq!(ripple_top_by_weight(&w, 0), Vec::<usize>::new());
+        assert_eq!(ripple_top_by_weight(&[], 5), Vec::<usize>::new());
+        assert_eq!(ripple_top_by_weight(&[1.0, 1.0], 5), vec![0, 1]);
+    }
+
+    #[test]
+    fn header_blocks_and_card_stay_in_bounds() {
+        // Header row-2 free right side of a 1440 window:
+        // blocks right-aligned in it, 32 tall like the
+        // header buttons, never over the grid.
+        let area = (760.0, 120.0, 1424.0, 152.0);
+        let b = ripple_card_blocks(area, 168.0, 32.0, 8.0);
+        assert_eq!(b[2].2, area.2);
+        assert!(b.iter().all(|r| r.1 == area.1 && r.3 == area.1 + 32.0));
+        assert!(b[0].0 >= area.0);
+        // Narrow header block row (980 window): share.
+        let narrow = (220.0, 190.0, 960.0, 222.0);
+        let b = ripple_card_blocks(narrow, 168.0, 32.0, 8.0);
+        assert!(b[0].0 >= narrow.0 && (b[2].2 - narrow.2).abs() < 0.01 || b[2].2 == narrow.2);
+        // Expanded card hangs below the header blocks,
+        // inside screen bounds above the status bar.
+        let bounds = (220.0, 0.0, 1424.0, 852.0);
+        let (x, y) = ripple_expanded_card_place(bounds, b[2].2, 152.0, (340.0, 270.0));
+        assert_eq!(y, 158.0);
+        assert!(x >= bounds.0 && x + 340.0 <= bounds.2);
+        assert!(y + 270.0 <= bounds.3);
     }
 
     #[test]

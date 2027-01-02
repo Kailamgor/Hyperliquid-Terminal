@@ -76,16 +76,18 @@
 //! 三個block 在右上角 懸浮才出現"): supersedes the
 //! 2.10.56/2.10.59 floating placements above. The event
 //! card, the hover detail card and the alarm card shrink
-//! to three blocks in one row at the grid's top-right
-//! (event / detail / alarm, alarm nearest the corner),
+//! to three blocks in one row (event / detail / alarm,
+//! alarm nearest the right edge); 2.10.66 (Yip: "擺上去")
+//! the row lives in the header's right side, off the grid,
 //! each naming its coin and direction/kind. Hovering a
 //! block expands its full card below the row (right
 //! edge aligned to its block, so the pointer travels
 //! straight down onto it); leaving block + card
 //! collapses it. Only one card expands at a time.
 //! Hovering a cell no longer pops the detail card -- it
-//! only updates the detail block (sticky last hovered
-//! coin); a fresh alarm / new raffle draw updates its
+//! re-points the detail block (2.10.66: hover change or
+//! selection, last event wins, never stale); a fresh
+//! alarm / new raffle draw updates its
 //! block without expanding. Card contents, click-to-
 //! jump, alarm logic and suppression are unchanged.
 
@@ -217,6 +219,25 @@ pub(crate) fn alarm_kind_label(kind: RippleAlarmKind, zh: bool) -> &'static str 
     }
 }
 
+/// Short pill label for the cell top row (2.10.66):
+/// the full English class name ("Resonance surge")
+/// is what pressed into the 5m% on narrow cells; the
+/// pill sheds to this before it sheds whole. Chinese
+/// labels are already short. The alarm card/block
+/// keep the full name.
+pub(crate) fn alarm_kind_short_label(kind: RippleAlarmKind, zh: bool) -> &'static str {
+    if zh {
+        return alarm_kind_label(kind, true);
+    }
+    match kind {
+        RippleAlarmKind::Trend => "Trend",
+        RippleAlarmKind::Counter => "Counter",
+        RippleAlarmKind::Breakout => "Breakout",
+        RippleAlarmKind::Resonance => "Resonance",
+        RippleAlarmKind::HourExtreme => "1h extreme",
+    }
+}
+
 /// One-line intro per class + direction (user rule:
 /// everything shown gets a plain intro). Every line
 /// states the 1-4h short-term horizon and reads as an
@@ -317,17 +338,35 @@ impl App {
                     // trunk) so a fresh DB still shows
                     // horizons for coins already loaded.
                     // Zero extra REST either way.
-                    let reference = row.refs[h].or_else(|| {
-                        self.candles.get(&market.coin).and_then(|cs| {
-                            let bars: Vec<(i64, f64)> =
-                                cs.iter().map(|c| (c.ts, c.close)).collect();
-                            ripple_ref_from_candles(
-                                &bars,
-                                now_ms(),
-                                RIPPLE_HORIZONS_MIN[h],
-                            )
+                    let reference = row.refs[h]
+                        .or_else(|| {
+                            self.candles.get(&market.coin).and_then(|cs| {
+                                let bars: Vec<(i64, f64)> =
+                                    cs.iter().map(|c| (c.ts, c.close)).collect();
+                                ripple_ref_from_candles(
+                                    &bars,
+                                    now_ms(),
+                                    RIPPLE_HORIZONS_MIN[h],
+                                )
+                            })
                         })
-                    });
+                        // 2.10.66: the cell's own last-hour
+                        // spark bars are the same DB trunk --
+                        // a coin charting 1m data must not
+                        // print "5m --" beside its own chart
+                        // just because the 5m reference bar
+                        // had a gap. Same tolerance rule.
+                        .or_else(|| {
+                            row.spark.as_ref().and_then(|(_, cs)| {
+                                let bars: Vec<(i64, f64)> =
+                                    cs.iter().map(|c| (c.ts, c.close)).collect();
+                                ripple_ref_from_candles(
+                                    &bars,
+                                    now_ms(),
+                                    RIPPLE_HORIZONS_MIN[h],
+                                )
+                            })
+                        });
                     changes[h] = ripple_change_pct(market.price, reference);
                 }
                 let volatility = ripple_volatility(&changes);
@@ -758,22 +797,23 @@ impl App {
             .input(|i| i.pointer.hover_pos())
             .map(|p| avail_rect.contains(p))
             .unwrap_or(false);
-        // Collapsed card blocks (2.10.61): geometry is
-        // fixed from the grid rect, so it is known before
-        // the cells are drawn -- the pointer resting on
-        // the blocks (or on last frame's expanded card)
-        // must not hover / click / wheel the cell
-        // underneath, or the detail coin would switch
-        // away under its own card.
+        // Collapsed card blocks (2.10.61; header row
+        // 2.10.66, Yip: "擺上去"): geometry comes from
+        // the header anchor ui_header measured this
+        // frame (row 2 right side / narrow own row), so
+        // it is known before the cells are drawn and no
+        // grid cell sits under a block any more. The
+        // pointer resting on the blocks (or on last
+        // frame's expanded card) must not hover / click
+        // / wheel the cell underneath, or the detail
+        // coin would switch away under its own card.
+        // Fallback (first frame, no anchor yet): the old
+        // grid top-right, replaced next frame.
+        let anchor = self.ripple_blocks_anchor.unwrap_or(avail_rect);
         let card_blocks: [Rect; 3] = ripple_card_blocks(
-            (
-                avail_rect.left(),
-                avail_rect.top(),
-                avail_rect.right(),
-                avail_rect.bottom(),
-            ),
+            (anchor.left(), anchor.top(), anchor.right(), anchor.bottom()),
             168.0,
-            36.0,
+            32.0,
             8.0,
         )
         .map(|(l, t, r, b)| Rect::from_min_max(Pos2::new(l, t), Pos2::new(r, b)));
@@ -1059,6 +1099,13 @@ impl App {
         let hover_env = std::env::var("HLTERMINAL_RIPPLE_HOVER").ok();
         let force_hover = hover_env.as_deref() == Some("1");
         let suppress_hover = hover_env.as_deref() == Some("0");
+        // Shot hook: pin the hovered display slot so
+        // Detail-follows-hover can be photographed with
+        // two different slots (2.10.66).
+        let force_hover_idx: Option<usize> =
+            std::env::var("HLTERMINAL_RIPPLE_HOVER_IDX")
+                .ok()
+                .and_then(|v| v.parse().ok());
         let mut hovered: Option<(usize, Rect)> = None;
         for (gi, geom) in geoms.iter().enumerate() {
             let pool_idx = geom.pool_idx;
@@ -1120,65 +1167,98 @@ impl App {
                 } else {
                     None
                 };
+            // 5m missing is stated, not a bare dash
+            // (2.10.66): no reference close yet, fill queued.
             let five_text = match cell.changes[0] {
                 Some(v) => format!("5m {}", fmt_horizon_pct(v)),
-                None => "5m —".to_string(),
+                None => {
+                    if zh { "5m 未補".to_string() } else { "5m pending".to_string() }
+                }
             };
             let five_rank_text = cell.ranks[0].map(|r| format!("#{r}"));
             let gap = 7.0 * sc;
             let w_rank = measure(&rank_text, 11.5 * sc);
-            let w_price = measure(&price_text, 13.0 * sc);
             let w_ch24 = measure(&ch24_text, 11.0 * sc);
             let w_vol = measure(&vol_text, 10.5 * sc);
             let w_five = measure(&five_text, 12.5 * sc);
-            let w_five_rank = five_rank_text
+            // Right block first (2.10.66 pill-overlap fix,
+            // Yip's "Resonance surge" shot): the 5m% is
+            // reserved on the right BEFORE the left flow
+            // is laid out, and every left segment must fit
+            // the remaining budget. The old flow drew
+            // rank/coin/pill/price left-to-right with the
+            // coin shrink floored at 9.5pt -- once the
+            // floor was hit the pill simply ran into the
+            // right-aligned 5m%. Priority now: 5m% and
+            // price never shed; pill shortens, then sheds
+            // whole; 24h%/vol shed before the pill.
+            let mut w_five_rank = five_rank_text
                 .as_ref()
                 .map(|t| measure(t, 10.0 * sc) + 4.0 * sc)
                 .unwrap_or(0.0);
-            let w_pill = pill
-                .as_ref()
-                .map(|(label, _, _)| measure(label, 10.0 * sc) + 10.0)
-                .unwrap_or(0.0);
-            // Alarm marker outranks the price (2.10.55):
-            // the class label is the alarm's identity on
-            // the cell; price is in the header/hover card.
-            // With an alarm pill the row reserves pill
-            // width instead of price width and the coin
-            // auto-fits against that; the resonance pill
-            // still sheds first when space is tight.
-            let alarm_pill = pill
-                .as_ref()
-                .map(|(_, _, is_alarm)| *is_alarm)
-                .unwrap_or(false);
-            let reserve = if alarm_pill { w_pill } else { w_price };
-            let fixed = w_rank + gap + reserve + gap + w_five + w_five_rank;
+            if tier == RippleTopTier::Minimal {
+                w_five_rank = 0.0;
+            }
+            let mut left_budget = inner.width() - w_five - w_five_rank - gap;
+            if left_budget < w_rank + gap + 40.0 {
+                // Even the 5m rank sheds before price does.
+                w_five_rank = 0.0;
+                left_budget = inner.width() - w_five - gap;
+            }
+            let show_five_rank = w_five_rank > 0.0;
+            // Coin + price are the protected pair: shrink
+            // the coin first, then the price, until both
+            // fit the budget beside the rank.
             let mut coin_size = 15.0 * sc;
-            while coin_size > 9.5
-                && fixed + gap + measure(&coin_text, coin_size) > inner.width()
+            let mut price_size = 13.0 * sc;
+            while coin_size > 8.5
+                && w_rank + gap + measure(&coin_text, coin_size) + gap
+                    + measure(&price_text, price_size)
+                    > left_budget
             {
                 coin_size -= 0.5;
             }
+            while price_size > 10.0
+                && w_rank + gap + measure(&coin_text, coin_size) + gap
+                    + measure(&price_text, price_size)
+                    > left_budget
+            {
+                price_size -= 0.5;
+            }
             let w_coin = measure(&coin_text, coin_size);
-            let mut used = fixed + gap + w_coin;
-            let show_price = !alarm_pill;
-            let show_pill = if alarm_pill {
-                true
-            } else {
-                pill.is_some() && used + gap + w_pill <= inner.width()
-            };
-            if show_pill && !alarm_pill {
-                used += gap + w_pill;
+            let w_price = measure(&price_text, price_size);
+            let mut used = w_rank + gap + w_coin + gap + w_price;
+            // Pill: full label, then short label, then
+            // smaller -- only while it fits the budget.
+            let mut pill_draw: Option<(String, egui::Color32, bool, f32, f32)> = None;
+            if let Some((label, col, is_alarm)) = &pill {
+                let short = if *is_alarm {
+                    cell_alarm
+                        .map(|a| alarm_kind_short_label(a.alarm.kind, zh).to_string())
+                        .unwrap_or_else(|| label.clone())
+                } else {
+                    label.clone()
+                };
+                for (text, size) in [
+                    (label.clone(), 10.0 * sc),
+                    (short.clone(), 10.0 * sc),
+                    (short, 9.0 * sc),
+                ] {
+                    let w = measure(&text, size) + 10.0;
+                    if used + gap + w <= left_budget {
+                        pill_draw = Some((text, *col, *is_alarm, size, w));
+                        used += gap + w;
+                        break;
+                    }
+                }
             }
             let show_ch24 = tier == RippleTopTier::Full
-                && used + gap + w_ch24 <= inner.width();
+                && used + gap + w_ch24 <= left_budget;
             if show_ch24 {
                 used += gap + w_ch24;
             }
             let show_vol = tier == RippleTopTier::Full
-                && used + gap + w_vol <= inner.width();
-            let show_five_rank = tier != RippleTopTier::Minimal
-                && five_rank_text.is_some()
-                && used <= inner.width();
+                && used + gap + w_vol <= left_budget;
             let mut x = inner.left();
             painter.text(
                 Pos2::new(x, y1),
@@ -1196,55 +1276,51 @@ impl App {
                 pal.text,
             );
             x += w_coin + gap;
-            if show_pill {
-                if let Some((label, col, is_alarm)) = &pill {
-                    let pill_rect = Rect::from_min_size(
-                        Pos2::new(x, y1 - 8.0 * sc),
-                        Vec2::new(w_pill, 16.0 * sc),
-                    );
-                    painter.rect_filled(
+            painter.text(
+                Pos2::new(x, y1),
+                egui::Align2::LEFT_CENTER,
+                &price_text,
+                egui::FontId::proportional(price_size),
+                pal.text,
+            );
+            x += w_price + gap;
+            if let Some((label, col, is_alarm, size, w_pill)) = &pill_draw {
+                let pill_rect = Rect::from_min_size(
+                    Pos2::new(x, y1 - 8.0 * sc),
+                    Vec2::new(*w_pill, 16.0 * sc),
+                );
+                painter.rect_filled(
+                    pill_rect,
+                    8.0,
+                    egui::Color32::from_rgba_unmultiplied(
+                        col.r(),
+                        col.g(),
+                        col.b(),
+                        if pal.dark {
+                            if *is_alarm { 64 } else { 46 }
+                        } else if *is_alarm {
+                            48
+                        } else {
+                            34
+                        },
+                    ),
+                );
+                if *is_alarm {
+                    painter.rect_stroke(
                         pill_rect,
                         8.0,
-                        egui::Color32::from_rgba_unmultiplied(
-                            col.r(),
-                            col.g(),
-                            col.b(),
-                            if pal.dark {
-                                if *is_alarm { 64 } else { 46 }
-                            } else if *is_alarm {
-                                48
-                            } else {
-                                34
-                            },
-                        ),
+                        egui::Stroke::new(1.0_f32, *col),
+                        egui::StrokeKind::Inside,
                     );
-                    if *is_alarm {
-                        painter.rect_stroke(
-                            pill_rect,
-                            8.0,
-                            egui::Stroke::new(1.0_f32, *col),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    painter.text(
-                        pill_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        label,
-                        egui::FontId::proportional(10.0 * sc),
-                        *col,
-                    );
-                    x += w_pill + gap;
                 }
-            }
-            if show_price {
                 painter.text(
-                    Pos2::new(x, y1),
-                    egui::Align2::LEFT_CENTER,
-                    &price_text,
-                    egui::FontId::proportional(13.0 * sc),
-                    pal.text,
+                    pill_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    egui::FontId::proportional(*size),
+                    *col,
                 );
-                x += w_price + gap;
+                x += w_pill + gap;
             }
             if show_ch24 {
                 painter.text(
@@ -1265,8 +1341,8 @@ impl App {
                     pal.muted,
                 );
             }
-            // 5m block right-aligned: the one horizon on
-            // the cell face.
+            // 5m block right-aligned in its reserved
+            // space: the one horizon on the cell face.
             let five_col = match cell.changes[0] {
                 Some(v) if v >= 0.0 => pal.up,
                 Some(_) => pal.down,
@@ -1406,12 +1482,21 @@ impl App {
                     egui::Stroke::new(1.4_f32, pal.accent),
                 );
             }
-            if force_hover && gi == 0 {
+            // Hover by geometry (2.10.66 Detail fix):
+            // the cell under the pointer is the hovered
+            // cell, full stop. resp.hovered() could be
+            // stolen by foreground Areas (blocks / cards
+            // / menus registered over the grid), leaving
+            // Detail stuck on a stale coin while the
+            // mouse had clearly moved on. Clicks still
+            // go through the cell response.
+            if force_hover_idx == Some(gi) || (force_hover && gi == 0) {
                 hovered = Some((pool_idx, rect));
             } else if !force_hover
+                && force_hover_idx.is_none()
                 && !suppress_hover
                 && !pointer_on_cards
-                && geom.resp.hovered()
+                && pointer_pos.map(|pt| rect.contains(pt)).unwrap_or(false)
             {
                 hovered = Some((pool_idx, rect));
             }
@@ -1454,11 +1539,12 @@ impl App {
             }
         }
 
-        // Collapsed card blocks (2.10.61): three blocks
-        // at the grid's top-right (event / detail /
-        // alarm); hovering a block expands its full card
-        // below the row, leaving collapses it. Hovering
-        // a cell only updates the detail block (sticky),
+        // Collapsed card blocks (2.10.61; header row
+        // 2.10.66): three blocks at the header's right
+        // (event / detail / alarm); hovering a block
+        // expands its full card below the row, leaving
+        // collapses it. Hovering a cell re-points the
+        // detail block (selection does too, 2.10.66),
         // a fresh alarm / new draw only updates its
         // block -- nothing pops over the grid by itself.
         let mut alarm_clicked = false;
@@ -1471,10 +1557,26 @@ impl App {
                     && self.ripple_rows.iter().any(|r| r.item.market.coin == a.coin)
             })
             .unwrap_or(false);
-        if let Some((pool_idx, _)) = hovered {
-            self.ripple_detail_coin =
-                Some(self.ripple_rows[pool_idx].item.market.coin.clone());
+        // Detail follows the last event (2.10.66, Yip:
+        // "Detail 未跟鼠標定選定需要查"): hovering a
+        // NEW cell re-points it immediately; selection
+        // (click / arrows / card jump, via
+        // select_focus_coin) re-points it too. A resting
+        // mouse does not re-assert its cell over a
+        // keyboard selection, and travelling from a cell
+        // up to the Detail block keeps that cell's coin
+        // in the card being read. Root cause of the
+        // stale coin: only hover ever wrote this field,
+        // selection never did, and hover itself could
+        // be suppressed/stolen (blocks over the top row,
+        // resp.hovered layer stealing).
+        let hover_coin = hovered.map(|(pool_idx, _)| {
+            self.ripple_rows[pool_idx].item.market.coin.clone()
+        });
+        if hover_coin.is_some() && hover_coin != self.ripple_hover_coin {
+            self.ripple_detail_coin = hover_coin.clone();
         }
+        self.ripple_hover_coin = hover_coin;
         // Screenshot hooks: HLTERMINAL_RIPPLE_CARD=
         // event|detail|alarm|none pins one open / all
         // shut; the older HLTERMINAL_RIPPLE_HOVER=1|0
@@ -1489,12 +1591,13 @@ impl App {
                 _ if suppress_hover => Some(None),
                 _ => None,
             };
-        // Detail coin (2.10.62): only a coin the pointer
-        // has actually hovered -- before the first hover
-        // the block honestly says so instead of naming
-        // the cursor coin as if it were hovered. The
-        // forced-detail screenshot hook alone falls back
-        // to the cursor coin so the card can be shot.
+        // Detail coin: the last hover/selection event's
+        // coin; before either, the selected (cursor)
+        // coin -- Detail always names the coin the user
+        // is looking at or has selected, never a stale
+        // one and never an empty hint while a selection
+        // exists (2.10.66, supersedes the 2.10.62
+        // hover-only hint).
         let detail_idx = self
             .ripple_detail_coin
             .as_ref()
@@ -1504,7 +1607,7 @@ impl App {
                     .position(|r| &r.item.market.coin == coin)
             })
             .or_else(|| {
-                if forced == Some(Some(1)) && pool_len > 0 {
+                if pool_len > 0 {
                     Some(self.ripple_cursor.min(pool_len - 1))
                 } else {
                     None
@@ -1606,17 +1709,23 @@ impl App {
             );
             match expanded {
                 Some(kind) => {
-                    let size = match kind {
-                        0 => (340.0f32.min(grid_rect.width()), 122.0f32),
-                        1 => (324.0f32.min(ui.ctx().screen_rect().width() - 16.0), 270.0f32),
-                        _ => (300.0f32.min(ui.ctx().screen_rect().width() - 16.0), 270.0f32),
-                    };
+                    // One card size for all three (2.10.66
+                    // UIUX unify): 340x270, same surface /
+                    // radius / type ladder. Hangs below its
+                    // header block; bounds are the screen
+                    // above the status bar so a short window
+                    // never pushes it over the header buttons.
+                    let size = (
+                        340.0f32.min(ui.ctx().screen_rect().width() - 16.0),
+                        270.0f32,
+                    );
+                    let screen = ui.ctx().screen_rect();
                     let (cx, cy) = ripple_expanded_card_place(
                         (
                             grid_rect.left(),
-                            grid_rect.top(),
+                            screen.top(),
                             grid_rect.right(),
-                            grid_rect.bottom(),
+                            screen.bottom() - 48.0,
                         ),
                         card_blocks[kind as usize].right(),
                         card_blocks[0].bottom(),
@@ -1731,8 +1840,8 @@ impl App {
 
     /// Collapsed card blocks (2.10.61, Yip: "這些卡收
     /// 起來 縮成三個block 在右上角 懸浮才出現"): event /
-    /// detail / alarm as three 168x36 blocks at the
-    /// grid's top-right, each naming its coin plus its
+    /// detail / alarm as three 168x32 blocks in the
+    /// header row (2.10.66), each naming its coin plus its
     /// direction / 5m / alarm kind, so the state reads
     /// without opening anything. The expanded (or
     /// hovered) block takes the accent frame -- one
@@ -1813,7 +1922,10 @@ impl App {
                         format!("5m {}", fmt_horizon_pct(v)),
                         if v >= 0.0 { pal.up } else { pal.down },
                     ),
-                    None => ("5m —".to_string(), pal.muted),
+                    None => (
+                        if zh { "5m 未補".to_string() } else { "5m pending".to_string() },
+                        pal.muted,
+                    ),
                 };
                 items.push((
                     if zh { "詳細" } else { "Detail" },
@@ -1823,9 +1935,9 @@ impl App {
                     None,
                 ));
             }
-            // Never hovered a cell yet (2.10.62): honest
-            // hint instead of naming a coin nobody
-            // hovered; auto-fit shrinks it whole.
+            // No pool coin yet: honest hint; auto-fit
+            // shrinks it whole. (With a pool, Detail
+            // falls back to the selected coin, 2.10.66.)
             None => items.push((
                 if zh { "詳細" } else { "Detail" },
                 if zh {
@@ -2089,15 +2201,18 @@ impl App {
                         // Drawn last, over frame + text
                         // row's empty top strip; the disc
                         // bottom stays above the glyphs.
+                        // 32px header block (2.10.66): orb
+                        // radius 7 / disc 9.5 so the disc
+                        // bottom stays above the glyphs.
                         let (ocx, ocy) = ripple_event_orb_center(
                             (rect.left(), rect.top(), rect.right(), rect.bottom()),
-                            8.0,
+                            7.0,
                         );
                         let center = Pos2::new(ocx, ocy);
-                        painter.circle_filled(center, 10.5, fill);
+                        painter.circle_filled(center, 9.5, fill);
                         painter.circle_stroke(
                             center,
-                            10.5,
+                            9.5,
                             if framed {
                                 egui::Stroke::new(1.5_f32, pal.accent)
                             } else {
@@ -2142,7 +2257,7 @@ impl App {
                         anim::thinking_orb(
                             &painter,
                             center,
-                            8.0,
+                            7.0,
                             phase,
                             orb_agitation,
                             orb_state,
@@ -2214,16 +2329,26 @@ impl App {
             egui::FontId::proportional(12.5),
             if ch24 >= 0.0 { pal.up } else { pal.down },
         );
-        // Horizons the cell face no longer prints.
-        let mut hy = card.top() + 40.0;
-        for h in 1..4usize {
+        // All four horizons (2.10.66: 5m joins the card
+        // so a missing 5m states its reason here too --
+        // no reference close yet, fill queued -- instead
+        // of a bare dash on the block).
+        let mut hy = card.top() + 38.0;
+        for h in 0..4usize {
             let label = horizon_label(h);
             let (val, col) = match cell.changes[h] {
                 Some(v) => (
                     fmt_horizon_pct(v),
                     if v >= 0.0 { pal.up } else { pal.down },
                 ),
-                None => ("—".to_string(), pal.faint),
+                None => (
+                    if zh {
+                        "未有參考價·補緊".to_string()
+                    } else {
+                        "no reference yet, filling".to_string()
+                    },
+                    pal.faint,
+                ),
             };
             let rank = cell.ranks[h]
                 .map(|r| {
@@ -2255,7 +2380,7 @@ impl App {
                 egui::FontId::proportional(11.0),
                 pal.faint,
             );
-            hy += 19.0;
+            hy += 17.5;
         }
         // Volatility score + 7-day volume (honesty label
         // always attached) + 24h volume rank/share.
@@ -2593,27 +2718,6 @@ impl App {
                     egui::FontId::proportional(11.0),
                     with_fade(pal.faint),
                 );
-                let weight_note = if zh {
-                    "每5秒波動加權抽（唔係均勻隨機）"
-                } else {
-                    "Every 5s, volatility-weighted (not uniform)"
-                };
-                // Shed the note whole on a narrow card
-                // rather than truncating it. The right
-                // 68px of the label row belongs to the
-                // orb state label (2.10.63; the orb
-                // itself is on the block frame).
-                if measure(label, 11.0) + 12.0 + measure(weight_note, 10.5)
-                    <= inner.width() - 68.0
-                {
-                    painter.text(
-                        Pos2::new(inner.right() - 68.0, inner.top() + 7.0),
-                        egui::Align2::RIGHT_CENTER,
-                        weight_note,
-                        egui::FontId::proportional(10.5),
-                        with_fade(pal.faint),
-                    );
-                }
                 let Some((coin, _)) = self.ripple_raffle.clone() else {
                     // Searching (2.10.62): no event yet,
                     // honestly sweeping -- the orb on the
@@ -2721,74 +2825,73 @@ impl App {
                         ripple_event_orb_agitation(cell.volatility),
                     );
                 }
-                // Why this coin: best horizon amplitude
-                // rank, resonance, volatility, 24h,
-                // volume, direction basis -- segments
-                // flow over two measured lines and shed
-                // from the end as width runs out; the
-                // direction basis is stated, never implied
-                // (it sheds last only if both lines fill).
-                let best_h = (0..4)
-                    .filter(|&h| cell.changes[h].is_some())
-                    .max_by(|&a, &b| {
-                        let ka = cell.changes[a].unwrap().abs()
-                            / (RIPPLE_HORIZONS_MIN[a] as f64).sqrt();
-                        let kb = cell.changes[b].unwrap().abs()
-                            / (RIPPLE_HORIZONS_MIN[b] as f64).sqrt();
-                        ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                let mut segs: Vec<String> = Vec::new();
-                if let Some(h) = best_h {
-                    let v = cell.changes[h].unwrap();
-                    let rank = cell.ranks[h]
-                        .map(|r| {
-                            if zh {
-                                format!("池內幅度#{r}")
-                            } else {
-                                format!("pool amplitude #{r}")
-                            }
+                // Why this coin, structured (2.10.66,
+                // Yip: "整理一下文字和資訊"): two labelled
+                // lines in the card's one type ladder --
+                // strongest horizon + pool rank, resonance,
+                // volatility; then 24h, 24h volume,
+                // direction basis. Segments shed whole
+                // from the end of a line, never truncated,
+                // never mixed-language.
+                let best_h_of = |c: &RippleCell| -> Option<usize> {
+                    (0..4)
+                        .filter(|&h| c.changes[h].is_some())
+                        .max_by(|&a, &b| {
+                            let ka = c.changes[a].unwrap().abs()
+                                / (RIPPLE_HORIZONS_MIN[a] as f64).sqrt();
+                            let kb = c.changes[b].unwrap().abs()
+                                / (RIPPLE_HORIZONS_MIN[b] as f64).sqrt();
+                            ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
                         })
-                        .unwrap_or_default();
-                    segs.push(format!(
-                        "{} {} {}",
-                        horizon_label(h),
-                        fmt_horizon_pct(v),
-                        rank
-                    ));
-                }
-                if let Some(up) = cell.resonance {
-                    segs.push(if zh {
-                        if up {
-                            "四周期共振向上".to_string()
-                        } else {
-                            "四周期共振向下".to_string()
-                        }
-                    } else if up {
-                        "4-horizon resonance up".to_string()
+                };
+                let fit_line = |segs: &[String]| -> String {
+                    let mut line = segs.join(" · ");
+                    let mut keep = segs.len();
+                    while keep > 1 && measure(&line, 12.0) > inner.width() {
+                        keep -= 1;
+                        line = segs[..keep].join(" · ");
+                    }
+                    line
+                };
+                let mut line1: Vec<String> = Vec::new();
+                if let Some(h) = best_h_of(cell) {
+                    let v = cell.changes[h].unwrap();
+                    line1.push(if zh {
+                        format!("最強 {} {}", horizon_label(h), fmt_horizon_pct(v))
                     } else {
-                        "4-horizon resonance down".to_string()
+                        format!("Strongest {} {}", horizon_label(h), fmt_horizon_pct(v))
                     });
+                    if let Some(r) = cell.ranks[h] {
+                        line1.push(if zh {
+                            format!("池內幅度#{r}")
+                        } else {
+                            format!("pool amplitude #{r}")
+                        });
+                    }
+                }
+                match cell.resonance {
+                    Some(true) => line1.push(if zh {
+                        "四周期共振向上".to_string()
+                    } else {
+                        "resonance up".to_string()
+                    }),
+                    Some(false) => line1.push(if zh {
+                        "四周期共振向下".to_string()
+                    } else {
+                        "resonance down".to_string()
+                    }),
+                    None => {}
                 }
                 if let Some(v) = cell.volatility {
-                    segs.push(if zh {
+                    line1.push(if zh {
                         format!("波動分 {v:.2}")
                     } else {
                         format!("volatility {v:.2}")
                     });
                 }
-                segs.push(format!("24h {}", fmt_pct(cell.market.change_24h_pct())));
-                segs.push(format!(
-                    "{} {}",
-                    texts.volume24,
-                    fmt_usd(cell.market.day_volume)
-                ));
                 let basis = match (cell.resonance, cell.dir_basis) {
                     (Some(_), _) => {
-                        if zh {
-                            "方向跟共振".to_string()
-                        } else {
-                            "direction from resonance".to_string()
-                        }
+                        if zh { "方向跟共振".to_string() } else { "direction from resonance".to_string() }
                     }
                     (None, Some(h)) => {
                         if zh {
@@ -2798,52 +2901,244 @@ impl App {
                         }
                     }
                     (None, None) => {
-                        if zh {
-                            "方向跟24h變化".to_string()
-                        } else {
-                            "direction from 24h change".to_string()
-                        }
+                        if zh { "方向跟24h變化".to_string() } else { "direction from 24h change".to_string() }
                     }
                 };
-                segs.push(basis);
-                let mut lines: Vec<String> = vec![String::new(), String::new()];
-                let mut li = 0usize;
-                for seg in &segs {
-                    loop {
-                        if li >= 2 {
-                            break;
-                        }
-                        let cand = if lines[li].is_empty() {
-                            seg.clone()
-                        } else {
-                            format!("{} · {}", lines[li], seg)
-                        };
-                        if measure(&cand, 12.5) <= inner.width() {
-                            lines[li] = cand;
-                            break;
-                        } else if lines[li].is_empty() {
-                            // A lone segment wider than the
-                            // card (very narrow): shed it
-                            // whole, never truncate.
-                            break;
-                        } else {
-                            li += 1;
-                        }
+                let line2 = vec![
+                    format!("24h {}", fmt_pct(cell.market.change_24h_pct())),
+                    format!("{} {}", texts.volume24, fmt_usd(cell.market.day_volume)),
+                    basis,
+                ];
+                for (i, segs) in [&line1, &line2].iter().enumerate() {
+                    if segs.is_empty() {
+                        continue;
                     }
-                    if li >= 2 {
-                        break;
-                    }
+                    painter.text(
+                        Pos2::new(inner.left(), inner.top() + 54.0 + i as f32 * 18.0),
+                        egui::Align2::LEFT_CENTER,
+                        fit_line(segs),
+                        egui::FontId::proportional(12.0),
+                        with_fade(pal.text),
+                    );
                 }
-                for (i, line) in lines.iter().enumerate() {
-                    if !line.is_empty() {
-                        painter.text(
-                            Pos2::new(inner.left(), inner.top() + 56.0 + i as f32 * 18.0),
-                            egui::Align2::LEFT_CENTER,
-                            line,
-                            egui::FontId::proportional(12.5),
-                            with_fade(pal.text),
+                // Top 5 draw pool (2.10.66): the head of
+                // the same volatility-weighted pool the
+                // 5s draw picks from, by draw weight --
+                // #rank, coin, direction, strongest
+                // horizon, volatility score. The drawn
+                // coin's row is highlighted and tagged;
+                // clicking a row jumps to that coin,
+                // clicking elsewhere jumps to the drawn
+                // coin. Zero extra fetch: cells in hand.
+                let div_y = inner.top() + 88.0;
+                painter.line_segment(
+                    [Pos2::new(inner.left(), div_y), Pos2::new(inner.right(), div_y)],
+                    egui::Stroke::new(1.0_f32, with_fade(pal.hairline)),
+                );
+                painter.text(
+                    Pos2::new(inner.left(), inner.top() + 102.0),
+                    egui::Align2::LEFT_CENTER,
+                    if zh { "波動加權頭五名" } else { "Top 5 by draw weight" },
+                    egui::FontId::proportional(12.5),
+                    with_fade(pal.text),
+                );
+                painter.text(
+                    Pos2::new(inner.right(), inner.top() + 102.0),
+                    egui::Align2::RIGHT_CENTER,
+                    if zh { "每5秒抽一次·唔係均勻隨機" } else { "every 5s, not uniform" },
+                    egui::FontId::proportional(10.5),
+                    with_fade(pal.faint),
+                );
+                let col_rank = inner.left();
+                let col_coin = inner.left() + 44.0;
+                let col_dir = inner.left() + 148.0;
+                let col_best = inner.left() + 204.0;
+                let head_y = inner.top() + 119.0;
+                for (x, label) in [
+                    (col_rank, "#"),
+                    (col_coin, if zh { "幣" } else { "Coin" }),
+                    (col_dir, if zh { "方向" } else { "Dir" }),
+                    (col_best, if zh { "最強" } else { "Strongest" }),
+                ] {
+                    painter.text(
+                        Pos2::new(x, head_y),
+                        egui::Align2::LEFT_CENTER,
+                        label,
+                        egui::FontId::proportional(10.5),
+                        with_fade(pal.faint),
+                    );
+                }
+                painter.text(
+                    Pos2::new(inner.right(), head_y),
+                    egui::Align2::RIGHT_CENTER,
+                    if zh { "波動分" } else { "Vol" },
+                    egui::FontId::proportional(10.5),
+                    with_fade(pal.faint),
+                );
+                let weights: Vec<f64> = cells
+                    .iter()
+                    .map(|c| ripple_raffle_weight(c.volatility))
+                    .collect();
+                let top5 = ripple_top_by_weight(&weights, 5);
+                let mut jump_idx = pool_idx;
+                let mut jump_coin = coin.clone();
+                for (i, &idx) in top5.iter().enumerate() {
+                    let c = &cells[idx];
+                    let row_y = inner.top() + 135.0 + i as f32 * 19.0;
+                    let row_rect = Rect::from_min_max(
+                        Pos2::new(inner.left() - 4.0, row_y - 9.5),
+                        Pos2::new(inner.right() + 4.0, row_y + 9.5),
+                    );
+                    let drawn = idx == pool_idx;
+                    if drawn {
+                        painter.rect(
+                            row_rect,
+                            8.0,
+                            with_fade(pal.active_bg),
+                            egui::Stroke::new(1.0_f32, with_fade(pal.accent)),
+                            egui::StrokeKind::Inside,
                         );
                     }
+                    if clicked
+                        && resp
+                            .interact_pointer_pos()
+                            .map(|pt| row_rect.contains(pt))
+                            .unwrap_or(false)
+                    {
+                        jump_idx = idx;
+                        jump_coin = c.market.coin.clone();
+                    }
+                    let (dtext, dcol) = match c.direction {
+                        RippleDir::Long => ("Long", pal.up),
+                        RippleDir::Short => ("Short", pal.down),
+                        RippleDir::Neutral => {
+                            if zh { ("中性", pal.muted) } else { ("Neutral", pal.muted) }
+                        }
+                    };
+                    painter.text(
+                        Pos2::new(col_rank, row_y),
+                        egui::Align2::LEFT_CENTER,
+                        format!("#{}", idx + 1),
+                        egui::FontId::proportional(11.5),
+                        with_fade(pal.faint),
+                    );
+                    let coin_name = c.market.short_name().to_string();
+                    painter.text(
+                        Pos2::new(col_coin, row_y),
+                        egui::Align2::LEFT_CENTER,
+                        &coin_name,
+                        egui::FontId::proportional(12.5),
+                        with_fade(pal.text),
+                    );
+                    if drawn {
+                        let tag = if zh { "抽中" } else { "drawn" };
+                        let tx = col_coin + measure(&coin_name, 12.5) + 6.0;
+                        let tw = measure(tag, 10.0) + 10.0;
+                        if tx + tw <= col_dir - 4.0 {
+                            let tag_rect = Rect::from_min_size(
+                                Pos2::new(tx, row_y - 8.0),
+                                Vec2::new(tw, 16.0),
+                            );
+                            painter.rect_filled(
+                                tag_rect,
+                                8.0,
+                                with_fade(egui::Color32::from_rgba_unmultiplied(
+                                    pal.accent.r(),
+                                    pal.accent.g(),
+                                    pal.accent.b(),
+                                    if pal.dark { 64 } else { 48 },
+                                )),
+                            );
+                            painter.text(
+                                tag_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                tag,
+                                egui::FontId::proportional(10.0),
+                                with_fade(pal.accent),
+                            );
+                        }
+                    }
+                    painter.text(
+                        Pos2::new(col_dir, row_y),
+                        egui::Align2::LEFT_CENTER,
+                        dtext,
+                        egui::FontId::proportional(11.5),
+                        with_fade(dcol),
+                    );
+                    let best_text = match best_h_of(c) {
+                        Some(h) => format!(
+                            "{} {}",
+                            horizon_label(h),
+                            fmt_horizon_pct(c.changes[h].unwrap())
+                        ),
+                        None => {
+                            if zh { "未補".to_string() } else { "pending".to_string() }
+                        }
+                    };
+                    let best_col = match best_h_of(c) {
+                        Some(h) if c.changes[h].unwrap() >= 0.0 => pal.up,
+                        Some(_) => pal.down,
+                        None => pal.faint,
+                    };
+                    painter.text(
+                        Pos2::new(col_best, row_y),
+                        egui::Align2::LEFT_CENTER,
+                        best_text,
+                        egui::FontId::proportional(11.5),
+                        with_fade(best_col),
+                    );
+                    painter.text(
+                        Pos2::new(inner.right(), row_y),
+                        egui::Align2::RIGHT_CENTER,
+                        match c.volatility {
+                            Some(v) => format!("{v:.2}"),
+                            None => "—".to_string(),
+                        },
+                        egui::FontId::proportional(11.5),
+                        with_fade(pal.muted),
+                    );
+                }
+                // Drawn coin outside the Top 5: say so on
+                // its own highlighted line instead of
+                // leaving the list with no drawn marker.
+                if !top5.contains(&pool_idx) {
+                    let y = inner.top() + 229.0;
+                    let row_rect = Rect::from_min_max(
+                        Pos2::new(inner.left() - 4.0, y - 9.5),
+                        Pos2::new(inner.right() + 4.0, y + 9.5),
+                    );
+                    painter.rect(
+                        row_rect,
+                        8.0,
+                        with_fade(pal.active_bg),
+                        egui::Stroke::new(1.0_f32, with_fade(pal.accent)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        Pos2::new(col_rank, y),
+                        egui::Align2::LEFT_CENTER,
+                        if zh {
+                            format!(
+                                "抽中 #{} {} · 波動分 {}（唔喺頭五）",
+                                pool_idx + 1,
+                                cell.market.short_name(),
+                                cell.volatility
+                                    .map(|v| format!("{v:.2}"))
+                                    .unwrap_or_else(|| "—".to_string())
+                            )
+                        } else {
+                            format!(
+                                "Drawn #{} {} - vol {} (outside Top 5)",
+                                pool_idx + 1,
+                                cell.market.short_name(),
+                                cell.volatility
+                                    .map(|v| format!("{v:.2}"))
+                                    .unwrap_or_else(|| "—".to_string())
+                            )
+                        },
+                        egui::FontId::proportional(11.5),
+                        with_fade(pal.text),
+                    );
                 }
                 // Disclaimer, always visible.
                 painter.text(
@@ -2862,11 +3157,11 @@ impl App {
                 // pool-wide, the coin may sit on another
                 // page).
                 if clicked {
-                    self.ripple_cursor = pool_idx;
-                    if let Some(pos) = order.iter().position(|&i| i == pool_idx) {
+                    self.ripple_cursor = jump_idx;
+                    if let Some(pos) = order.iter().position(|&i| i == jump_idx) {
                         self.ripple_page = pos / 24;
                     }
-                    self.select_focus_coin(&coin);
+                    self.select_focus_coin(&jump_coin);
                     self.wall_mouse_input_at = Some(Instant::now());
                 }
             });
@@ -3209,12 +3504,12 @@ impl App {
         };
         let note = if zh {
             format!(
-                "池＝{scope_label}7日量頭{} · #＝7日量排名 · 一列只出5m · 下圖1m最近1h（標明口徑）· 右上三block懸浮展開 · 雙擊入單圖",
+                "池＝{scope_label}7日量頭{} · #＝7日量排名 · 一列只出5m · 下圖1m最近1h（標明口徑）· 抬頭三block懸浮展開 · 雙擊入單圖",
                 pool_len.min(100)
             )
         } else {
             format!(
-                "Pool = {scope_label} top {} 7d volume - # = 7d rank - top row 5m only - 1m last-1h chart below - top-right blocks expand on hover - double-click Single",
+                "Pool = {scope_label} top {} 7d volume - # = 7d rank - top row 5m only - 1m last-1h chart below - header blocks expand on hover - double-click Single",
                 pool_len.min(100)
             )
         };
