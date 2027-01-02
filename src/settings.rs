@@ -761,12 +761,8 @@ impl Settings {
         if let Some(v) = get("wall_auto_scroll") {
             s.wall_auto_scroll = Some(v == "1");
         }
-        if let Some(v) = get("dock_monitor") {
-            s.dock_monitor = v;
-        }
-        if let Some(v) = get("dock_anchor") {
-            s.dock_anchor = normalize_dock_anchor(v.parse::<i64>().unwrap_or(2));
-        }
+        // dock_monitor/dock_anchor not read (2.10.65,
+        // Dock removed): old DB values stay untouched.
         s
     }
 
@@ -807,8 +803,7 @@ impl Settings {
         if let Some(v) = self.wall_auto_scroll {
             db.set_setting("wall_auto_scroll", if v { "1" } else { "0" });
         }
-        db.set_setting("dock_monitor", &self.dock_monitor);
-        db.set_setting("dock_anchor", &normalize_dock_anchor(self.dock_anchor).to_string());
+        // dock_* not written (2.10.65): old values preserved.
     }
 }
 

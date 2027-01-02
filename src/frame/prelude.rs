@@ -122,7 +122,7 @@ impl App {
                 }
             }
         }
-        self.step_pending_maximize(ctx);
+        self.step_startup_maximize(ctx);
         self.pin_dock(ctx);
         // Defer message processing / prefetch while animating:
         // candle batches and DB checks mid-shrink steal the

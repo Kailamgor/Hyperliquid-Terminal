@@ -191,6 +191,28 @@ pub fn pick_dock_monitor(
     rightmost_work_area(areas)
 }
 
+/// Maximize decision (2.10.65): maximizing stays on the
+/// monitor the window is already on. The decision is a
+/// single in-place command -- it carries no target monitor,
+/// no position and no size, so no caller can move the
+/// window to another screen first (the old Dock-monitor
+/// move-then-maximize made title-bar double-click fly to
+/// the Dock screen).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaximizeAction {
+    /// Send Maximized(true) only; OS maximizes in place.
+    MaximizeInPlace,
+    /// Send Maximized(false) only; restore in place.
+    RestoreInPlace,
+}
+pub fn maximize_action(currently_maximized: bool) -> MaximizeAction {
+    if currently_maximized {
+        MaximizeAction::RestoreInPlace
+    } else {
+        MaximizeAction::MaximizeInPlace
+    }
+}
+
 /// Point at arc-length `d` along a rounded rect's border
 /// (2.9.38), clockwise from the top edge's left end of the
 /// straight run. The Checking light dot used to travel the
@@ -204,6 +226,15 @@ pub fn pick_dock_monitor(
 mod tests {
     use super::*;
     use crate::model::*;
+
+#[test]
+    fn maximize_stays_on_current_monitor() {
+        // 2.10.65: the whole decision is one in-place
+        // command; there is no monitor/position/size in
+        // the result to move the window with.
+        assert_eq!(maximize_action(false), MaximizeAction::MaximizeInPlace);
+        assert_eq!(maximize_action(true), MaximizeAction::RestoreInPlace);
+    }
 
 #[test]
     fn mini_pool_top48() {

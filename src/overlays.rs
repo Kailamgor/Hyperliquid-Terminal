@@ -89,7 +89,7 @@ impl App {
             return;
         }
         let zh = self.settings.lang == Lang::Zh;
-        let rows: [(&str, &str, &str); 15] = [
+        let rows: [(&str, &str, &str); 14] = [
             ("↑↓←→", "多圖牆/漣漪格揀格（跨頁跟住）", "Wall/Ripple: select cell (page follows)"),
             ("PgUp/PgDn", "多圖牆/漣漪格翻頁（24格一頁）", "Wall/Ripple: page 24 cells"),
             ("Enter", "入單圖", "Open Single"),
@@ -98,7 +98,6 @@ impl App {
             ("1/2/3/4", "牆直接切市場/自選；列表轉清單；單圖開選幣", "Wall switch / List tabs / Single picker"),
             ("打字母", "搜尋；功能鍵連打第二字搜尋", "Search; 2nd letter searches"),
             ("L / P", "多圖牆↔列表 / 自動滾動", "Wall/List / auto scroll"),
-            ("Space / M", "Dock／Dashboard", "Dock / Dashboard"),
             ("Tab / Shift+Tab", "切頁 多圖牆/漣漪格/列表/單圖/設定", "Cycle Wall/Grid Ripple/List/Single/Settings"),
             ("F1–F5", "多圖牆/漣漪格/列表/單圖/設定", "Wall/Grid Ripple/List/Single/Settings"),
             ("+ / −", "折點 ±10（60–180）", "Points +/-10 (60-180)"),

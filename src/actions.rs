@@ -1610,7 +1610,7 @@ impl App {
     }
 
     /// Run a lone function letter after its search window expires
-    /// (2.9.2): L Wall/List, M mini, P pause, T TF cycle
+    /// (2.9.2): L Wall/List, P pause, T TF cycle
     /// (Shift+T backwards), G grid cycle (Shift+G backwards,
     /// Wall only). TF/grid also live on toolbar buttons and the
     /// side wheel; arrows never change TF any more.
@@ -1621,7 +1621,6 @@ impl App {
             } else {
                 View::List
             }),
-            'm' => self.toggle_mini(ctx),
             'p' => match self.view {
                 View::Wall => {
                     // P toggles wall auto-scroll (2.9.13), same

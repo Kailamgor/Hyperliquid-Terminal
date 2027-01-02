@@ -882,7 +882,7 @@ pub fn draw(
     db_rows: i64,
     db_size: u64,
     maint: &DbMaintStatus,
-    monitors: &[(String, String)],
+    _monitors: &[(String, String)],
 ) -> (bool, bool, SettingsAction) {
     // Hermes-style centred narrow column (2.9.39, layout
     // adapted from fathah/hermes-desktop settings, MIT — see
@@ -906,7 +906,7 @@ pub fn draw(
     ui.allocate_ui_at_rect(col_rect, |ui| {
         ui.set_width(col_w);
         ui.set_max_width(col_w);
-        out = draw_column(ui, applied, s, texts, db_path, db_rows, db_size, maint, monitors);
+        out = draw_column(ui, applied, s, texts, db_path, db_rows, db_size, maint, _monitors);
     });
     out
 }
@@ -920,7 +920,7 @@ fn draw_column(
     db_rows: i64,
     db_size: u64,
     maint: &DbMaintStatus,
-    monitors: &[(String, String)],
+    _monitors: &[(String, String)],
 ) -> (bool, bool, SettingsAction) {
     let mut changed = false;
     let mut action = SettingsAction::None;
@@ -1346,42 +1346,7 @@ fn draw_column(
                     changed = true;
                 }
             });
-            // Dock monitor + anchor (2.9.44): monitors are read
-            // live by the caller; dropdowns like every other
-            // multi-choice setting.
-            row(ui, texts.dock_monitor, texts.desc_dock_monitor, |ui, w| {
-                let opts: Vec<(i32, &str)> = monitors
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (_, label))| (i as i32, label.as_str()))
-                    .collect();
-                let mut idx = monitors
-                    .iter()
-                    .position(|(key, _)| *key == s.dock_monitor)
-                    .unwrap_or_else(|| monitors.len().saturating_sub(1))
-                    as i32;
-                if !opts.is_empty() && dropdown(ui, &pal, "dock_monitor", &mut idx, &opts, w) {
-                    if let Some((key, _)) = monitors.get(idx.clamp(0, monitors.len() as i32 - 1) as usize) {
-                        s.dock_monitor = key.clone();
-                        changed = true;
-                    }
-                }
-            });
-            row(ui, texts.dock_anchor, texts.desc_dock_anchor, |ui, w| {
-                // Right side only (2.10.2): top-right /
-                // bottom-right, pixel reverse-derived from
-                // the chosen monitor's work-area right edge.
-                let labels: [(i32, &str); 2] = if s.lang == Lang::Zh {
-                    [(2, "右上"), (5, "右下")]
-                } else {
-                    [(2, "Top-right"), (5, "Bottom-right")]
-                };
-                let mut idx = hyperliquid_terminal::settings::normalize_dock_anchor(s.dock_anchor) as i32;
-                if dropdown(ui, &pal, "dock_anchor", &mut idx, &labels, w) {
-                    s.dock_anchor = hyperliquid_terminal::settings::normalize_dock_anchor(idx as i64);
-                    changed = true;
-                }
-            });
+            // Dock monitor/position rows removed (2.10.65).
         });
         // Bottom breathing room: last card never touches / hides
         // under the status bar when scrolled to the end.

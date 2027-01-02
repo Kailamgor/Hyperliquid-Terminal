@@ -35,7 +35,7 @@ use hyperliquid_terminal::api;
 use hyperliquid_terminal::update::{self, Release, VersionButtonState};
 use hyperliquid_terminal::db::{default_db_path, Db};
 use hyperliquid_terminal::model::{
-    clamp_window, cycle_tf, hold_frac, HOLD_TOGGLE_SECS, ease_out_cubic, cycle_tf_wrap, dock_anchor_phys, dock_anchor_pos_exact, dock_window_indices, pick_dock_monitor, mini_next_idx, MINI_POOL, DOCK_W, DOCK_H, lerp_rect, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
+    clamp_window, cycle_tf, hold_frac, HOLD_TOGGLE_SECS, ease_out_cubic, cycle_tf_wrap, dock_anchor_phys, dock_anchor_pos_exact, maximize_action, MaximizeAction, dock_window_indices, pick_dock_monitor, mini_next_idx, MINI_POOL, DOCK_W, DOCK_H, lerp_rect, prefetch_frac, effective_grid, fmt_pct, fmt_price, fmt_usd, esc_action, grid_capacity, list_columns, EscAction, FocusZone, Panel,
     MIN_WINDOW_H, MIN_WINDOW_W,
     classify_first_letter, classify_tab, move_sidebar_item, move_wall_cursor, move_watchlist, wall_selection_alpha, CheckingMotion,
     rank_delta, rank_label, rank_move, rank_move_emphasised, RankMove,
@@ -459,10 +459,9 @@ pub(crate) struct App {
     pub(crate) dock_carousel_on: bool,
     /// 2.9.23 mini/max shrink-grow window animation in flight.
     pub(crate) win_anim: Option<WinAnim>,
-    /// Maximize queued for the Dock monitor (2.9.44):
-    /// move into that work area first, maximize a beat later
-    /// so Windows maximizes on that screen.
-    pub(crate) pending_maximize: Option<Instant>,
+    /// Start-maximized pending its first frame (2.10.65):
+    /// sends Maximized(true) in place, current monitor.
+    pub(crate) startup_maximize: bool,
     /// Sidebar Mini/Max toggle row rect (window coords, last
     /// frame): the mini window aligns its own toggle row here.
     pub(crate) sidebar_toggle_rect: Option<Rect>,
@@ -724,14 +723,14 @@ pub(crate) fn main() -> eframe::Result<()> {
     }
     // Minimum window size (2.8.1): below 980x640 the sidebar +
     // header + columns overlap, so the main window refuses to
-    // shrink further. Mini mode lowers the floor while active
-    // (toggle_mini); env SIZE/MINI preview overrides keep the
-    // small floor so screenshots can use any size.
+    // shrink further. Env SIZE preview override keeps the
+    // small floor so screenshots can use any size. (Dock mode
+    // removed 2.10.65: HLTERMINAL_MINI no longer does anything.)
     let dev_size = env_override("SIZE").and_then(|v| {
         let (w, h) = v.split_once('x')?;
         Some([w.parse().ok()?, h.parse().ok()?])
     });
-    let min_size = if dev_size.is_some() || env_override("MINI").as_deref() == Some("1") {
+    let min_size = if dev_size.is_some() {
         [320.0, 200.0]
     } else {
         [MIN_WINDOW_W, MIN_WINDOW_H]

@@ -262,23 +262,14 @@ impl App {
             .get_setting("layout_tf")
             .filter(|v| TIMEFRAMES.contains(&v.as_str()))
             .unwrap_or_else(|| settings.default_tf.clone());
-        let layout_view = db.get_setting("layout_view");
         let layout_watch_tab = db.get_setting("layout_watch_tab").as_deref() == Some("1");
-        let dock_scope = db
-            .get_setting("dock_scope")
-            .map(|v| Scope::from_key(&v))
-            .unwrap_or(Scope::Hl);
-        let dock_grid = match env_override("DOCK_GRID").as_deref() {
-            Some("4") => 4,
-            Some("8") => 8,
-            Some(_) => 1,
-            None => match db.get_setting("dock_grid").as_deref() {
-                Some("4") => 4,
-                Some("8") => 8,
-                _ => 1,
-            },
-        };
-        let dock_carousel_on = db.get_setting("dock_carousel").as_deref() != Some("0");
+        // Dock mode removed (2.10.65): dock_* settings are
+        // neither read nor written; old DB values stay put
+        // and never crash startup. Fields keep defaults
+        // for the unreachable dock.rs code.
+        let dock_scope = Scope::Hl;
+        let dock_grid = 1usize;
+        let dock_carousel_on = true;
         // Instant display from DB, then background refresh.
         let markets = db.load_last_markets(scope);
         let coins: Vec<String> = markets.iter().take(WALL_COUNT).map(|m| m.coin.clone()).collect();
@@ -415,8 +406,8 @@ impl App {
         } else {
             settings.font_custom_pct as f32 / 100.0
         });
-        // start_maximized: pending_maximize moves to the
-        // Dock monitor first (2.9.44).
+        // start_maximized (2.10.65): first frame maximizes
+        // in place on the opening monitor.
         let single_visible = db.get_setting("single_visible")
             .and_then(|v| v.parse::<usize>().ok())
             .map(clamp_points)
@@ -440,20 +431,15 @@ impl App {
         let mut app = App {
             db,
             settings,
+            // Startup is always Wall (2.10.65, "直接 wall
+            // 模式"): the last view is not restored. The
+            // VIEW env override stays for preview shots.
             view: match env_override("VIEW").as_deref() {
                 Some("settings") => View::Settings,
                 Some("ripple") => View::Ripple,
                 Some("focus") | Some("single") => View::Focus,
                 Some("top48") | Some("list") | Some("watchlist") => View::List,
-                Some(_) => View::Wall,
-                None => match layout_view.as_deref() {
-                    Some("list") => View::List,
-                    Some("ripple") => View::Ripple,
-                    Some("single") => View::Focus,
-                    // legacy "data"/"smart" layout falls back to Wall (2.10.50)
-                    Some("settings") => View::Settings,
-                    _ => View::Wall,
-                },
+                _ => View::Wall,
             },
             scope,
             tf,
@@ -593,7 +579,7 @@ impl App {
             pinned_focus_coin: None,
             wheel_accum_px: 0.0,
             points_fetch_due: None,
-            mini: env_override("MINI").as_deref() == Some("1"),
+            mini: false, // Dock removed (2.10.65): always false, MINI env ignored
             meta_fail_count: 0,
             next_retry_at: None,
             layout_saved_at: Instant::now(),
@@ -662,7 +648,7 @@ impl App {
             pending_update: None,
             dock_landed: false,
             dock_pin_tries: 0,
-            pending_maximize: if start_maximized { Some(Instant::now()) } else { None },
+            startup_maximize: start_maximized,
             sidebar_toggle_rect: None,
             version_rect: None,
             version_hold_at: None,

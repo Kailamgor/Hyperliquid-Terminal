@@ -77,7 +77,7 @@ impl App {
         // that is being recreated every resize frame was the
         // visible stutter; the shell keeps the toggle coherent.
         if self.win_anim.is_some() {
-            self.ui_title_bar(ctx, pal, self.mini);
+            self.ui_title_bar(ctx, pal);
             let zh = self.settings.lang == Lang::Zh;
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin::same(10)))
@@ -132,7 +132,7 @@ impl App {
         // ---- Mini mode (2.8): always-on-top small window, one
         // coin's price / 24h% / sparkline; M or button restores. ----
         if self.mini {
-            self.ui_title_bar(ctx, pal, true);
+            self.ui_title_bar(ctx, pal);
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()

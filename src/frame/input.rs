@@ -10,11 +10,11 @@ impl App {
         //   Single Left/Right coin, Up/Down shown tier, T TF, P pause
         //   List   Up/Down row, Enter opens Single, T TF, L back
         //   1/2/3/4 HL/Crypto/xyz/watch picker, F1-F5 modes,
-        //   L Wall/List, Space/M mini, Tab Wall/List/Single/Settings,
+        //   L Wall/List, Tab Wall/Ripple/List/Single/Settings,
         //   hold Tab
         //   cheatsheet, Esc Esc Wall. Arrows never change TF;
         //   wall points = wheel / toolbar ▲▼ / side wheel.
-        //   Letters: function-first (L/M/P/T/G alone run after a
+        //   Letters: function-first (L/P/T/G/F alone run after a
         //   280ms window; a second letter inside it searches the
         //   pair), other letters search immediately.
         // Picker click-outside close (2.9.3): clicking anywhere
@@ -706,40 +706,8 @@ impl App {
                     self.wheel_set_points(pts);
                 }
             }
-            // Hold Space to toggle mini/full (2.9.23): hold
-            // 400ms, press/agitate/release on the toggle row; a tap does
-            // nothing. M is the instant letter backup
-            // (function-first, handled above). No ? panel (2.9.2).
-            let space_down = ctx.input(|i| i.key_down(egui::Key::Space));
-            if !sidebar_focus && space_down {
-                if self.hold_toggle_source == 0 {
-                    self.hold_toggle_at = Some(Instant::now());
-                    self.hold_toggle_source = 1;
-                    self.hold_toggle_fired = false;
-                }
-                if self.hold_toggle_source == 1 {
-                    ctx.request_repaint();
-                    if !self.hold_toggle_fired
-                        && self.hold_toggle_progress() >= 1.0
-                    {
-                        self.hold_toggle_fired = true;
-                        self.hold_toggle_release =
-                            Some((Instant::now(), 1.0));
-                        self.pending_letter = None;
-                        self.toggle_mini(ctx);
-                    }
-                }
-            } else if self.hold_toggle_source == 1 {
-                if self.hold_toggle_at.is_some() && !self.hold_toggle_fired {
-                    self.hold_toggle_release = Some((
-                        Instant::now(),
-                        self.hold_toggle_progress(),
-                    ));
-                }
-                self.hold_toggle_at = None;
-                self.hold_toggle_source = 0;
-                self.hold_toggle_fired = false;
-            }
+            // Dock removed (2.10.65): Space hold / M no
+            // longer switch modes; Space does nothing here.
         }
     }
 

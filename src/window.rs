@@ -335,37 +335,30 @@ impl App {
         )
     }
 
-    /// Maximize on the Dock monitor (2.9.44, replacing the
-    /// rightmost rule): move the window inside that work
-    /// area first, then maximize a beat later
-    /// (step_pending_maximize) so Windows picks that screen.
-    /// Restore is immediate.
-    pub(crate) fn request_maximize_rightmost(&mut self, ctx: &egui::Context, maximized: bool) {
-        if maximized {
-            ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
-            return;
+    /// Maximize / restore on the CURRENT monitor
+    /// (2.10.65): one in-place Maximized command only --
+    /// never an OuterPosition/InnerSize move to a chosen
+    /// screen first. Title-bar double-click, the maximize
+    /// button and start-maximized all take this path, so
+    /// the window grows on whichever screen it is on.
+    pub(crate) fn request_maximize_current(&mut self, ctx: &egui::Context, maximized: bool) {
+        match maximize_action(maximized) {
+            MaximizeAction::MaximizeInPlace => {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            }
+            MaximizeAction::RestoreInPlace => {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+            }
         }
-        let work = self.dock_work_area_points(ctx);
-        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(work.0, work.1)));
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
-            (work.2 - work.0).max(MIN_WINDOW_W),
-            (work.3 - work.1).max(MIN_WINDOW_H),
-        )));
-        self.pending_maximize = Some(Instant::now());
-        ctx.request_repaint();
     }
 
-    pub(crate) fn step_pending_maximize(&mut self, ctx: &egui::Context) {
-        if let Some(at) = self.pending_maximize {
-            if self.win_anim.is_some() {
-                return;
-            }
-            if at.elapsed() >= Duration::from_millis(80) {
-                self.pending_maximize = None;
-                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
-            } else {
-                ctx.request_repaint();
-            }
+    /// Start-maximized (2.10.65): first frame sends
+    /// Maximized(true) in place, on the screen the window
+    /// opened on -- no move to a Dock/rightmost monitor.
+    pub(crate) fn step_startup_maximize(&mut self, ctx: &egui::Context) {
+        if self.startup_maximize {
+            self.startup_maximize = false;
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
         }
     }
 
@@ -532,6 +525,12 @@ impl App {
     /// CURRENT monitor, animated grow back out to maximized on
     /// that same monitor (2.9.23). Content switches at once;
     /// the window rect lerps over 280ms (step_win_anim).
+    /// Unreachable since 2.10.65 (Dock mode removed:
+    /// no sidebar row, no Space/M, no title-bar expand,
+    /// mini is always false). Kept with dock.rs so the
+    /// removal stays a user-entry removal, not a risky
+    /// wholesale delete; nothing calls this.
+    #[allow(dead_code)]
     pub(crate) fn toggle_mini(&mut self, ctx: &egui::Context) {
         if self.win_anim.is_some() {
             return; // one shrink/grow at a time
@@ -661,15 +660,13 @@ impl App {
     /// chrome: no Win11 snap-layout flyout on the maximize
     /// button, window corners are square, resize is via the
     /// app's own edge handles (ui_resize_handles).
-    pub(crate) fn ui_title_bar(&mut self, ctx: &egui::Context, pal: &theme::Palette, dock: bool) {
+    pub(crate) fn ui_title_bar(&mut self, ctx: &egui::Context, pal: &theme::Palette) {
         let zh = self.settings.lang == Lang::Zh;
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        // 2.9.40: Dock title bar slimmed to 28px so the
-        // chart becomes the main event again.
-        let ts = if dock { 0.9 } else { 1.0 };
-        let height = if dock { 28.0 } else { 38.0 };
+        let ts = 1.0;
+        let height = 38.0;
         let mut action = 0u8; // 1 min, 2 max/expand, 3 close
-        egui::TopBottomPanel::top(if dock { "title-dock" } else { "title-dash" })
+        egui::TopBottomPanel::top("title-bar")
             .exact_height(height)
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(pal.sidebar_bg).inner_margin(egui::Margin::same(0)))
@@ -681,7 +678,7 @@ impl App {
                      egui::Pos2::new(rect.right(), rect.bottom() - 0.5)],
                     egui::Stroke::new(1.0_f32, pal.border),
                 );
-                let btn_w = if dock { 40.0 } else { 46.0 };
+                let btn_w = 46.0;
                 let drag_rect = egui::Rect::from_min_max(
                     rect.min,
                     egui::Pos2::new(rect.right() - btn_w * 3.0, rect.bottom()),
@@ -690,7 +687,7 @@ impl App {
                 if drag.dragged() && !maximized {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
-                if drag.double_clicked() && !dock {
+                if drag.double_clicked() {
                     action = 4;
                 }
                 // Logo + name + mode pill (2.9.45): the one
@@ -699,7 +696,7 @@ impl App {
                 // 20px Dock -- identical tile and geometry
                 // on every page and in Dock. Mode is a small
                 // active-tint pill, not muted trailing text.
-                let logo_size = if dock { 20.0 } else { 22.0 };
+                let logo_size = 22.0;
                 let logo = egui::Rect::from_center_size(
                     egui::Pos2::new(rect.left() + 12.0 + logo_size / 2.0, rect.center().y),
                     Vec2::splat(logo_size),
@@ -709,10 +706,23 @@ impl App {
                     egui::Pos2::new(logo.right() + 9.0, rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     "Hyperliquid Terminal",
-                    egui::FontId::proportional(if dock { 12.5 } else { 13.0 }),
+                    egui::FontId::proportional(13.0),
                     pal.text,
                 );
-                let mode_label = if dock { "Dock" } else { "Dashboard" };
+                // Mode pill (2.10.65): current mode name only --
+                // no Dock/Dashboard wording anywhere.
+                let mode_label = match (self.view, zh) {
+                    (View::Wall, true) => "多圖牆",
+                    (View::Wall, false) => "Wall",
+                    (View::Ripple, true) => "漣漪格",
+                    (View::Ripple, false) => "Grid Ripple",
+                    (View::List, true) => "列表",
+                    (View::List, false) => "List",
+                    (View::Focus, true) => "單圖",
+                    (View::Focus, false) => "Single",
+                    (View::Settings, true) => "設定",
+                    (View::Settings, false) => "Settings",
+                };
                 let mode_w = ui.fonts(|f| f.layout_no_wrap(
                     mode_label.to_string(),
                     egui::FontId::proportional(11.0), pal.accent).size().x);
@@ -732,9 +742,9 @@ impl App {
                 );
                 // Window buttons, right-aligned, app palette.
                 let tips: [&str; 3] = if zh {
-                    ["最小化", if dock { "返 Dashboard" } else if maximized { "還原" } else { "最大化" }, "關閉"]
+                    ["最小化", if maximized { "還原" } else { "最大化" }, "關閉"]
                 } else {
-                    ["Minimize", if dock { "Back to Dashboard" } else if maximized { "Restore" } else { "Maximize" }, "Close"]
+                    ["Minimize", if maximized { "Restore" } else { "Maximize" }, "Close"]
                 };
                 for i in 0..3u8 {
                     let br = egui::Rect::from_min_size(
@@ -756,12 +766,6 @@ impl App {
                                 [egui::Pos2::new(c.x - 5.0 * ts, c.y + 3.0 * ts), egui::Pos2::new(c.x + 5.0 * ts, c.y + 3.0 * ts)],
                                 stroke,
                             );
-                        }
-                        1 if dock => {
-                            // Expand arrows (Dock -> Dashboard).
-                            painter.line_segment([egui::Pos2::new(c.x - 4.0 * ts, c.y + 4.0 * ts), egui::Pos2::new(c.x + 4.0 * ts, c.y - 4.0 * ts)], stroke);
-                            painter.line_segment([egui::Pos2::new(c.x - 1.0 * ts, c.y - 4.0 * ts), egui::Pos2::new(c.x + 4.0 * ts, c.y - 4.0 * ts)], stroke);
-                            painter.line_segment([egui::Pos2::new(c.x + 4.0 * ts, c.y - 4.0 * ts), egui::Pos2::new(c.x + 4.0 * ts, c.y + 1.0 * ts)], stroke);
                         }
                         1 if maximized => {
                             // Restore: two overlapping squares.
@@ -787,8 +791,7 @@ impl App {
             });
         match action {
             1 => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
-            2 if dock => self.toggle_mini(ctx),
-            2 | 4 => self.request_maximize_rightmost(ctx, maximized),
+            2 | 4 => self.request_maximize_current(ctx, maximized),
             3 => ctx.send_viewport_cmd(ViewportCommand::Close),
             _ => {}
         }

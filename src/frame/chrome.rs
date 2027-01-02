@@ -5,7 +5,7 @@ use crate::*;
 impl App {
     pub(crate) fn frame_title_ticker(&mut self, ctx: &egui::Context, pal: &theme::Palette, texts: &i18n::T) {
         // App-style title bar (2.9.29), above the ticker.
-        self.ui_title_bar(ctx, pal, false);
+        self.ui_title_bar(ctx, pal);
 
         // ---- Ticker tape: full width, above sidebar + toolbar ----
         if self.settings.ticker_enabled {

@@ -45,29 +45,9 @@ impl App {
             self.settings_backup = Some(self.settings.clone());
         }
         let applied = self.settings_backup.clone().unwrap_or_else(|| self.settings.clone());
-        // Live monitor list for the Dock monitor dropdown
-        // (2.9.44): key = work rect, label = number + size.
-        let zh = self.settings.lang == hyperliquid_terminal::settings::Lang::Zh;
-        let monitors: Vec<(String, String)> = Self::monitors(ctx)
-            .iter()
-            .enumerate()
-            .map(|(i, (work, mon, _ppp, primary))| {
-                let key = format!("{:.0},{:.0},{:.0},{:.0}", work.0, work.1, work.2, work.3);
-                let label = format!(
-                    "{} {} · {:.0}×{:.0}{}",
-                    if zh { "螢幕" } else { "Monitor" },
-                    i + 1,
-                    mon.2 - mon.0,
-                    mon.3 - mon.1,
-                    if *primary {
-                        if zh { "（主）" } else { " (primary)" }
-                    } else {
-                        ""
-                    },
-                );
-                (key, label)
-            })
-            .collect();
+        // Dock monitor dropdown removed (2.10.65): no
+        // monitor enumeration on the settings page.
+        let monitors: Vec<(String, String)> = Vec::new();
         let draft = self.settings_draft.as_mut().unwrap();
         let (edited, _confirmed, action) =
             settings_ui::draw(ui, &applied, draft, texts, &db_path, rows, db_size, &maint, &monitors);

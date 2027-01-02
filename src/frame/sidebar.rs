@@ -32,7 +32,7 @@ impl App {
                 // sidebar and scroll — Wall -> List -> Single ->
                 // Settings in drag order, Mini skipped, same
                 // logic as Tab. Wheel down = next, up = previous.
-                if !self.mini {
+                {
                     let hovered = ui.ctx().input(|i| i.pointer.hover_pos())
                         .map(|pos| ui.max_rect().contains(pos)).unwrap_or(false);
                     // Smooth wheel (2.10.23): smooth delta +
@@ -187,7 +187,7 @@ impl App {
                             SidebarItem::Ripple => self.switch_view(View::Ripple),
                             SidebarItem::List => self.switch_view(View::List),
                             SidebarItem::Single => self.switch_view(View::Focus),
-                            SidebarItem::Mini => self.toggle_mini(ctx),
+                            SidebarItem::Mini => {} // Dock removed (2.10.65): never listed
                         }
                     }
                 }
@@ -207,7 +207,7 @@ impl App {
                 // Bottom: language + theme quick toggles, version
                 // Settings pinned to the bottom (2.9.1): the last
                 // function button, above language/theme, fixed.
-                let bottom_h = 288.0; // +version/update button (2.9.19)
+                let bottom_h = 244.0; // Dock row gone (2.10.65) // +version/update button (2.9.19)
                 ui.add_space((ui.available_height() - bottom_h).max(8.0));
                 ui.separator();
                 ui.add_space(6.0);
@@ -358,7 +358,7 @@ impl App {
                         Vec2::new(3.0, bar_h));
                     ui.painter_at(bar.expand(2.0)).rect_filled(bar, 1.5, pal.accent);
                 }
-                let bottom_h = 210.0; // +version/update button (2.9.19)
+                let bottom_h = 166.0; // Dock row gone (2.10.65) // +version/update button (2.9.19)
                 ui.add_space((ui.available_height() - bottom_h).max(8.0));
                 ui.separator();
                     // Button widths derived from available width with slim
@@ -367,70 +367,7 @@ impl App {
                     // clip rect and left a black strip beside the sidebar.
                     ui.style_mut().spacing.button_padding.x = 2.0;
                     let avail_w = ui.available_width();
-                    // Mini toggle (2.9.17): bottom-left above the
-                    // language row, same rounded full-width menu
-                    // style as language/theme; Space syncs state.
-                    {
-                        let (rect, _) = ui.allocate_exact_size(
-                            Vec2::new(avail_w, 36.0), egui::Sense::hover());
-                        // Hit area (2.10.64): 36 -> 44 tall,
-                        // +-4y into separator/language gaps.
-                        let resp = ui.interact(
-                            anim::hit_rect(rect, Vec2::new(avail_w, 44.0), (0.0, 4.0, 0.0, 4.0)),
-                            ui.id().with("sidebar-mini-hit"),
-                            egui::Sense::click(),
-                        );
-                        self.sidebar_item_rects.push(rect);
-                        self.sidebar_toggle_rect = Some(rect);
-                        let painter = ui.painter_at(rect);
-                        // 2.9.40: same quiet toggle language as
-                        // the Dock bottom row (no solid slab).
-                        draw_mode_toggle(
-                            &painter,
-                            rect,
-                            if self.mini { "Hold to Dashboard" } else { "Hold to Dock" },
-                            self.mini,
-                            self.hold_toggle_visual().0,
-                            self.hold_toggle_visual().1,
-                            ctx.pixels_per_point(),
-                            pal,
-                        );
-                        let resp = resp.hover_text(if self.settings.lang == Lang::Zh { "長按去 Dock" } else { "Hold to Dock" });
-                        // Mouse hold-to-toggle (2.9.23): press
-                        // and hold the row 400ms; a click alone
-                        // does nothing.
-                        if resp.is_pointer_button_down_on() {
-                            if self.hold_toggle_source == 0 {
-                                self.hold_toggle_at = Some(Instant::now());
-                                self.hold_toggle_source = 2;
-                                self.hold_toggle_fired = false;
-                            }
-                            if self.hold_toggle_source == 2 {
-                                ctx.request_repaint();
-                                if !self.hold_toggle_fired
-                                    && self.hold_toggle_progress() >= 1.0
-                                {
-                                    self.hold_toggle_fired = true;
-                                    self.hold_toggle_release =
-                                        Some((Instant::now(), 1.0));
-                                    self.toggle_mini(ctx);
-                                }
-                            }
-                        } else if self.hold_toggle_source == 2 {
-                            if self.hold_toggle_at.is_some()
-                                && !self.hold_toggle_fired
-                            {
-                                self.hold_toggle_release = Some((
-                                    Instant::now(),
-                                    self.hold_toggle_progress(),
-                                ));
-                            }
-                            self.hold_toggle_at = None;
-                            self.hold_toggle_source = 0;
-                            self.hold_toggle_fired = false;
-                        }
-                    }
-                    ui.add_space(8.0);
+                    // Dock toggle row removed (2.10.65).
                     let lang_w = (avail_w - 8.0) / 2.0;
                     ui.horizontal(|ui| {
                         for (lang, label) in [(Lang::Zh, "中文"), (Lang::En, "EN")] {

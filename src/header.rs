@@ -23,7 +23,7 @@ impl App {
             let zi = match zone {
                 1 | 5 | 11..=14 => 1,
                 2 => 2,
-                21..=25 => 4,
+                21..=26 => 4,
                 _ => 3,
             };
             self.zone_rects[zi] = Some(match self.zone_rects[zi] {
@@ -175,6 +175,22 @@ impl App {
                 self.ripple_sort = self.ripple_sort.stepped(steps);
                 self.ripple_page = 0;
             }
+            25 => {
+                // List sort (2.10.65, header row 2): hover
+                // wheel steps the sort mode, ends stop --
+                // same clamp the old in-page button used.
+                let modes: Vec<SortMode> = SortMode::ALL
+                    .iter()
+                    .copied()
+                    .filter(|m| *m != SortMode::Custom || self.list_watch_tab)
+                    .collect();
+                let cur = modes
+                    .iter()
+                    .position(|m| *m == self.settings.sort_mode)
+                    .unwrap_or(0) as i32;
+                let next = modes[(cur + steps).clamp(0, modes.len() as i32 - 1) as usize];
+                self.set_sort_mode(next);
+            }
             6 => {
                 // P button wheel (2.9.18): up = on, down = off.
                 if let Some(on) = auto_scroll_wheel_on(steps) {
@@ -225,14 +241,15 @@ impl App {
         let mut options: Vec<(String, bool, i32)> = Vec::new();
         match kind {
             1 => {
+                // Four markets (2.10.65): 1 HL / 2 Crypto /
+                // 3 xyz / 4 watchlist -- the same set the
+                // 1/2/3/4 keys and the picker selector use,
+                // set_market_state already handles 3.
                 let cur = self.market_state();
                 for i in 0..3 {
                     options.push((format!("{} {}", Scope::ALL[i].hotkey_digit(), Scope::ALL[i].label()), cur == i, i as i32));
                 }
-                // Market is three tiers only (2.9.34):
-                // HL / Crypto / xyz; watchlist stays on key 4.
-                // (Grid Ripple picks market on its top
-                // four-cell selector row instead, 2.10.57.)
+                options.push((format!("4 {}", texts.watchlist), cur == 3, 3));
             }
             2 => {
                 for (i, tf) in TIMEFRAMES.iter().enumerate() {
@@ -431,24 +448,13 @@ impl App {
     }
 
     pub(crate) fn ui_header(&mut self, ui: &mut egui::Ui, pal: &theme::Palette, texts: &i18n::T, live: bool) {
-        // Grid Ripple market selector (2.10.57, Yip:
-        // 漣漪牆左上角 Hoover 用翻原本嗰一套 + 呢個列表
-        // 向上移動 1 HL 406): the four-cell selector row
-        // (1 HL / 2 Crypto / 3 xyz / 4 watchlist, counts
-        // from the one all_markets trunk -- the same
-        // ui_market_selector as the List/picker header)
-        // sits on the TOP row of the Ripple header, above
-        // the coin/price row, never down in row 2. Click
-        // picks, hover wheel steps with end stops,
-        // 1/2/3/4 keys; hover alone never switches (the
-        // 2.10.51/52 three-cell hover-to-switch selector
-        // is retired). 1 HL is the real combined pool.
-        // Narrow windows keep it on top too, full width,
-        // above the three boxes.
-        if self.view == View::Ripple {
-            self.ui_market_selector(ui, pal, texts);
-            ui.add_space(6.0);
-        }
+        // Unified header (2.10.65): Wall / Grid Ripple /
+        // List / Single share this exact two-row Wall
+        // format -- row 1 coin/star/price/24h%/stats/
+        // updated, row 2 market | TF | points (Single:
+        // candles) | mode sort (Ripple/List). No
+        // four-cell market selector row on any mode;
+        // market is the row-2 one-button everywhere.
         let current = self
             .markets
             .get(self.focus_idx)
@@ -591,13 +597,11 @@ impl App {
                 let steps = self.zone_side_wheel(ui, box3.response.rect, 3, pal);
                 self.apply_zone_steps(3, steps);
             });
-            // Narrow Grid Ripple (2.10.57): the four-cell
-            // market selector already sits on the top row
-            // (above these three boxes, full width, counts
-            // auto-fit never truncated); only the sort
-            // button keeps its compact row under the
-            // boxes (same rule as the funding chip below):
-            // never squeezed into the three boxes.
+            // Narrow Grid Ripple sort (2.10.65): compact
+            // full-width row under the three boxes (same
+            // rule as the funding chip below); market is
+            // in box 1 / picker / 1-4 keys, no selector
+            // row. Never squeezed into the three boxes.
             if self.view == View::Ripple {
                 let zh = self.settings.lang == Lang::Zh;
                 ui.add_space(4.0);
@@ -618,6 +622,30 @@ impl App {
                     self.apply_zone_steps(26, steps);
                 } else if resp.clicked() {
                     self.toggle_header_menu(26, resp.rect);
+                }
+            }
+            // Narrow List sort (2.10.65): same compact
+            // full-width second row as Ripple sort.
+            if self.view == View::List {
+                let zh = self.settings.lang == Lang::Zh;
+                ui.add_space(4.0);
+                let resp = ui.add(
+                    egui::Button::new(
+                        RichText::new(format!(
+                            "{} {} ▾",
+                            if zh { "排序" } else { "Sort" },
+                            self.list_sort_label(texts)
+                        ))
+                        .size(12.5),
+                    )
+                    .min_size(Vec2::new(ui.available_width(), 28.0)),
+                );
+                if self.header_menu == Some(25) { self.header_menu_anchor = Some(resp.rect); }
+                let steps = self.zone_side_wheel(ui, resp.rect, 25, pal);
+                if steps != 0 {
+                    self.apply_zone_steps(25, steps);
+                } else if resp.clicked() {
+                    self.toggle_header_menu(25, resp.rect);
                 }
             }
             // Narrow Single still gets the funding + OI
@@ -924,12 +952,9 @@ impl App {
         // List and Single; 1/2/3/4, T and G keys unchanged. ----
         ui.horizontal(|ui| {
             let zh = self.settings.lang == Lang::Zh;
-            // Market: one button, face = current market.
-            // Grid Ripple has no market button in this
-            // row (2.10.57): its four-cell selector row
-            // on the header top row owns market picking,
-            // no duplicate control.
-            if self.view != View::Ripple {
+            // Market: one button, face = current market,
+            // every mode (2.10.65 unified header).
+            {
             let mstate = self.market_state();
             let mlabel = match mstate {
                 3 => format!("{} 4 {}", if zh { "市場" } else { "Market" }, texts.watchlist),
@@ -1066,6 +1091,39 @@ impl App {
                     self.apply_zone_steps(26, steps);
                 } else if resp.clicked() {
                     self.toggle_header_menu(26, resp.rect);
+                }
+            }
+            if self.view == View::List {
+                // List sort (2.10.65): moved into header
+                // row 2, same slot/language as Ripple
+                // sort -- face is current sort + arrow,
+                // click opens the list, hover wheel steps
+                // with end stops.
+                ui.separator();
+                let resp = ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!(
+                                "{} {}",
+                                if zh { "排序" } else { "Sort" },
+                                self.list_sort_label(texts)
+                            ))
+                            .strong()
+                            .size(13.5),
+                        )
+                        .min_size(Vec2::new(150.0, 28.0)),
+                    )
+                    .hover_text(if zh {
+                        "撳開列表揀排序／滾輪轉排序（兩端停）"
+                    } else {
+                        "Click: pick sort / wheel: sort (ends stop)"
+                    });
+                if self.header_menu == Some(25) { self.header_menu_anchor = Some(resp.rect); }
+                let steps = self.zone_side_wheel(ui, resp.rect, 25, pal);
+                if steps != 0 {
+                    self.apply_zone_steps(25, steps);
+                } else if resp.clicked() {
+                    self.toggle_header_menu(25, resp.rect);
                 }
             }
         });

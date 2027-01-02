@@ -389,7 +389,7 @@ pub fn move_wall_cursor(cursor: usize, pool: usize, cols: usize, dx: i32, dy: i3
 /// stuck when pressed alone.
 pub const LETTER_SEARCH_WINDOW_MS: u64 = 280;
 pub fn is_function_letter(c: char) -> bool {
-    matches!(c.to_ascii_lowercase(), 'l' | 'm' | 'p' | 't' | 'g' | 'f')
+    matches!(c.to_ascii_lowercase(), 'l' | 'p' | 't' | 'g' | 'f') // 'm' freed 2.10.65 (Dock removed): searches
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LetterKeyOutcome {
@@ -653,7 +653,7 @@ mod tests {
 
     #[test]
     fn function_first_then_second_letter_searches() {
-        for c in ['l', 'm', 'p', 't', 'g', 'f', 'L', 'T', 'G', 'F'] {
+        for c in ['l', 'p', 't', 'g', 'f', 'L', 'T', 'G', 'F'] {
             assert_eq!(classify_first_letter(c), LetterKeyOutcome::Pending(c));
         }
         assert_eq!(
